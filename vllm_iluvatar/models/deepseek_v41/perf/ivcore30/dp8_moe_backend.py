@@ -16,6 +16,9 @@ from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend i
     MoEComputeBackend,
     MoEWeightSpec,
 )
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_compact_replay import (
+    replay_gemm_rows,
+)
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 logger = init_logger(__name__)
@@ -1725,6 +1728,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         rank: int = 0,
         shared_out_pre: torch.Tensor | None = None,
         defer_h1_wait: bool = False,
+        trim_gemm: bool = False,
+        shared_ready: torch.cuda.Event | None = None,
     ) -> tuple[list[torch.Tensor], torch.Tensor | None]:
         """Single-pass zero-extra-HBM Compact EP MoE for L20-39 bounded replay.
 
@@ -1839,7 +1844,30 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         intermediate, _ = _CompactArena.view_at(
             buf_comb, off_q, (rows, w13_n), output_dtype
         )
-        self.gemm(weights, q, scale, "w13", layout, intermediate, mode=w13_mode)
+        # Keep the arena offsets, activation and gather at padded capacity.
+        gemm_rows = rows
+        if trim_gemm:
+            gemm_rows = replay_gemm_rows(
+                rows,
+                raw_sizes,
+                topk,
+                decode_limit=_V41_DECODE["max_rows"],
+                exact_mode=exact_mode,
+                xlayer_rs=want_xlayer_rs,
+                w13_mode=w13_mode,
+                w2_mode=w2_mode,
+            )
+        if gemm_rows < rows:
+            q, scale = q[:gemm_rows], scale[:gemm_rows]
+        self.gemm(
+            weights,
+            q,
+            scale,
+            "w13",
+            layout,
+            intermediate[:gemm_rows] if gemm_rows < rows else intermediate,
+            mode=w13_mode,
+        )
         del q, scale
 
         # Phase C: Compact SwiGLU + dynamic FP8 quant
@@ -1869,6 +1897,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         del intermediate
         if q2.shape[-1] < padded_k:
             q2 = torch.nn.functional.pad(q2, (0, padded_k - q2.shape[-1]))
+        # The first consumer of the shared output is in the W2/gather stage.
+        if shared_ready is not None:
+            compute_stream.wait_event(shared_ready)
         _mid_ev = getattr(self, "_diag_mid_ev", None)
         if _mid_ev is not None:
             _mid_ev.record(compute_stream)
@@ -1928,6 +1959,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 )
                 comb_s.append(c_i)
                 rs_s.append(rs_i)
+            if gemm_rows < rows:
+                q2, s2 = q2[:gemm_rows], s2[:gemm_rows]
             for i, (w_s, s_s, off, width) in enumerate(active_n_strips):
                 g2_i, _ = _CompactArena.view_at(
                     buf_comb, c_off, (rows, width), output_dtype
@@ -1938,7 +1971,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     weight=w_s,
                     scale_weight=s_s,
                     group_layout=layout,
-                    output=g2_i,
+                    output=g2_i[:gemm_rows] if gemm_rows < rows else g2_i,
                     backend="ixmm",
                     mode=w2_mode,
                 )

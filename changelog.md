@@ -37,6 +37,7 @@
   - 将 `VLLM_ILU_MOE_PACKED_INT8_DECODE` 的高并发 DP Decode token 上限从 `512` 提升至 `2048`（在 `> 512` 时切换 `moe_compute_token_index_ep_packed` 并对齐在线 `ixmm_w4a8_nn`、`ixinfer_w4a8_nn` 与离线 `compressed-tensors` W4A8 后端）。
   - 新增纯 PD `kv_producer` 批次级跳过无效草稿步优化（`VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS`，默认 `1`）：调度器通过 `kv_connector_metadata` 下发 `all_remote_decode`（兼容 `MultiConnector` 与跨 DP 一致性协商），仅在整批确认均为 `do_remote_decode=True` 时保留 Step-0 MTP KV Cache 预填充并跳过无用草稿采样与 `1..K-1` 步，纯本地/混合/未确认批次自动回落完整草稿路径。
   - 全部开关语义、优先级、回退方式与 ModelZoo 部署配置见[支持模型说明](docs/models/supported_models.md#glm-53-flash-压缩-kv-与-pd-优化bi-v150s)。
+- DeepSeek-V4.1 TG300 DP8/EP8 compact replay 支持在 2K 缩小路由专家 GEMM 视图，在 16K 并行执行共享专家。两项均默认关闭，回退时清除 `DP8_2K_REPLAY_TRIM_GEMM` 和 `DP8_16K_REPLAY_SHARED_AUX` 并重启。
 - 新增仅针对 Qwen4Exp MoE 的两个显式 opt-in 环境变量（默认均关闭，未设置或空白均回退为 `False`）：
   - `VLLM_ILU_DETERMINISTIC_AR`：仅在 `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` 的前向作用域内临时启用 `IluCommunicator` 的 BF16 确定性 `all_reduce`（分块 `all_gather_into_tensor` + 固定 rank 顺序 FP32 累加，单块上限 `8_388_608` 元素，循环外预分配并复用单份 FP32 累加器），前向结束或抛异常时在 `finally` 中恢复原状态；`TP>1` 时在 `Qwen4ExpModel.__init__` 强制全组完成一致性与接口能力协商，任一不一致或缺失立即 `RuntimeError` fail-fast；非目标模型、`TP=1` 及 FP16/FP32 等其他 dtype 沿用默认路径。
   - `VLLM_ILU_FP32_ROUTER_GATE`：仅在 `Qwen4ExpSparseMoeBlock` 初始化时显式标记 `gate.use_fp32_router_gate`（并纳入 `Qwen4ExpModel.__init__` 的 TP 初始化一致性协商），使 `IluGateLinear` 在 CUDA 未量化路径上以 FP32 `F.linear` 计算路由 logits（优先级位于 MiniMax 与 GLM 小批 BF16 gate 之后），同时在 `IluMoERunner._try_fused_router_gate_topk` 中跳过 `router_gate_topk` 融合。

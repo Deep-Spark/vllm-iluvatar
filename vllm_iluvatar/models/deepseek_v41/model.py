@@ -253,6 +253,8 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         self._pair_8k = False
         self._plan_4k = ""
         self._small_bound = 0
+        self._trim_replay_2k = False
+        self._replay_shared_aux = False
         self._small_full = False
         self._prefetch_small_layout = False
         self._prefetch_mid_layout = False
@@ -282,10 +284,12 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             )
             if budget == 2048:
                 self._small_bound = int(dp8_getenv("DP8_2K_BOUND_PERCENT", "0"))
+                self._trim_replay_2k = dp8_getenv("DP8_2K_REPLAY_TRIM_GEMM") == "1"
             self._small_full = (
                 budget <= 2560 and dp8_getenv("DP8_SMALL_W2_MODE") == "full"
             )
             if budget == 16384:
+                self._replay_shared_aux = dp8_getenv("DP8_16K_REPLAY_SHARED_AUX") == "1"
                 self._fixed_pct = int(dp8_getenv("DP8_16K_FIXED_ROW_CAP_PCT", "0"))
                 self._row_census_layer = extract_layer_index(prefix)
                 self._preserve_row_arena = bool(self._fixed_pct)
@@ -2034,6 +2038,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         shared_out_0 = None
         shared_tail = None
         shared_tail_fn = shared_fn
+        shared_ready = None
         if shared_fn is not None:
 
             def _run_shared_with_pq(x_in, q_in, s_in):
@@ -2046,7 +2051,19 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 return shared_fn(x_in)
 
             if t_split >= t_local:
-                shared_out_0 = _run_shared_with_pq(hs, q_sh, s_sh)
+                if (
+                    self._replay_shared_aux
+                    and _exact_mode_cfg == 3
+                    and pct == 100
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    from .perf.ivcore30.dp8_compact_replay import run_shared_aux
+
+                    shared_out_0, shared_ready = run_shared_aux(
+                        comm_ctx, compute_stream, _run_shared_with_pq, hs, q_sh, s_sh
+                    )
+                else:
+                    shared_out_0 = _run_shared_with_pq(hs, q_sh, s_sh)
                 shared_tail = None
             elif t_split <= 0:
                 shared_out_0 = None
@@ -2121,6 +2138,8 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             rank=dist_group.rank_in_group,
             shared_out_pre=_shared_pre,
             defer_h1_wait=_defer_h1_wait,
+            trim_gemm=self._trim_replay_2k,
+            shared_ready=shared_ready,
         )
         _xl_pending = getattr(compute, "_pending_xlayer_rs", None)
         compute._pending_xlayer_rs = None

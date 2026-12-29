@@ -72,6 +72,8 @@ GLM-5.3 与 GLM-5.2 共用 GLM DSA 实现。ivcore30 上的 MTP 将残差相加�
 
 | 开关 | 默认值 | 生效条件与回退 |
 | --- | --- | --- |
+| `DP8_2K_REPLAY_TRIM_GEMM` | `0` | TG300 2K 多尺寸 CE、compact replay、exact collective 3 下，设为 `1` 后用补齐前的全局路由数限制 W13 和分条 W2 的 GEMM 视图，保留通信和归约形状。等长、跨层 RS、有效路由数不超过 768 或强制指定非零 GEMM 模式时不裁剪。 |
+| `DP8_16K_REPLAY_SHARED_AUX` | `0` | TG300 16K 多尺寸 CE、compact replay、exact collective 3 且 `DP8_REPLAY_SHARED_PCT=100` 时，设为 `1` 将完整共享专家放到辅助流，与路由专家计算重叠。图捕获、共享专家拆分和其他预算沿用原路径。 |
 | `VLLM_ILU_V41_PREFILL_FP8_O_PROJ` | `0` | 在 Push-PD 的 P 端与 `VLLM_ILU_PREFILL_MHC_FUSE_300=1` 配合使用。纯 Prefill 超过 128 个 token、8 组且 WO-B 为逐通道 FP8 时可用 Tensor 接口。混合批次、需跨卡归约或缺少接口时保留原投影。 |
 | `VLLM_ILU_W4A8_PREFILL_W2_V2` | `0` | 仅 P 端 IxMM W4A8 的 NN 布局，W2 展开后至少 4096 行、输入 INT8 且输出 BF16。在线量化使用 NN 方法分配输出，计算后端复用已有输出缓冲区。旧版 IxMM 缺少 V2 符号时使用原 GEMM。 |
 | `DSV41_SERIAL_ENGRAM` | `0` | 启用 DP 共享内存且所有 rank 都同意时，按 rank 串行加载 Engram 的权重和缩放表。需串行注册的部署请显式设为 `1`。任一 rank 加载失败时整组终止。 |

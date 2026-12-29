@@ -360,3 +360,86 @@ def test_dcp_fused_lse_guards_arch_dtype_and_old_ixformer(
         assert seen_lse_kwargs[0] in ({}, {"raw_lse_ht": False})
         assert fused_calls == []
         assert fallback_calls == [True]
+
+
+@pytest.mark.parametrize(
+    "glm_flag, v41_flag, expect_direct_enabled",
+    [
+        (False, True, False),
+        (True, False, True),
+    ],
+)
+def test_decoder_layer_direct_ixmm_ll_gate_excludes_v41_flag(
+    monkeypatch, glm_flag, v41_flag, expect_direct_enabled
+):
+    from vllm_iluvatar.models.glm_moe_dsa import model as glm
+
+    class _FakeAttn(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.o_proj = None
+
+    class _FakeMoE(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.tp_size = 1
+            self.shared_experts = torch.nn.Identity()
+            self._ixmm_ll_decode_enabled = False
+            self.experts = SimpleNamespace(
+                moe_config=SimpleNamespace(ep_size=16, pcp_size=1),
+                routed_experts=SimpleNamespace(),
+            )
+
+    class _FakeNorm(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    enable_calls = []
+
+    monkeypatch.setattr(glm.IluGlmMoeDsaDecoderLayer, "mla_attention_cls", _FakeAttn)
+    monkeypatch.setattr(glm, "IluGlmMoeDsaMoE", _FakeMoE)
+    monkeypatch.setattr(glm, "RMSNorm", _FakeNorm)
+    monkeypatch.setattr(glm, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(glm.ilu_envs, "VLLM_ILU_GLM_IXMM_LL_DECODE", glm_flag)
+    monkeypatch.setattr(glm.ilu_envs, "VLLM_ILU_V41_IXMM_LL_DECODE", v41_flag)
+    monkeypatch.setattr(glm.ilu_envs, "VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS", 0)
+    monkeypatch.setattr(glm, "decode_graph_token_capacities", lambda *a, **k: (1, 4))
+    monkeypatch.setattr(
+        glm,
+        "enable_ixmm_ll_decode",
+        lambda routed, caps: enable_calls.append((routed, caps)),
+    )
+
+    config = SimpleNamespace(
+        hidden_size=6144,
+        max_position_embeddings=73728,
+        num_attention_heads=64,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        q_lora_rank=2048,
+        kv_lora_rank=512,
+        n_routed_experts=256,
+        first_k_dense_replace=3,
+        num_hidden_layers=78,
+        rms_norm_eps=1e-5,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=config),
+        cache_config=SimpleNamespace(),
+        quant_config=None,
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            data_parallel_size=16,
+            expert_placement_strategy="linear",
+            use_ubatching=False,
+            enable_eplb=False,
+        ),
+    )
+
+    layer = glm.IluGlmMoeDsaDecoderLayer(
+        vllm_config=vllm_config,
+        prefix="model.layers.3",
+    )
+    assert layer.mlp._ixmm_ll_decode_enabled is expect_direct_enabled
+    assert bool(enable_calls) is expect_direct_enabled

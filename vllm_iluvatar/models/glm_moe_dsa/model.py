@@ -583,7 +583,8 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
             )
             if (
-                _use_ixmm_ll_decode()
+                ilu_envs.VLLM_ILU_GLM_IXMM_LL_DECODE
+                and is_ivcore30()
                 and parallel_config.enable_expert_parallel
                 and parallel_config.data_parallel_size > 1
                 and self.mlp.tp_size == 1
@@ -595,6 +596,9 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 and is_target_backbone_moe_layer(prefix, config)
                 and self.mlp.shared_experts is not None
             ):
+                # Legacy GLM-only direct IXMM LL entry (without DECODE_EP_BACKEND
+                # override). VLLM_ILU_V41_IXMM_LL_DECODE routes through
+                # forward_dp_ep_deep_ep, which shares runtime.router_workspace.
                 ll_caps = decode_graph_token_capacities(vllm_config, self.mlp.tp_size)
                 max_ll_tokens = ilu_envs.VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS
                 if max_ll_tokens > 0:

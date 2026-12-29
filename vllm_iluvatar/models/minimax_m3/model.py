@@ -9,28 +9,7 @@ like the other OOT models.
 
 import torch
 
-_MINIMAX_M3_MODEL_TYPES = ("minimax_m3_vl", "minimax_m3", "minimax_m3_text")
-_MINIMAX_M3_ARCHITECTURES = (
-    "MiniMaxM3SparseForCausalLM",
-    "MiniMaxM3SparseForConditionalGeneration",
-    "IluMiniMaxM3SparseForCausalLM",
-    "IluMiniMaxM3SparseForConditionalGeneration",
-)
-
-
-def is_minimax_m3_model_config(model_config) -> bool:
-    """Return True when ``model_config`` describes a MiniMax-M3 model."""
-    hf_cfg = getattr(model_config, "hf_config", None)
-    text_cfg = getattr(model_config, "hf_text_config", None)
-    for cfg in (hf_cfg, text_cfg):
-        if getattr(cfg, "model_type", None) in _MINIMAX_M3_MODEL_TYPES:
-            return True
-    architectures = (
-        *(getattr(model_config, "architectures", None) or ()),
-        *(getattr(hf_cfg, "architectures", None) or ()),
-        *(getattr(text_cfg, "architectures", None) or ()),
-    )
-    return any(str(arch) in _MINIMAX_M3_ARCHITECTURES for arch in architectures)
+from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
 
 def wrap_offloadable_module(module, prefix: str):
@@ -50,6 +29,8 @@ def maybe_enable_ixmm_ll_decode(moe, vllm_config, prefix, config) -> None:
     from vllm_iluvatar import envs as ilu_envs
 
     if not ilu_envs.VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE:
+        return
+    if not is_ivcore11():
         return
     from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
         _DECODE_EP_BACKEND,

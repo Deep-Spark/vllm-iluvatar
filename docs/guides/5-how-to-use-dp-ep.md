@@ -329,7 +329,14 @@ A/B 定位。
 - 作用：在纯 Decode CUDA Graph 中为目标 backbone MoE 使用 IXMM 低延迟通信与
   group GEMM（SwiGLU-OAI 走 `activation_swigluoai_dynamic_scaled_int8`）；
   DSpark draft、未命中上述条件的层以及开关为 `0` 时继续走 NVSM + NN GEMV
-  回退路径。设为 `0` 并重启可完全回退。
+  回退路径。非 `ivcore11` 架构不启用该路径，保持原 NVSM 回退。设为 `0`
+  并重启可完全回退。packed/grouped SwiGLU-OAI 路径要求 ixformer 提供带
+  `uninterleave/alpha/beta/limit/output_format` 的
+  `moe_group_gemv_swigluoai_quant` 及带 `uninterleave/alpha/beta/limit` 的
+  `activation_swigluoai_dynamic_scaled_int8`（当前 `Dockerfile` 的
+  `IXFORMER_COMMIT` pin 已满足）；旧版 ixformer 缺少这些算子或参数时首次调用
+  会报 `AttributeError`/`TypeError`，当前无 Python 侧 legacy fallback，回退需
+  回退到配套的旧版 ixformer 与 vllm-iluvatar，或关闭开关/相关模型路径。
 
 #### `VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP`
 

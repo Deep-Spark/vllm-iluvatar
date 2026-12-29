@@ -2389,23 +2389,62 @@ def _run_worker_load_model(monkeypatch, model, model_type="llama"):
     return prepare, ep_group, tp_group
 
 
-def test_worker_prepares_decode_only_for_models_with_opt_in_layers(monkeypatch):
+def test_worker_enters_prepare_model_decode_for_all_ep_dp_models(monkeypatch):
     plain = torch.nn.Module()
-    prepare, _, _ = _run_worker_load_model(monkeypatch, plain, "deepseek_v41")
-    prepare.assert_not_called()
+    prepare, ep_group, tp_group = _run_worker_load_model(
+        monkeypatch, plain, "deepseek_v41"
+    )
+    prepare.assert_called_once_with(plain, ep_group, tp_group)
 
     model = _opt_in_decode_model()
     prepare, ep_group, tp_group = _run_worker_load_model(monkeypatch, model, "llama")
     prepare.assert_called_once_with(model, ep_group, tp_group)
 
 
-def test_worker_does_not_prepare_m3_switch_off_model(monkeypatch):
+def test_worker_enters_prepare_model_decode_with_m3_switch_off(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
     model = _opt_in_decode_model(
         decode.MINIMAX_M3_IXMM_LL_DECODE_ENV, opt_in=False
     )
-    prepare, _, _ = _run_worker_load_model(monkeypatch, model, "minimax_m3")
-    prepare.assert_not_called()
+    prepare, ep_group, tp_group = _run_worker_load_model(
+        monkeypatch, model, "minimax_m3"
+    )
+    prepare.assert_called_once_with(model, ep_group, tp_group)
+
+
+def test_worker_enters_collective_with_inconsistent_layer_manifest(monkeypatch):
+    import vllm.distributed
+    import vllm.envs
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
+
+    model = torch.nn.Module()
+    worker = _decode_worker(model, "minimax_m3")
+    monkeypatch.setattr(Worker, "load_model", lambda self: None)
+    monkeypatch.setattr(
+        merged_dp_sync, "validate_dp_sync_config", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(vllm.envs, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, raising=False)
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    ep_group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(vllm.distributed, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: tp_group)
+    votes = []
+
+    def gather(output, vote, **kwargs):
+        votes.append(vote)
+        output[:] = [vote, (True, ("model.layers.0.ffn",))]
+
+    monkeypatch.setattr(decode.dist, "all_gather_object", gather)
+    prepare_layer = Mock()
+    monkeypatch.setattr(decode, "maybe_prepare_layer", prepare_layer)
+
+    worker.load_model()
+
+    assert votes == [(True, ())]
+    prepare_layer.assert_not_called()
 
 
 def test_prepare_model_decode_uses_layer_recorded_switch(monkeypatch):

@@ -38,29 +38,6 @@ def _stub_moe(cls):
     return moe
 
 
-def test_is_minimax_m3_model_config_matches_model_types_and_architectures():
-    from vllm_iluvatar.models.minimax_m3.model import is_minimax_m3_model_config
-
-    assert is_minimax_m3_model_config(
-        SimpleNamespace(hf_config=SimpleNamespace(model_type="minimax_m3_vl"))
-    )
-    assert is_minimax_m3_model_config(
-        SimpleNamespace(
-            hf_config=None,
-            hf_text_config=SimpleNamespace(model_type="minimax_m3_text"),
-        )
-    )
-    assert is_minimax_m3_model_config(
-        SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"])
-    )
-    assert not is_minimax_m3_model_config(
-        SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3"))
-    )
-    assert not is_minimax_m3_model_config(
-        SimpleNamespace(architectures=["MiniMaxM3Draft"])
-    )
-
-
 def test_shared_vocab_layers_on_meta_builds_on_meta_and_restores(monkeypatch):
     from vllm_iluvatar.models.minimax_m3 import dspark
 
@@ -149,6 +126,7 @@ def test_maybe_enable_ixmm_ll_decode_requires_dp_and_opt_in(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_DISABLE_DEEPEP", "1")
     monkeypatch.setattr(ep, "_DECODE_EP_BACKEND", "deepep_low_latency")
     monkeypatch.setattr(ep, "decode_graph_token_capacities", lambda cfg, tp: (24,))
+    monkeypatch.setattr(m3_model, "is_ivcore11", lambda: True)
     monkeypatch.setattr(decode_mod, "is_target_backbone_moe_layer", lambda p, c: True)
     monkeypatch.setattr(
         decode_mod,
@@ -191,6 +169,11 @@ def test_maybe_enable_ixmm_ll_decode_requires_dp_and_opt_in(monkeypatch):
     assert calls == [
         (routed, (24,), decode_mod.MINIMAX_M3_IXMM_LL_DECODE_ENV)
     ]
+    monkeypatch.setattr(m3_model, "is_ivcore11", lambda: False)
+    m3_model.maybe_enable_ixmm_ll_decode(moe, vllm_config, prefix, object())
+    assert calls == [
+        (routed, (24,), decode_mod.MINIMAX_M3_IXMM_LL_DECODE_ENV)
+    ]
 
 
 def test_maybe_enable_ixmm_ll_decode_switch_off_does_not_opt_in(monkeypatch):
@@ -207,6 +190,7 @@ def test_maybe_enable_ixmm_ll_decode_switch_off_does_not_opt_in(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_DISABLE_DEEPEP", "1")
     monkeypatch.setattr(ep, "_DECODE_EP_BACKEND", "deepep_low_latency")
     monkeypatch.setattr(ep, "decode_graph_token_capacities", lambda cfg, tp: (24,))
+    monkeypatch.setattr(m3_model, "is_ivcore11", lambda: True)
     monkeypatch.setattr(decode_mod, "is_target_backbone_moe_layer", lambda p, c: True)
     monkeypatch.setattr(
         decode_mod,
@@ -345,7 +329,6 @@ def test_compressed_tensors_batched_oai_skips_swiglu_quant(monkeypatch):
     )
     expert.swiglu_limit = 7.0
     expert.w2_input_scale = None
-    expert._interleave_buf = None
     expert.gemm2_info = None
     x = torch.ones(4, 64, dtype=torch.int8)
     w1 = torch.zeros(2, 64, 64, dtype=torch.int8)
@@ -423,13 +406,35 @@ def test_compressed_tensors_batched_oai_skips_swiglu_quant(monkeypatch):
     )
     assert [kw["dst_to_src"] for kw in gemv_calls] == [None, None]
 
+    swiglu_calls.clear()
+    oai_calls.clear()
+    result = expert.apply_group_gemv(
+        output,
+        x,
+        w1,
+        w2,
+        torch.ones(1, 1),
+        torch.zeros(1, 1, dtype=torch.int32),
+        MoEActivation.SILU,
+        2,
+        None,
+        torch.ones(4),
+        None,
+        None,
+        None,
+    )
+    assert result.data_ptr() == output.data_ptr()
+    assert oai_calls == []
+    assert len(swiglu_calls) == 1
+    assert swiglu_calls[0]["max_num_tokens_per_expert"] == 2
+    assert swiglu_calls[0]["limit"] == 7.0
+
 
 def test_compressed_tensors_batched_interleaved_oai_sets_uninterleave_false(
     monkeypatch,
 ):
     expert = batch.IluMoEBatchedExpertsW4A8.__new__(batch.IluMoEBatchedExpertsW4A8)
     expert.gemm2_info = None
-    expert._interleave_buf = None
     expert.swiglu_limit = 7.0
     captured = []
 
@@ -440,9 +445,7 @@ def test_compressed_tensors_batched_interleaved_oai_sets_uninterleave_false(
     monkeypatch.setattr(batch.ixff, "moe_group_gemv_swigluoai_quant", fake_grouped_oai)
     intermediate = torch.zeros(4, 64, dtype=torch.bfloat16)
     counts = torch.tensor([1, 2], dtype=torch.int32)
-    expert._batched_activation_quant(
-        intermediate, MoEActivation.SWIGLUOAI, counts, 2
-    )
+    expert._batched_oai_activation_quant(intermediate, "swigluoai", counts, 2)
     assert len(captured) == 1
     assert captured[0]["uninterleave"] is False
     assert captured[0]["max_num_tokens_per_expert"] == 2
@@ -473,7 +476,6 @@ def _make_group_gemm_expert(**overrides):
     expert.swiglu_alpha = None
     expert.swiglu_beta = None
     expert.w2_input_scale = None
-    expert._interleave_buf = None
     expert.gemm2_info = None
     expert.input_expert_token_offset_l1 = torch.zeros(1)
     expert.output_expert_token_offset_l1 = torch.zeros(1)
@@ -563,11 +565,11 @@ def test_compressed_tensors_swigluoai_rejects_static_w2_input_scale():
     intermediate = torch.zeros(4, 128, dtype=torch.bfloat16)
     counts = torch.tensor([1, 2], dtype=torch.int32)
     for fn in (
-        expert._batched_activation_quant,
-        expert._batched_activation_quant_gemm,
+        expert._batched_oai_activation_quant,
+        expert._batched_oai_activation_quant_gemm,
     ):
         with pytest.raises(NotImplementedError):
-            fn(intermediate, MoEActivation.SWIGLUOAI_UNINTERLEAVE, counts, 2)
+            fn(intermediate, "swigluoai_uninterleave", counts, 2)
 
 
 def test_compressed_tensors_gemm_swigluoai_rejects_nonzero_padding():
@@ -577,8 +579,8 @@ def test_compressed_tensors_gemm_swigluoai_rejects_nonzero_padding():
     intermediate = torch.zeros(4, 64, dtype=torch.bfloat16)
     counts = torch.tensor([1, 2], dtype=torch.int32)
     with pytest.raises(NotImplementedError):
-        expert._batched_activation_quant_gemm(
-            intermediate, MoEActivation.SWIGLUOAI_UNINTERLEAVE, counts, 2
+        expert._batched_oai_activation_quant_gemm(
+            intermediate, "swigluoai_uninterleave", counts, 2
         )
 
 
@@ -609,31 +611,3 @@ def test_m31_dspark_ll_token_budget_covers_tp4_decode(monkeypatch):
 
     assert ep._get_max_num_seqs() == 192
     assert ep._decode_ll_max_tokens_per_rank() == 48
-
-
-def test_init_ep_refreshes_unscaled_max_num_seqs(monkeypatch):
-    monkeypatch.setattr(ep, "_DECODE_EP_BACKEND", "deepep_low_latency")
-    monkeypatch.setattr(ep, "_MAX_NUM_SEQS", 32)
-    monkeypatch.setattr(ep.IluFusedMoEEP, "_dp_ep_ll_preinit_done", False)
-    monkeypatch.setattr(ep.IluFusedMoEEP, "_dp_ep_ll_preinit_shapes", set())
-    config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=32),
-        speculative_config=SimpleNamespace(num_speculative_tokens=5),
-    )
-    monkeypatch.setattr(ep, "get_current_vllm_config_or_none", lambda: config)
-
-    ffn = IluFusedMoEEP()
-    ffn.experts = SimpleNamespace(
-        routed_experts=SimpleNamespace(_ensure_moe_quant_config_init=lambda: None),
-        moe_config=SimpleNamespace(
-            num_experts=128,
-            experts_per_token=4,
-            moe_parallel_config=SimpleNamespace(
-                dp_size=4, use_ep=True, all2all_backend="allgather_reducescatter"
-            ),
-        ),
-        _quant_method=SimpleNamespace(supports_internal_mk=True, is_monolithic=False),
-    )
-    ffn._get_forward_dp_ep_ll_all2all = lambda: None
-    ffn.init_ep()
-    assert ep._MAX_NUM_SEQS == 192

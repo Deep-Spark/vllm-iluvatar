@@ -41,40 +41,31 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
                 f"IluMoEBatchedExpertsW4A8 requires quant_mode='w4a8', got {self.quant_mode!r}"
             )
 
-    def _batched_activation_quant(
-        self,
-        intermediate: torch.Tensor,
-        activation: MoEActivation,
-        expert_num_tokens: torch.Tensor,
-        max_num_tokens_per_expert: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """GEMM1 output -> INT8 for W2. Batched LL keeps ``dst_to_src=None``."""
-        act_value = getattr(activation, "value", activation)
-        if act_value in (None, "silu", "swiglu"):
-            return ixff.moe_group_gemv_swiglu_quant(
-                input=intermediate,
-                expert_num_tokens=expert_num_tokens,
-                max_num_tokens_per_expert=max_num_tokens_per_expert,
-                limit=self.swiglu_limit,
-            )
-        if act_value not in _SWIGLUOAI_ACTIVATIONS:
-            raise ValueError(
-                "IluMoEBatchedExpertsW4A8: unsupported MoE activation "
-                f"{act_value!r}. Supported activations: "
-                "'silu', 'swiglu', 'swigluoai', 'swigluoai_uninterleave'."
-            )
-        if getattr(self, "w2_input_scale", None) is not None:
-            raise NotImplementedError(
-                "IluMoEBatchedExpertsW4A8: SwiGLU-OAI grouped GEMV does not "
-                "support static w2_input_scale smooth scales"
-            )
-        uninterleave = act_value == "swigluoai_uninterleave"
+    def _batched_oai_params(
+        self, act_value: str
+    ) -> tuple[bool, float, float, float]:
         swiglu_limit = getattr(self, "swiglu_limit", None)
         limit = 7.0 if swiglu_limit is None else float(swiglu_limit)
         alpha = getattr(self, "swiglu_alpha", None)
         beta = getattr(self, "swiglu_beta", None)
         alpha = 1.702 if alpha is None else float(alpha)
         beta = 1.0 if beta is None else float(beta)
+        return act_value == "swigluoai_uninterleave", alpha, beta, limit
+
+    def _batched_oai_activation_quant(
+        self,
+        intermediate: torch.Tensor,
+        act_value: str,
+        expert_num_tokens: torch.Tensor,
+        max_num_tokens_per_expert: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """GEMM1 output -> INT8 for W2 (SwiGLU-OAI batched GEMV)."""
+        if getattr(self, "w2_input_scale", None) is not None:
+            raise NotImplementedError(
+                "IluMoEBatchedExpertsW4A8: SwiGLU-OAI grouped GEMV does not "
+                "support static w2_input_scale smooth scales"
+            )
+        uninterleave, alpha, beta, limit = self._batched_oai_params(act_value)
         gemm1 = intermediate
         gemm2_info = getattr(self, "gemm2_info", None)
         if gemm2_info is not None:
@@ -97,21 +88,14 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             limit=limit,
         )
 
-    def _batched_activation_quant_gemm(
+    def _batched_oai_activation_quant_gemm(
         self,
         intermediate: torch.Tensor,
-        activation: MoEActivation,
+        act_value: str,
         num_tokens_per_expert,
         max_num_tokens_per_expert: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """GEMM1 output -> INT8 for W2 (grouped GEMM format-0 layout)."""
-        act_value = getattr(activation, "value", activation)
-        if act_value not in _SWIGLUOAI_ACTIVATIONS:
-            raise ValueError(
-                "IluMoEBatchedExpertsW4A8: unsupported grouped GEMM activation "
-                f"{act_value!r}. Supported activations: "
-                "'swigluoai', 'swigluoai_uninterleave'."
-            )
+        """GEMM1 output -> INT8 for W2 (SwiGLU-OAI grouped GEMM format-0)."""
         if getattr(self, "w2_input_scale", None) is not None:
             raise NotImplementedError(
                 "IluMoEBatchedExpertsW4A8: grouped GEMM SwiGLU-OAI does not "
@@ -130,13 +114,7 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
                 f"non-padded W2 input (logical={logical}, pad={pad}); the "
                 "expert token offset table assumes inter_size // 2 channels"
             )
-        uninterleave = act_value == "swigluoai_uninterleave"
-        swiglu_limit = getattr(self, "swiglu_limit", None)
-        limit = 7.0 if swiglu_limit is None else float(swiglu_limit)
-        alpha = getattr(self, "swiglu_alpha", None)
-        beta = getattr(self, "swiglu_beta", None)
-        alpha = 1.702 if alpha is None else float(alpha)
-        beta = 1.0 if beta is None else float(beta)
+        uninterleave, alpha, beta, limit = self._batched_oai_params(act_value)
 
         if isinstance(num_tokens_per_expert, torch.Tensor):
             expert_num_tokens = num_tokens_per_expert.to(
@@ -382,12 +360,21 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             dense_tokens_per_experts=dense_tokens_per_experts,
         )
 
-        output_2, a2_scale = self._batched_activation_quant(
-            output_1,
-            activation,
-            expert_num_tokens_gpu,
-            max_num_tokens_per_expert,
-        )
+        act_value = getattr(activation, "value", activation)
+        if act_value in _SWIGLUOAI_ACTIVATIONS:
+            output_2, a2_scale = self._batched_oai_activation_quant(
+                output_1,
+                act_value,
+                expert_num_tokens_gpu,
+                max_num_tokens_per_expert,
+            )
+        else:
+            output_2, a2_scale = ixff.moe_group_gemv_swiglu_quant(
+                input=output_1,
+                expert_num_tokens=expert_num_tokens_gpu,
+                max_num_tokens_per_expert=max_num_tokens_per_expert,
+                limit=self.swiglu_limit,
+            )
 
         w4a8_group_gemv(
             input=output_2,
@@ -491,9 +478,9 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
 
         act_value = getattr(activation, "value", activation)
         if act_value in _SWIGLUOAI_ACTIVATIONS:
-            output_2, a2_scale = self._batched_activation_quant_gemm(
+            output_2, a2_scale = self._batched_oai_activation_quant_gemm(
                 output_1,
-                activation,
+                act_value,
                 expert_tokens_meta.expert_num_tokens,
                 max_num_tokens_per_expert,
             )

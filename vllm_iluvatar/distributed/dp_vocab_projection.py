@@ -27,6 +27,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
 logger = init_logger(__name__)
 _active_projection: ContextVar[DPVocabController | None] = ContextVar(
     "ilu_dp_vocab_projection", default=None
@@ -80,10 +82,12 @@ class DPVocabProjection:
         group_size: int,
         *,
         fp8_mtp: bool = False,
+        use_ixf_linear_for_small_m: bool = False,
     ) -> None:
         _validate_projection_geometry(weight, capacity, len(ranks), group_size)
         self.fp8_mtp = fp8_mtp
         self.capacity = capacity
+        self.use_ixf_linear_for_small_m = use_ixf_linear_for_small_m
         self.group_size = group_size
         self.vocab_size, self.hidden_size = weight.shape
         self.dtype, self.device = weight.dtype, weight.device
@@ -174,7 +178,11 @@ class DPVocabProjection:
             )
         # Keep MTP target projection on the same BF16 matmul as the local head.
         elif (
-            gathered.shape[0] > 64
+            (
+                gathered.shape[0] <= 256
+                if getattr(self, "use_ixf_linear_for_small_m", False)
+                else gathered.shape[0] > 64
+            )
             and gathered.is_cuda
             and not self.fp8_mtp
             and gathered.dtype in (torch.float16, torch.bfloat16)
@@ -211,8 +219,10 @@ class DPVocabController:
         ):
             raise ValueError("MTP and dynamic capacity require maxseq*(K+1), K>=1")
         self.projector = projector
-        self.heads = (target_head, draft_head)
-        self.expected_projections = per_request_bound if projector.fp8_mtp else 2
+        self.heads = (target_head,) if draft_head is None else (target_head, draft_head)
+        self.expected_projections = (
+            1 if draft_head is None else (per_request_bound if projector.fp8_mtp else 2)
+        )
         self.pending_target = False
         self.per_request_bound = per_request_bound
         self.dynamic_capacity_supported = dynamic_capacity_supported
@@ -264,7 +274,11 @@ class DPVocabController:
 
     def project(self, hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         capacity = self._pair_capacity or self.projector.capacity
-        is_draft = self.projector.fp8_mtp and weight is self.heads[1].weight
+        is_draft = (
+            self.projector.fp8_mtp
+            and len(self.heads) > 1
+            and weight is self.heads[1].weight
+        )
         if self._pair_projections is not None:
             if self._pair_projections >= self.expected_projections:
                 raise RuntimeError("Unexpected extra vocabulary projection in one pair")
@@ -432,10 +446,20 @@ def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
     if get_pp_group().world_size != 1:
         raise ValueError("DP vocabulary projection requires PP1")
     draft = runner.speculator
-    if draft is None or not draft.speculative_config.enforce_eager:
-        raise ValueError("DP vocabulary projection requires an eager draft")
+    if draft is None:
+        raise ValueError("DP vocabulary projection requires a draft speculator")
     language = getattr(runner.model, "language_model", runner.model)
     target_head = language.lm_head
+    active_target_head = getattr(
+        runner.model,
+        "active_lm_head",
+        getattr(language, "active_lm_head", target_head),
+    )
+    if active_target_head is not target_head:
+        raise ValueError(
+            "DP vocabulary projection is incompatible with quantized or "
+            "proxied target LM heads"
+        )
     dense_methods = (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
     if not isinstance(target_head.quant_method, dense_methods):
         raise ValueError("DP vocabulary projection requires a dense target head")
@@ -443,41 +467,55 @@ def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
         AutoRegressiveSpeculator,
     )
 
-    fp8_mtp = isinstance(draft, AutoRegressiveSpeculator)
-    if fp8_mtp:
-        get_head = getattr(draft.model, "get_dp_vocab_fp8_head", None)
+    fp8_mtp = False
+    if isinstance(draft, AutoRegressiveSpeculator):
+        draft_model = getattr(draft, "model", None)
+        get_head = getattr(draft_model, "get_dp_vocab_fp8_head", None)
         draft_head = get_head() if get_head is not None else None
-        if (
-            draft_head is None
-            or draft.use_local_argmax_reduction
-            or draft.num_speculative_steps < 1
-            or target_head.weight.dtype != torch.bfloat16
-            or draft_head.tp_size != tp_size
-            or getattr(target_head, "tp_size", 1) != tp_size
-            or draft_head.weight.shape != target_head.weight.shape
-            or draft_head.weight.device != target_head.weight.device
-            or draft_head.weight.dtype != torch.float8_e4m3fn
-            or group_size < 2
-            # Both the TP-local and DP-sharded paths can reach FP8 GEMM.
-            or draft_head.weight.ndim != 2
-            or draft_head.weight.shape[1] < 64
-            or draft_head.weight.shape[1] % 64
-            or draft_head.weight.stride(1) != 1
-            or draft_head.weight.stride(0) < draft_head.weight.shape[1]
-            or not _valid_row_scales(
-                getattr(draft_head, "weight_scale", None),
-                draft_head.weight.shape[0],
-                draft_head.weight.device,
-            )
-            # Only TP1 slices FP8 weights into additional DP shards.
-            or (
-                tp_size == 1
-                and (
-                    not draft_head.weight.is_contiguous()
-                    or draft_head.weight.shape[0] % (32 * group_size)
+        if draft_head is not None:
+            if not getattr(
+                getattr(draft, "speculative_config", None), "enforce_eager", False
+            ):
+                raise ValueError("DP vocabulary projection requires an eager draft")
+            fp8_mtp = True
+            if (
+                draft.use_local_argmax_reduction
+                or draft.num_speculative_steps < 1
+                or target_head.weight.dtype != torch.bfloat16
+                or draft_head.tp_size != tp_size
+                or getattr(target_head, "tp_size", 1) != tp_size
+                or draft_head.weight.shape != target_head.weight.shape
+                or draft_head.weight.device != target_head.weight.device
+                or draft_head.weight.dtype != torch.float8_e4m3fn
+                or group_size < 2
+                # Both the TP-local and DP-sharded paths can reach FP8 GEMM.
+                or draft_head.weight.ndim != 2
+                or draft_head.weight.shape[1] < 64
+                or draft_head.weight.shape[1] % 64
+                or draft_head.weight.stride(1) != 1
+                or draft_head.weight.stride(0) < draft_head.weight.shape[1]
+                or not _valid_row_scales(
+                    getattr(draft_head, "weight_scale", None),
+                    draft_head.weight.shape[0],
+                    draft_head.weight.device,
                 )
-            )
-        ):
+                # Only TP1 slices FP8 weights into additional DP shards.
+                or (
+                    tp_size == 1
+                    and (
+                        not draft_head.weight.is_contiguous()
+                        or draft_head.weight.shape[0] % (32 * group_size)
+                    )
+                )
+            ):
+                raise ValueError(
+                    "DP vocabulary projection requires a single FP8 MTP head with aligned shards"
+                )
+        elif tp_size == 1 and draft.num_speculative_steps >= 1:
+            # Target-only projection for TP1 autoregressive drafts without an
+            # FP8 DP draft head (e.g., W4A8 or CUDA-graphed MTP drafts).
+            draft_head = None
+        else:
             raise ValueError(
                 "DP vocabulary projection requires a single FP8 MTP head with aligned shards"
             )
@@ -486,6 +524,8 @@ def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
         and draft.__class__.__name__ == "DSparkSpeculator"
         and draft._draft_topk is None
     ):
+        if not draft.speculative_config.enforce_eager:
+            raise ValueError("DP vocabulary projection requires an eager draft")
         draft_head = draft.model.lm_head
         if not isinstance(draft_head.quant_method, dense_methods):
             raise ValueError("DP vocabulary projection requires a dense DSpark head")
@@ -503,20 +543,28 @@ def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
 
 def dp_vocab_projection_signature(runner, group_size: int) -> tuple:
     """Describe the collective shape only after all local checks pass."""
-    target, _, fp8_mtp, capacity = _projection_inputs(runner, group_size)
+    target, draft_head, fp8_mtp, capacity = _projection_inputs(runner, group_size)
     weight = target.weight
     ranks = get_dp_group().ranks
     _validate_projection_geometry(weight, capacity, len(ranks), group_size)
     # Device ordinals and storage addresses are rank-local.
-    return (tuple(weight.shape), weight.dtype, fp8_mtp, capacity, tuple(ranks))
+    return (
+        tuple(weight.shape),
+        weight.dtype,
+        fp8_mtp,
+        draft_head is not None,
+        capacity,
+        tuple(ranks),
+    )
 
 
 def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     """Install the opt-in policy after all target and draft weights are loaded.
 
-    Requires PP1 and an eager draft. DSpark requires TP1. With TP-sharded
-    FP8 MTP, only the BF16 target projection is distributed across DP peers
-    on the same TP lane. The draft keeps its native per-shard arithmetic.
+    Requires PP1. Supports eager DSpark (TP1), eager FP8 MTP (TP1/TP>1; with
+    TP-sharded FP8 MTP only the BF16 target projection is distributed across
+    DP peers on the same TP lane), and target-only AutoRegressiveSpeculator
+    (TP1, e.g. W4A8 or CUDA-graphed MTP drafts).
     Prompt-logprob projections outside the sampler scope retain the original
     implementation. The whole fixed-size subgroup is initialized collectively
     before memory profiling so its buffers are included in the KV budget.
@@ -530,6 +578,8 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
         group_size,
         fp8_mtp=fp8_mtp,
     )
+    if draft_head is None and is_ivcore30():
+        owner.use_ixf_linear_for_small_m = True
     owner.project(owner.dummy, target_head.weight)
     torch.cuda.synchronize()
     # Ray's compiled DAG can bypass Worker.sample_tokens. Keep one common
@@ -553,7 +603,7 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     runner.sample = controller.wrap_sample(runner.sample)
     if fp8_mtp:
         draft.sample_draft = controller.wrap_sequential(draft.sample_draft)
-    else:
+    elif draft_head is not None:
         draft._sample_sequential = controller.wrap_sequential(draft._sample_sequential)
     draft.propose = controller.wrap_propose(draft.propose)
     runner._ilu_dp_vocab_projection = controller

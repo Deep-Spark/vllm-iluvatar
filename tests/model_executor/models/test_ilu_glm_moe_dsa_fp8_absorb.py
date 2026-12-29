@@ -336,3 +336,68 @@ def test_v_up_outputs_view_and_graph(fp8_absorb):
         assert captured is output
         torch.testing.assert_close(output, mla._v_up_proj(x), atol=0, rtol=0)
         assert torch.all(storage[7] == 123)
+
+
+@cuda_only
+@pytest.mark.parametrize("tokens", [8, 64])
+@torch.inference_mode()
+def test_hy4_opt_in_pairs_block_fp8_preparation_and_execution(monkeypatch, tokens):
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_glm_kv_b_w8a16 import (
+        IluFp8ToGlmKVBProjW8A16Method,
+    )
+    from vllm_iluvatar.models.glm_moe_dsa.perf import config, hy4
+
+    if not config.is_ivcore30():
+        pytest.skip("requires ivcore30")
+    context = SimpleNamespace(
+        base_quant_config=None,
+        original_method=None,
+        group=SimpleNamespace(
+            weights=SimpleNamespace(
+                source=SimpleNamespace(extra={"block_shape": [128, 128]})
+            )
+        ),
+    )
+    proj = torch.nn.Module()
+    proj.quant_method = IluFp8ToGlmKVBProjW8A16Method(context)
+    proj.bmm_geom = _make_kv_b_proj().bmm_geom
+    outer = SimpleNamespace(kv_b_proj=proj)
+    select = fp8_mod.IluGlmMoeDsaFp8MLAAttention.sparse_mla_cls.fget
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8", "1")
+    monkeypatch.delenv("VLLM_ILU_GLM_DSA_PERF", raising=False)
+    assert select(outer) is fp8_mod.IluGlmMoeDsaSparseMLA
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_PERF", "1")
+    assert select(outer) is hy4.Hy4SparseMLA
+
+    def init(self):
+        torch.nn.Module.__init__(self)
+        self.kv_b_proj = proj
+
+    monkeypatch.setattr(fp8_mod.IluGlmMoeDsaSparseMLA, "__init__", init)
+    mla = select(outer)()
+    g = torch.Generator(device="cuda").manual_seed(501)
+    n = _HEADS * (_NOPE + _V)
+    w = torch.randn(n, _LORA, device="cuda", generator=g).to(_FP8)
+    scales = torch.rand(n // 128, _LORA // 128, device="cuda", generator=g) + 0.05
+    ref = (w.float() * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)).view(
+        _HEADS, _NOPE + _V, _LORA
+    )
+    proj.weight = torch.nn.Parameter(w, requires_grad=False)
+    proj.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
+    proj.quant_method.process_weights_after_loading(proj)
+    assert not hasattr(proj, "weight")
+    q = torch.randn(tokens, _HEADS, _NOPE + 64, generator=g, device="cuda").bfloat16()[
+        ..., :_NOPE
+    ]
+    x = torch.randn(tokens, _HEADS, _LORA, generator=g, device="cuda").bfloat16()
+    output = torch.empty((tokens, _HEADS * _V), device="cuda", dtype=torch.bfloat16)
+    k = mla._k_up_proj(q)
+    assert mla._v_up_proj(x, outputs=output) is output
+    for actual, expected in (
+        (k, torch.einsum("thp,hpl->thl", q.float(), ref[:, :_NOPE])),
+        (
+            output.view(tokens, _HEADS, _V),
+            torch.einsum("thl,hvl->thv", x.float(), ref[:, _NOPE:]),
+        ),
+    ):
+        assert (actual.float() - expected).norm() / expected.norm() < 0.06

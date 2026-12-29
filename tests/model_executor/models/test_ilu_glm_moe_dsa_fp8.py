@@ -70,6 +70,137 @@ def test_dequant_indexer_wk_rejects_unpaired_scale():
         list(dequant_indexer_wk([(_SCALE, _block_scale())]))
 
 
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("use_fp8", [False, True])
+def test_indexer_rows_swapped_once_by_loader(monkeypatch, draft, use_fp8):
+    from vllm_iluvatar.models.glm_moe_dsa import model, mtp
+
+    cls = mtp.IluGlmMoeDsaMTP if draft else model.IluGlmMoeDsaModel
+    module = cls.__new__(cls)
+    torch.nn.Module.__init__(module)
+    module.config = SimpleNamespace(
+        num_hidden_layers=1,
+        num_nextn_predict_layers=1,
+        n_routed_experts=1,
+        index_head_dim=128,
+    )
+    module.indexer = SimpleNamespace(use_fp8_indexer=use_fp8)
+    if draft:
+        monkeypatch.setattr(
+            mtp, "fused_moe_make_expert_params_mapping", lambda *a, **kw: []
+        )
+        module.model = SimpleNamespace(mtp_start_layer_idx=1, num_mtp_layers=1)
+    else:
+        module.get_expert_mapping = lambda: []
+    src = ("model.layers.1." if draft else "layers.0.") + "self_attn.indexer."
+    dst = src.replace("layers.1.", "layers.1.mtp_block.")
+    rows = torch.arange(256, dtype=torch.float32)
+    weights = {
+        "wq_b.weight": rows[:, None],
+        "wq_b.weight_scale_inv": rows,
+        "k_norm.bias": rows[:128],
+    }
+    params = {
+        dst + k: torch.nn.Parameter(torch.empty_like(v), requires_grad=False)
+        for k, v in weights.items()
+    }
+    wk = torch.nn.Parameter(
+        torch.empty(128, 1, dtype=torch.bfloat16), requires_grad=False
+    )
+
+    def load_wk(param, value, shard):
+        assert shard == 0
+        param.data.copy_(value)
+
+    wk.weight_loader = load_wk
+    params[dst + "wk_weights_proj.weight"] = wk
+    module.named_parameters = lambda: iter(params.items())
+    weights["wk.weight"] = rows[:128, None].bfloat16()
+    loaded = module.load_weights(
+        dequant_indexer_wk((src + k, v) for k, v in weights.items())
+    )
+    assert loaded == params.keys()
+    for name, value in weights.items():
+        expected = value[torch.arange(value.shape[0]) ^ 64] if use_fp8 else value
+        torch.testing.assert_close(
+            params[dst + name.replace("wk.", "wk_weights_proj.")],
+            expected,
+            rtol=0,
+            atol=0,
+        )
+
+
+def test_dense_w4a8_only_selects_exact_projection_suffixes(monkeypatch):
+    from vllm_iluvatar.models.glm_moe_dsa.perf import projections
+
+    monkeypatch.setenv("VLLM_ILU_GLM_DENSE_W4A8_TARGETS", "o_proj, q_b_proj")
+    monkeypatch.setenv("VLLM_ILU_GLM_DENSE_W4A8_GROUP_SIZE", "0")
+    monkeypatch.setenv("VLLM_ILU_GLM_DENSE_W4A8_PANEL4D", "1")
+    layers = torch.nn.ModuleList([torch.nn.Module() for _ in range(3)])
+    for layer, name in zip(layers, ("o_proj", "q_b_proj", "other_o_proj")):
+        layer.prefix = "model.layers.0.self_attn." + name
+    projections.configure_dense_w4a8(layers)
+    assert layers[0]._ilu_dense_w4a8_config == (0, True)
+    assert layers[1]._ilu_dense_w4a8_config == (0, True)
+    assert not hasattr(layers[2], "_ilu_dense_w4a8_config")
+    monkeypatch.setenv("VLLM_ILU_GLM_DENSE_W4A8_TARGETS", "q_b_proj")
+    monkeypatch.setenv("VLLM_ILU_GLM_DENSE_W4A8_GROUP_SIZE", "128")
+    other = torch.nn.Module()
+    other.prefix = layers[1].prefix
+    projections.configure_dense_w4a8(other)
+    assert other._ilu_dense_w4a8_config == (128, True)
+    assert layers[1]._ilu_dense_w4a8_config == (0, True)
+
+
+def test_dense_w4a8_validation_rejects_mismatched_scales_and_group_sizes():
+    from vllm_iluvatar.model_executor.layers.quantization.common.dense_w4a8 import (
+        should_convert_dense_w4a8,
+    )
+
+    class _FakeCudaTensor:
+        def __init__(self, shape):
+            self.shape = shape
+            self.ndim = len(shape)
+            self.is_cuda = True
+
+        def numel(self):
+            total = 1
+            for dim in self.shape:
+                total *= dim
+            return total
+
+    layer = SimpleNamespace(
+        weight=_FakeCudaTensor((256, 256)),
+        weight_block_size=(128, 128),
+        weight_scale_inv=_FakeCudaTensor((2, 2)),
+    )
+    assert should_convert_dense_w4a8(layer, 0)
+    assert should_convert_dense_w4a8(layer, 128)
+    assert not should_convert_dense_w4a8(layer, 512)
+    with pytest.raises(ValueError, match="group size"):
+        should_convert_dense_w4a8(layer, 64)
+
+    bad_scale = SimpleNamespace(
+        weight=_FakeCudaTensor((256, 256)),
+        weight_block_size=(128, 128),
+        weight_scale_inv=_FakeCudaTensor((1, 2)),
+    )
+    assert not should_convert_dense_w4a8(bad_scale, 0)
+
+    chan_layer = SimpleNamespace(
+        weight=_FakeCudaTensor((256, 256)),
+        weight_scale=_FakeCudaTensor((2,)),
+        logical_widths=[128, 128],
+    )
+    assert should_convert_dense_w4a8(chan_layer, 0)
+    bad_chan = SimpleNamespace(
+        weight=_FakeCudaTensor((256, 256)),
+        weight_scale=_FakeCudaTensor((3,)),
+        logical_widths=[128, 128],
+    )
+    assert not should_convert_dense_w4a8(bad_chan, 0)
+
+
 class _Scheme:
     pass
 
@@ -334,3 +465,494 @@ def test_draft_fp8_head_preserves_source_and_replays_graph(tokens, default_vllm_
         graph.replay()
         expected = proxy.quant_method.apply(proxy, x).argmax(dim=-1)
         torch.testing.assert_close(ids, expected, rtol=0, atol=0)
+
+
+def test_fp8_indexer_shared_logits_buf_opt_in_and_weakref_release(monkeypatch):
+    import gc
+
+    from vllm_iluvatar.models.glm_moe_dsa import attention as attn_mod
+    from vllm_iluvatar.models.glm_moe_dsa.perf import indexer
+
+    ctx: dict[str, object] = {}
+    fake_vllm_cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=ctx)
+    )
+    monkeypatch.setattr(attn_mod, "get_current_vllm_config", lambda: fake_vllm_cfg)
+    cache_cfg = SimpleNamespace(block_size=64)
+
+    # Default (no shared_logits_shape): zero resident logits buffer allocated.
+    assert indexer.logits_shape(
+        SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=32),
+            speculative_config=SimpleNamespace(num_speculative_tokens=3),
+            compilation_config=SimpleNamespace(max_cudagraph_capture_size=128),
+            model_config=SimpleNamespace(max_model_len=4097),
+        )
+    ) == (160, 4104)
+    indexer._BUFFERS.clear()
+    c_off = attn_mod.IluGlmMoeDsaIndexerCache(
+        head_dim=128,
+        dtype=torch.uint8,
+        prefix="layer0.k_cache",
+        cache_config=cache_cfg,
+        shared_logits_shape=None,
+    )
+    assert c_off.cache_width == 132
+    assert c_off.logits_buffer is None
+    assert len(indexer._BUFFERS) == 0
+
+    # Opt-in with eager device allocation (before bind_kv_cache / KV profiling)
+    # shares one tensor across layers and releases cleanly on unbind / GC.
+    c1 = attn_mod.IluGlmMoeDsaIndexerCache(
+        head_dim=128,
+        dtype=torch.uint8,
+        prefix="layer1.k_cache",
+        cache_config=cache_cfg,
+        shared_logits_shape=(16, 64),
+        shared_logits_device=torch.device("cpu"),
+    )
+    c2 = attn_mod.IluGlmMoeDsaIndexerCache(
+        head_dim=128,
+        dtype=torch.uint8,
+        prefix="layer2.k_cache",
+        cache_config=cache_cfg,
+        shared_logits_shape=(16, 64),
+        shared_logits_device=torch.device("cpu"),
+    )
+    assert c1.logits_buffer is not None
+    assert c1.logits_buffer is c2.logits_buffer
+    assert tuple(c1.logits_buffer.shape) == (16, 64)
+    assert c1.logits_buffer.dtype == torch.bfloat16
+    assert len(indexer._BUFFERS) == 1
+
+    # Unbinding / empty kv_cache detaches logits_buffer; once all holders drop,
+    # WeakValueDictionary releases the backing storage.
+    c1.bind_kv_cache(torch.tensor([]))
+    assert c1.logits_buffer is None
+    assert len(indexer._BUFFERS) == 1
+    c2.clear_logits_buffer()
+    assert c2.logits_buffer is None
+    ctx.clear()
+    del c1, c2
+    gc.collect()
+    assert len(indexer._BUFFERS) == 0
+
+
+def test_glm_moe_bias_dtype_default_isolated_from_opt_in_flags(monkeypatch):
+    from vllm_iluvatar.models.glm_moe_dsa import model as glm_model
+
+    cfg = SimpleNamespace(
+        hidden_size=64,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        n_shared_experts=None,
+        routed_scaling_factor=1.0,
+        hidden_act="silu",
+        topk_method="noaux_tc",
+        norm_topk_prob=True,
+        n_group=1,
+        topk_group=1,
+        scoring_func="sigmoid",
+    )
+    pcfg = SimpleNamespace(
+        tensor_parallel_size=1,
+        data_parallel_size=1,
+        enable_expert_parallel=False,
+    )
+
+    monkeypatch.setattr(glm_model, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(
+        glm_model,
+        "GateLinear",
+        lambda *a, **kw: SimpleNamespace(out_dtype=kw.get("out_dtype")),
+    )
+    monkeypatch.setattr(glm_model, "FusedMoEFactory", lambda **kw: SimpleNamespace())
+    monkeypatch.setattr(glm_model.IluGlmMoeDsaMoE, "init_ep", lambda self: None)
+
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        monkeypatch.setattr(glm_model, "is_ivcore30", lambda: True)
+        monkeypatch.delenv("VLLM_ILU_GLM_IXMM_LL_DECODE", raising=False)
+        monkeypatch.delenv("VLLM_ILU_MOE_PACKED_INT8_DECODE", raising=False)
+        moe_default = glm_model.IluGlmMoeDsaMoE(cfg, pcfg, quant_config=None)
+        assert moe_default.gate.e_score_correction_bias.dtype == torch.bfloat16
+
+        monkeypatch.setenv("VLLM_ILU_GLM_IXMM_LL_DECODE", "1")
+        moe_ixmm = glm_model.IluGlmMoeDsaMoE(cfg, pcfg, quant_config=None)
+        assert moe_ixmm.gate.e_score_correction_bias.dtype == torch.float32
+
+        monkeypatch.delenv("VLLM_ILU_GLM_IXMM_LL_DECODE", raising=False)
+        monkeypatch.setenv("VLLM_ILU_MOE_PACKED_INT8_DECODE", "1")
+        moe_packed = glm_model.IluGlmMoeDsaMoE(cfg, pcfg, quant_config=None)
+        assert moe_packed.gate.e_score_correction_bias.dtype == torch.float32
+
+        monkeypatch.setattr(glm_model, "is_ivcore30", lambda: False)
+        moe_mr = glm_model.IluGlmMoeDsaMoE(cfg, pcfg, quant_config=None)
+        assert moe_mr.gate.e_score_correction_bias.dtype == torch.bfloat16
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+
+def test_glm_ixmm_ll_capacities_target_filter_and_draft_isolation(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_ixmm_ll_decode as ixmm_ll,
+    )
+    from vllm_iluvatar.models.glm_moe_dsa import model as glm_model
+
+    class _StubMLP(torch.nn.Module):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.tp_size = 1
+            self.shared_experts = object()
+            self._ixmm_ll_decode_enabled = False
+            self.experts = SimpleNamespace(
+                routed_experts=SimpleNamespace(),
+                moe_config=SimpleNamespace(ep_size=16, pcp_size=1),
+            )
+
+    monkeypatch.setattr(glm_model, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_GLM_IXMM_LL_DECODE", "1")
+    monkeypatch.setattr(
+        glm_model, "decode_graph_token_capacities", lambda _cfg, _tp: (4, 8)
+    )
+    monkeypatch.setattr(
+        glm_model.IluGlmMoeDsaDecoderLayer,
+        "mla_attention_cls",
+        lambda *a, **kw: torch.nn.Identity(),
+    )
+    monkeypatch.setattr(glm_model, "IluGlmMoeDsaMoE", _StubMLP)
+    monkeypatch.setattr(glm_model, "RMSNorm", lambda *a, **kw: torch.nn.Identity())
+
+    hf_cfg = SimpleNamespace(
+        hidden_size=64,
+        num_hidden_layers=78,
+        num_attention_heads=4,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=8,
+        v_head_dim=16,
+        q_lora_rank=16,
+        kv_lora_rank=32,
+        n_routed_experts=16,
+        first_k_dense_replace=3,
+        rms_norm_eps=1e-6,
+    )
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_cfg),
+        cache_config=SimpleNamespace(),
+        quant_config=None,
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            data_parallel_size=16,
+            expert_placement_strategy="linear",
+            use_ubatching=False,
+            enable_eplb=False,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[2, 4, 8, 16]),
+        speculative_config=SimpleNamespace(enforce_eager=False),
+    )
+
+    # 1) MAX_TOKENS=2 filters target caps (4, 8) to empty -> target NOT enabled.
+    monkeypatch.setenv("VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS", "2")
+    t_empty = glm_model.IluGlmMoeDsaDecoderLayer(vllm_cfg, prefix="model.layers.5")
+    assert not hasattr(t_empty.mlp.experts.routed_experts, ixmm_ll._CAPACITIES_ATTR)
+    assert t_empty.mlp._ixmm_ll_decode_enabled is False
+
+    # 2) MAX_TOKENS=4 keeps only (4,) on target (never leaks draft caps 1, 2).
+    monkeypatch.setenv("VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS", "4")
+    t_partial = glm_model.IluGlmMoeDsaDecoderLayer(vllm_cfg, prefix="model.layers.5")
+    assert getattr(t_partial.mlp.experts.routed_experts, ixmm_ll._CAPACITIES_ATTR) == (
+        4,
+    )
+    assert t_partial.mlp._ixmm_ll_decode_enabled is True
+
+    # 3) Draft layer (>= num_hidden_layers) gets draft caps filtered by MAX_TOKENS.
+    from vllm_iluvatar.models.glm_moe_dsa.perf import config
+
+    monkeypatch.setattr(config, "is_ivcore30", lambda: True)
+    monkeypatch.delenv("VLLM_ILU_GLM_DSA_PERF", raising=False)
+    disabled = glm_model.IluGlmMoeDsaDecoderLayer(vllm_cfg, prefix="model.layers.78")
+    assert not disabled.mlp._ixmm_ll_decode_enabled
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_PERF", "1")
+    d_partial = glm_model.IluGlmMoeDsaDecoderLayer(vllm_cfg, prefix="model.layers.78")
+    assert getattr(d_partial.mlp.experts.routed_experts, ixmm_ll._CAPACITIES_ATTR) == (
+        1,
+        2,
+        4,
+    )
+    assert d_partial.mlp._ixmm_ll_decode_enabled is True
+
+    # 4) Unbounded MAX_TOKENS=0: target keeps (4, 8), draft gets (1, 2, 4, 8, 16).
+    monkeypatch.setenv("VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS", "0")
+    t_full = glm_model.IluGlmMoeDsaDecoderLayer(vllm_cfg, prefix="model.layers.5")
+    d_full = glm_model.IluGlmMoeDsaDecoderLayer(vllm_cfg, prefix="model.layers.78")
+    assert getattr(t_full.mlp.experts.routed_experts, ixmm_ll._CAPACITIES_ATTR) == (
+        4,
+        8,
+    )
+    assert getattr(d_full.mlp.experts.routed_experts, ixmm_ll._CAPACITIES_ATTR) == (
+        1,
+        2,
+        4,
+        8,
+        16,
+    )
+
+
+@pytest.mark.parametrize("group_size", [0, 128])
+def test_quantize_w4a8_mse_chunk_shared_per_channel_and_grouped(
+    monkeypatch, group_size
+):
+    import sys
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import (
+        dense_w4a8 as dw4,
+    )
+    from vllm_iluvatar.models.glm_moe_dsa.perf import projections
+
+    rng = torch.Generator(device="cpu").manual_seed(1234 + group_size)
+    w = torch.randn((32, 256), generator=rng, dtype=torch.bfloat16)
+    chunk = w.float()
+
+    q_actual, s_actual = dw4.quantize_w4a8_mse_chunk(chunk, group_size)
+
+    # Independent reference MSE search
+    c, k = chunk.shape
+    eff_gs = group_size if group_size > 0 else k
+    ng = k // eff_gs
+    cg = chunk.view(c, ng, eff_gs)
+    amax = cg.abs().amax(dim=2, keepdim=True)
+    best_err = torch.full((c, ng), float("inf"))
+    best_s = (amax / 7.0).clamp(min=1e-8).squeeze(-1)
+    for ratio in dw4._MSE_CLIP_RATIOS:
+        s = (amax * ratio / 7.0).clamp(min=1e-8)
+        q = torch.round(cg / s).clamp(-8, 7)
+        err = ((q * s - cg) ** 2).mean(dim=2)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_s = torch.where(better, s.squeeze(-1), best_s)
+    q_ref = (
+        torch.round(cg / best_s.unsqueeze(-1)).clamp(-8, 7).to(torch.int8).view(c, k)
+    )
+    s_ref = best_s if group_size > 0 else best_s.squeeze(-1)
+
+    assert torch.equal(q_actual, q_ref)
+    assert torch.equal(s_actual, s_ref)
+
+    # Verify projections._quantize_head delegates to the same helper
+    captured_q: list[torch.Tensor] = []
+
+    def _fake_preswizzle(q_kn: torch.Tensor, panel_n: int = 0) -> torch.Tensor:
+        captured_q.append(q_kn.clone())
+        # Pack dummy [1, K, N//2] matching expected slice shape
+        return torch.zeros(
+            (1, q_kn.shape[1], q_kn.shape[2] // 2), dtype=torch.int8, device=q_kn.device
+        )
+
+    fake_ixmm_mod = SimpleNamespace(preswizzle_w4a8_weight=_fake_preswizzle)
+    monkeypatch.setitem(sys.modules, "ixmm.gemm.i4_i8_fp16", fake_ixmm_mod)
+    _packed, lm_scale = projections._quantize_head(w, group_size, chunk_rows=32)
+    assert len(captured_q) == 1
+    assert torch.equal(captured_q[0].squeeze(0).transpose(0, 1), q_actual)
+    expected_lm_scale = (
+        s_actual.transpose(0, 1).unsqueeze(0).contiguous()
+        if group_size > 0
+        else s_actual.unsqueeze(0).contiguous()
+    )
+    assert torch.equal(lm_scale, expected_lm_scale)
+
+
+@pytest.mark.parametrize("tp,valid", [(1, True), (2, True), (4, False), (8, False)])
+def test_w4_vocab_checks_local_n_before_packing(monkeypatch, tp, valid):
+    from vllm_iluvatar.models.glm_moe_dsa.perf.projections import supports_w4_head
+
+    w = SimpleNamespace(
+        is_cuda=True, ndim=2, dtype=torch.bfloat16, shape=(154880 // tp, 6144)
+    )
+    assert supports_w4_head(w, 128) is valid
+    assert not supports_w4_head(w, 320)
+    if not valid:
+        from vllm_iluvatar.models.glm_moe_dsa import fp8_mtp
+        from vllm_iluvatar.models.glm_moe_dsa.perf import projections
+
+        factory = Mock()
+        monkeypatch.setattr(fp8_mtp, "_Fp8DraftLMHeadProxy", factory)
+        monkeypatch.setenv("VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE", "128")
+        layer = SimpleNamespace(_fp8_head_proxy=None)
+        head = SimpleNamespace(weight=w)
+        projections.refresh_draft(layer, head, None, True)
+        projections.refresh_draft(layer, head, None, True)
+        assert layer._fp8_head_proxy is factory.return_value
+        factory.assert_called_once_with(head, None)
+        factory.return_value.refresh.assert_called_once_with(head)
+    w.shape = (128, 128)
+    assert not supports_w4_head(w, 128)
+
+
+@pytest.mark.parametrize("mode", ["w4", "group_mismatch", "pack_failed"])
+@torch.inference_mode()
+def test_glm_head_reload_replays_selected_precision(
+    monkeypatch, default_vllm_config, mode
+):
+    from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
+        IluFp8Config,
+    )
+    from vllm_iluvatar.models.glm_moe_dsa import fp8_model, fp8_mtp
+    from vllm_iluvatar.models.glm_moe_dsa.perf import projections
+
+    if not torch.cuda.is_available() or not fp8_mtp.is_ivcore30():
+        pytest.skip("GLM head graphs require ivcore30")
+    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD", "1")
+    monkeypatch.setenv("VLLM_ILU_GLM_TARGET_W4A8_LM_HEAD", "0")
+    monkeypatch.setenv("VLLM_ILU_GLM_MTP_W4A8_LM_HEAD", "1")
+    monkeypatch.setenv("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1")
+    monkeypatch.setenv(
+        "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE",
+        "320" if mode == "group_mismatch" else "128",
+    )
+    if mode == "pack_failed":
+        failed = Mock(side_effect=RuntimeError("packing unavailable"))
+        monkeypatch.setattr(projections, "W4A8HeadProxy", failed)
+
+    def make_head():
+        h = torch.nn.Linear(6144, 512, bias=False, device="cuda", dtype=torch.bfloat16)
+        h.tp_size = 1
+        h.shard_indices = None
+        return h
+
+    target = fp8_model.IluGlmMoeDsaFp8ForCausalLM.__new__(
+        fp8_model.IluGlmMoeDsaFp8ForCausalLM
+    )
+    draft = fp8_mtp.IluGlmMoeDsaFp8MTP.__new__(fp8_mtp.IluGlmMoeDsaFp8MTP)
+    torch.nn.Module.__init__(target)
+    torch.nn.Module.__init__(draft)
+    target.lm_head = make_head()
+    head = make_head()
+    source = head.weight
+    layer = SimpleNamespace(
+        shared_head=SimpleNamespace(head=head), _fp8_head_proxy=None
+    )
+    draft.model = SimpleNamespace(layers={"78": layer})
+    draft.quant_config = IluFp8Config(
+        is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+    )
+    target._ilu_post_weight_reload()
+    draft.refresh_fp8_draft_heads()
+    a, b = target.active_lm_head, layer._fp8_head_proxy
+    assert isinstance(a, projections.W8A8HeadProxy)
+    assert isinstance(
+        b, projections.W4A8HeadProxy if mode == "w4" else fp8_mtp._Fp8DraftLMHeadProxy
+    )
+
+    def addresses():
+        return [t.data_ptr() for p in (a, b) for t in (p.weight, p.weight_scale)]
+
+    pointers = addresses()
+    x = torch.randn(8, 6144, device="cuda", dtype=torch.bfloat16)
+
+    def run():
+        return [p.quant_method.apply(p, x) for p in (a, b)]
+
+    for _ in range(3):
+        initial = run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    # finish_weight_update also refreshes the heads on non-head transfers.
+    draft.refresh_fp8_draft_heads()
+    target._ilu_post_weight_reload()
+    graph.replay()
+    assert addresses() == pointers
+    assert all(torch.equal(a, b) for a, b in zip(out, initial))
+    for i in range(2):
+        for h in (head, target.lm_head):
+            h.load_state_dict({"weight": -h.weight})
+        target._ilu_post_weight_reload()
+        draft.refresh_fp8_draft_heads()
+        assert head.weight is source and head.weight.numel() == 512 * 6144
+        assert target.active_lm_head is a and layer._fp8_head_proxy is b
+        assert addresses() == pointers
+        graph.replay()
+        for actual, eager, original in zip(out, run(), initial):
+            assert torch.equal(actual, eager)
+            assert torch.equal(actual, original) == (i == 1)
+    if mode == "pack_failed":
+        failed.assert_called_once()
+
+
+@pytest.mark.parametrize("panel", [False, True])
+@torch.inference_mode()
+def test_glm_dense_w4a8_does_not_pack_absorbed_kv(
+    monkeypatch, default_vllm_config, panel
+):
+    from vllm_iluvatar.config import ilu_compute
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.linear import (
+        IluFp8LinearMethod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
+        IluFp8Config,
+    )
+    from vllm_iluvatar.models.glm_moe_dsa.fp8_attention import IluGlmMoeDsaFp8SparseMLA
+    from vllm_iluvatar.models.glm_moe_dsa.perf import projections
+
+    if not torch.cuda.is_available() or not projections.config.is_ivcore30():
+        pytest.skip("W4A8 conversion requires ivcore30")
+    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    monkeypatch.setattr(ilu_compute, "fp8_linear_backend", lambda: "w8a8_int8")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_GLM_DENSE_W4A8_TARGETS", "kv_b_proj,o_proj")
+    monkeypatch.setenv("VLLM_ILU_GLM_DENSE_W4A8_PANEL4D", str(int(panel)))
+    monkeypatch.setenv("VLLM_ILU_GLM_DENSE_W4A8_GROUP_SIZE", "128")
+    monkeypatch.setenv("VLLM_ILU_SUPPRESS_W4A8_QUANT_LOG", "0")
+    attn = IluGlmMoeDsaFp8SparseMLA.__new__(IluGlmMoeDsaFp8SparseMLA)
+    torch.nn.Module.__init__(attn)
+    attn.prefix = "model.layers.0.self_attn"
+    attn.o_proj = torch.nn.Module()
+    attn.kv_b_proj = torch.nn.Module()
+    attn.kv_b_proj.bmm_geom = SimpleNamespace(
+        num_heads=8, qk_nope_head_dim=128, v_head_dim=128, kv_lora_rank=512
+    )
+    for name, layer in attn.named_children():
+        layer.prefix = attn.prefix + "." + name
+        layer.weight_block_size = [128, 128]
+        layer.logical_widths = [2048]
+        layer.weight = torch.nn.Parameter(
+            torch.ones((2048, 512), device="cuda", dtype=torch.float8_e4m3fn),
+            requires_grad=False,
+        )
+        layer.weight_scale_inv = torch.nn.Parameter(
+            torch.ones((16, 4), device="cuda"), requires_grad=False
+        )
+    projections.configure_dense_w4a8(attn)
+    for layer in attn.children():
+        config = IluFp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+        )
+        method = IluFp8LinearMethod(config)
+        method.process_weights_after_loading(layer)
+    assert attn.o_proj.weight.ndim == (4 if panel else 3)
+    assert attn.kv_b_proj.weight.ndim == 2
+    attn._build_bf16_absorb()
+    for w in (attn.W_UK, attn.W_UV):
+        assert w.shape == (8, 128, 512)
+        torch.testing.assert_close(w, torch.ones_like(w))
+
+
+def test_glm_perf_scoped_envs_are_opt_in(monkeypatch):
+    from vllm_iluvatar import envs
+    from vllm_iluvatar.models.glm_moe_dsa.perf import config
+
+    config.register_scoped_envs()
+    assert all(envs.is_scoped_env(key) for key in config._SCOPED)
+    monkeypatch.setattr(config, "is_ivcore30", lambda: True)
+    monkeypatch.delenv("VLLM_ILU_GLM_DSA_PERF", raising=False)
+    monkeypatch.setenv("VLLM_ILU_GLM_TARGET_W4A8_LM_HEAD", "1")
+    assert not config.enabled()
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_PERF", "1")
+    assert config.enabled() and config.target_w4()
+    monkeypatch.setattr(config, "is_ivcore30", lambda: False)
+    assert not config.enabled()

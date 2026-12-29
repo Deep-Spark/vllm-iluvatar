@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import ixformer.inference.functions as ixf_ops
 import torch
@@ -64,6 +65,10 @@ from vllm_iluvatar.models.glm_moe_dsa.mtp import (
     IluGlmMoeDsaMultiTokenPredictor,
     IluGlmMoeDsaMultiTokenPredictorLayer,
 )
+from vllm_iluvatar.models.glm_moe_dsa.perf import config as perf_config
+
+if TYPE_CHECKING:
+    from .perf.projections import W4A8HeadProxy
 
 logger = init_logger(__name__)
 
@@ -108,7 +113,7 @@ class _Fp8DraftLMHeadProxy:
 
 class IluGlmMoeDsaFp8MultiTokenPredictorLayer(IluGlmMoeDsaMultiTokenPredictorLayer):
     decoder_layer_cls = IluGlmMoeDsaFp8DecoderLayer
-    _fp8_head_proxy: _Fp8DraftLMHeadProxy | None = None
+    _fp8_head_proxy: _Fp8DraftLMHeadProxy | W4A8HeadProxy | None = None
     _fp8_eh_weight: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def _refresh_eh_weight(
@@ -179,7 +184,8 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
         ):
             return None
         layer = self.model.layers[str(self.model.mtp_start_layer_idx)]
-        return layer._fp8_head_proxy
+        proxy = layer._fp8_head_proxy
+        return proxy if isinstance(proxy, _Fp8DraftLMHeadProxy) else None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # The draft loader is handed the whole checkpoint and filters by spec
@@ -219,8 +225,13 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
     def refresh_fp8_draft_heads(self, *, allow_meta: bool = False) -> None:
         """Requantize after a checkpoint load or a finalized weight transfer."""
         enabled = envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD and is_ivcore30()
+        use_w4 = perf_config.enabled() and perf_config.draft_w4()
         for layer in self.model.layers.values():
-            if not enabled and layer._fp8_head_proxy is None:
+            if not use_w4 and hasattr(layer, "_w4_head_policy"):
+                raise ValueError(
+                    "Changing the MTP head configuration requires recapture"
+                )
+            if not enabled and not use_w4 and layer._fp8_head_proxy is None:
                 continue
             head = layer.shared_head.head
             weight = getattr(head, "weight", None)
@@ -230,6 +241,11 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
                 if allow_meta:
                     continue
                 raise ValueError("FP8 MTP head was not materialized after transfer")
+            if use_w4 and weight is not None:
+                from .perf.projections import refresh_draft
+
+                refresh_draft(layer, head, self.quant_config, enabled)
+                continue
             supported = (
                 enabled
                 and weight is not None

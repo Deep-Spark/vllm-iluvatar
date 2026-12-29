@@ -49,7 +49,7 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
 )
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.ilu_util.arch import is_ivcore11
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 
 logger = init_logger(__name__)
 
@@ -1262,6 +1262,33 @@ def make_propose(orig_propose):
     return propose
 
 
+def _can_skip_subsequent_draft_attn_metadata(self) -> bool:
+    """The model owns step-specific reuse. The worker checks backend constraints."""
+    reuse = getattr(getattr(self, "model", None), "can_reuse_draft_attn_metadata", None)
+    if not callable(reuse) or reuse() is not True:
+        return False
+    attn_groups = getattr(self, "attn_groups", None)
+    if not attn_groups:
+        return False
+    for groups in attn_groups:
+        for group in groups:
+            backend_name = group.backend.get_name()
+            if backend_name == "DEEPSEEK_V32_INDEXER":
+                continue
+            if backend_name == "FLASHMLA_SPARSE":
+                builder = _get_attn_group_builder(group)
+                if (
+                    builder is None
+                    or getattr(builder, "is_deepseek_v4", True)
+                    or getattr(builder, "compress_ratio", 0) != 1
+                    or getattr(builder, "pcp_world_size", 0) != 1
+                ):
+                    return False
+                continue
+            return False
+    return True
+
+
 def make_multi_step_decode(
     orig_msd: Callable[..., None],
 ) -> Callable[..., None]:
@@ -1269,9 +1296,9 @@ def make_multi_step_decode(
     eager tail (``_generate_draft_tail``), which runs the non-graph-safe
     all_gather + argmax + update.
 
-    Done by temporarily wrapping ``run_fullgraph`` on this speculator's decode
-    cudagraph manager for the duration of the community method, so the tail
-    interleaves per step without re-implementing the loop.
+    For GLM DSA MTP FULL graphs with ``skip_topk=True``, also avoids rebuilding
+    unused per-step attention metadata and ``slot_mappings_by_layer`` dicts on
+    draft steps 2..N-1.
     """
 
     @functools.wraps(orig_msd)
@@ -1283,7 +1310,45 @@ def make_multi_step_decode(
         num_tokens_across_dp,
         seq_lens_cpu_upper_bound,
     ):
-        if _use_tp1_full_draft_graph(self):
+        use_tp1_full = _use_tp1_full_draft_graph(self)
+        mgr = self.decode_cudagraph_manager
+        if (
+            mgr is not None
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and not skip_attn
+            and _can_skip_subsequent_draft_attn_metadata(self)
+        ):
+            logger.info_once(
+                "Using fast FULL draft decode loop (skipping redundant "
+                "steps 2..%d attention metadata rebuilds, tp1_full=%s)",
+                self.num_speculative_steps - 1,
+                use_tp1_full,
+            )
+            positions = self.input_buffers.positions[:num_reqs]
+            query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+            idx_mapping = self.idx_mapping[:num_reqs]
+            for step in range(1, self.num_speculative_steps):
+                if self.advance_draft_positions or step == 1:
+                    self.block_tables.compute_slot_mappings(
+                        idx_mapping,
+                        query_start_loc,
+                        positions,
+                        batch_desc.num_tokens,
+                    )
+                    if step == 1:
+                        self._build_uniform_attn_metadata(
+                            num_reqs=num_reqs,
+                            batch_desc=batch_desc,
+                            num_query_per_req=1,
+                            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                            step=step,
+                        )
+                self.current_draft_step.fill_(step)
+                mgr.run_fullgraph(batch_desc)
+                if not use_tp1_full:
+                    self._generate_draft_tail(num_reqs)
+            return
+        if use_tp1_full:
             return orig_msd(
                 self,
                 num_reqs,
@@ -1292,7 +1357,7 @@ def make_multi_step_decode(
                 num_tokens_across_dp,
                 seq_lens_cpu_upper_bound,
             )
-        mgr = self.decode_cudagraph_manager
+
         orig_rfg = None if mgr is None else mgr.run_fullgraph
 
         def run_fullgraph_with_tail(desc):
@@ -1349,8 +1414,11 @@ def _generate_draft_graph_part(
     # copy is captured, so on replay it writes the replayed _run_model outputs
     # here; the eager tail reads these. No graph-pool tensor is kept past
     # capture (holding those corrupts the shared graph pool's address reuse).
-    self._cg_out_last_hidden[:num_reqs].copy_(last_hidden_states[:num_reqs])
     self._cg_out_hidden[:num_reqs].copy_(hidden_states[:num_reqs])
+    same_hidden = last_hidden_states is hidden_states
+    self._cg_out_same_hidden = same_hidden
+    if not same_hidden:
+        self._cg_out_last_hidden[:num_reqs].copy_(last_hidden_states[:num_reqs])
 
 
 def _generate_draft_tail(self, num_reqs: int) -> None:
@@ -1360,7 +1428,12 @@ def _generate_draft_tail(self, num_reqs: int) -> None:
     are not captured because the all_gather is not graph-safe on ixfd.
     """
     idx_mapping = self.idx_mapping[:num_reqs]
-    sample_hidden_states = self._cg_out_last_hidden[:num_reqs]
+    src_last = (
+        self._cg_out_hidden
+        if getattr(self, "_cg_out_same_hidden", False)
+        else self._cg_out_last_hidden
+    )
+    sample_hidden_states = src_last[:num_reqs]
     sample_src_positions = self.sample_src_positions[:num_reqs]
     draft_tokens = self.sample_draft(
         sample_hidden_states,
@@ -1414,6 +1487,18 @@ def make_init_cudagraph_manager(
     return init_cudagraph_manager
 
 
+def _use_fast_argmax(speculator, draft_logits: torch.Tensor | None) -> bool:
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+    return (
+        isinstance(speculator, MTPSpeculator)
+        and draft_logits is None
+        and not speculator.use_local_argmax_reduction
+        and ilu_envs.VLLM_ILU_FAST_ARGMAX
+        and is_ivcore30()
+    )
+
+
 def make_capture_eager(orig_capture: Callable[..., None]) -> Callable[..., None]:
     """Skip draft CUDA graph capture when the draft runs eagerly.
 
@@ -1430,6 +1515,51 @@ def make_capture_eager(orig_capture: Callable[..., None]) -> Callable[..., None]
                 type(self).__name__,
             )
             return
+        if _use_fast_argmax(self, self.draft_logits):
+            from vllm_iluvatar.v1.worker.gpu.spec_decode.fast_argmax import (
+                warmup_fast_vocab_argmax,
+            )
+
+            warmup_fast_vocab_argmax(self.device, self.vocab_size)
         orig_capture(self)
 
     return capture
+
+
+def make_sample_draft(
+    orig_sample_draft: Callable[..., torch.Tensor],
+) -> Callable[..., torch.Tensor]:
+    """Use 2-stage Triton vocab argmax for greedy MTP draft sampling on ivcore30."""
+
+    @functools.wraps(orig_sample_draft)
+    def sample_draft(
+        self,
+        hidden_states: torch.Tensor,
+        sample_src_positions: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        draft_step: torch.Tensor,
+        draft_logits: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if _use_fast_argmax(self, draft_logits):
+            from vllm_iluvatar.v1.worker.gpu.spec_decode.fast_argmax import (
+                fast_vocab_argmax,
+            )
+
+            logits = self.model.compute_logits(hidden_states)
+            sampled = fast_vocab_argmax(logits)
+            self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+            return sampled
+        return orig_sample_draft(
+            self,
+            hidden_states,
+            sample_src_positions,
+            idx_mapping,
+            temperature,
+            seeds,
+            draft_step,
+            draft_logits,
+        )
+
+    return sample_draft

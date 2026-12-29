@@ -104,6 +104,7 @@ from vllm_iluvatar.models.glm_moe_dsa.kv_compatibility import (
     is_glm_moe_dsa_config,
     resolve_glm_moe_dsa_indexer_kv_dtype,
 )
+from vllm_iluvatar.models.glm_moe_dsa.perf import config as perf_config
 from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
     IluHiSparseMixin,
     hisparse_attend_segments,
@@ -730,6 +731,8 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
         cache_dtype_str: str | None = None,
         *,
         skip_prefill_invalid_mask: bool = False,
+        shared_logits_shape: tuple[int, int] | None = None,
+        shared_logits_device: torch.device | None = None,
     ) -> None:
         super().__init__()
         self.kv_cache = torch.tensor([])
@@ -747,12 +750,32 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
         self.cache_width = head_dim + (
             torch.float32.itemsize if self.grouped_fp8_indexer else 0
         )
+        self._shared_logits_shape = shared_logits_shape
+        self.logits_buffer: torch.Tensor | None = None
+        if (
+            shared_logits_shape is not None
+            and shared_logits_device is not None
+            and shared_logits_device.type != "meta"
+        ):
+            # Pre-allocate before KV memory profiling so resident HBM is
+            # accounted for in the KV budget and released with the model.
+            rows, cols = shared_logits_shape
+            from .perf.indexer import get_buffer
+
+            self.logits_buffer = get_buffer(shared_logits_device, rows, cols)
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+    def clear_logits_buffer(self) -> None:
+        self.logits_buffer = None
+
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        if kv_cache.numel() == 0:
+            self.kv_cache = kv_cache
+            self.logits_buffer = None
+            return
         # [B, H=1, N, C] -> [B, N, C]: the indexer kernels index a 3-D
         # block-major cache (see ixf_ops.indexer_k_cache dim==3 assert).
         pages = kv_cache.squeeze(1) if kv_cache.ndim == 4 else kv_cache
@@ -785,6 +808,19 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
                 if start % scale_bytes:
                     raise ValueError("Unaligned grouped FP8 indexer cache page layout")
         self.kv_cache = pages
+        if self._shared_logits_shape is None:
+            self.logits_buffer = None
+            return
+        if self.kv_cache.is_cuda:
+            rows, cols = self._shared_logits_shape
+            if (
+                self.logits_buffer is None
+                or self.logits_buffer.device != self.kv_cache.device
+                or tuple(self.logits_buffer.shape) != (rows, cols)
+            ):
+                from .perf.indexer import get_buffer
+
+                self.logits_buffer = get_buffer(self.kv_cache.device, rows, cols)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         if self.dtype == torch.uint8:
@@ -963,6 +999,18 @@ class IluGlmMoeDsaIndexer(nn.Module):
         self._k_norm_w_fp32: torch.Tensor | None = None
         self._k_norm_b_fp32: torch.Tensor | None = None
 
+        shared_logits_shape: tuple[int, int] | None = None
+        shared_logits_device: torch.device | None = None
+        if (
+            self.use_fp8_indexer
+            and perf_config.enabled()
+            and perf_config.shared_logits()
+        ):
+            from .perf.indexer import logits_shape
+
+            shared_logits_shape = logits_shape(vllm_config)
+            if self.k_norm.weight.is_cuda:
+                shared_logits_device = self.k_norm.weight.device
         self.k_cache = IluGlmMoeDsaIndexerCache(
             head_dim=k_cache_dim,
             dtype=k_cache_dtype,
@@ -970,6 +1018,8 @@ class IluGlmMoeDsaIndexer(nn.Module):
             cache_config=cache_config,
             cache_dtype_str=cache_dtype_str,
             skip_prefill_invalid_mask=True,
+            shared_logits_shape=shared_logits_shape,
+            shared_logits_device=shared_logits_device,
         )
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix

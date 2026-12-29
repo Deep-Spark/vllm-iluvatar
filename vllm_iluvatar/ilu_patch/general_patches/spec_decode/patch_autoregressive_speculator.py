@@ -56,12 +56,14 @@ def _apply() -> None:
         make_init_cudagraph_manager,
         make_multi_step_decode,
         make_propose,
+        make_sample_draft,
     )
 
     orig_init = AutoRegressiveSpeculator.__init__
     orig_capture = AutoRegressiveSpeculator.capture
     orig_msd = AutoRegressiveSpeculator._multi_step_decode
     orig_init_cg = AutoRegressiveSpeculator.init_cudagraph_manager
+    orig_sample_draft = AutoRegressiveSpeculator.sample_draft
 
     wrapped_init = make_init(orig_init)
     # Option B capture first, then the eager-draft skip on the outside so the
@@ -70,6 +72,7 @@ def _apply() -> None:
     wrapped_propose = make_propose(AutoRegressiveSpeculator.propose)
     wrapped_msd = make_multi_step_decode(orig_msd)
     wrapped_init_cg = make_init_cudagraph_manager(orig_init_cg)
+    wrapped_sample_draft = make_sample_draft(orig_sample_draft)
 
     p.check_signatures(
         AutoRegressiveSpeculator,
@@ -79,6 +82,7 @@ def _apply() -> None:
             propose=wrapped_propose,
             _multi_step_decode=wrapped_msd,
             init_cudagraph_manager=wrapped_init_cg,
+            sample_draft=wrapped_sample_draft,
         ),
         [
             "__init__",
@@ -86,6 +90,7 @@ def _apply() -> None:
             "propose",
             "_multi_step_decode",
             "init_cudagraph_manager",
+            "sample_draft",
         ],
         strict=True,
     )
@@ -105,5 +110,8 @@ def _apply() -> None:
     # [ILU override] init_cudagraph_manager - delta: honor
     # speculative_config.enforce_eager by forcing CUDAGraphMode.NONE.
     AutoRegressiveSpeculator.init_cudagraph_manager = wrapped_init_cg
+    # [ILU override] sample_draft - delta: opt-in 2-stage Triton vocab argmax
+    # for greedy large-vocabulary draft sampling when VLLM_ILU_FAST_ARGMAX=1.
+    AutoRegressiveSpeculator.sample_draft = wrapped_sample_draft
     AutoRegressiveSpeculator._generate_draft_graph_part = _generate_draft_graph_part
     AutoRegressiveSpeculator._generate_draft_tail = _generate_draft_tail

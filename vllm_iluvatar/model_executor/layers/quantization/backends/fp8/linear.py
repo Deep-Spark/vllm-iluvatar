@@ -154,6 +154,17 @@ class IluFp8LinearMethod(Fp8LinearMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Finalize the selected precision and layout once, before graph capture."""
         if self.int8_scheme is not None:
+            dense_config = getattr(layer, "_ilu_dense_w4a8_config", None)
+            if dense_config is not None:
+                from vllm_iluvatar.model_executor.layers.quantization.common.dense_w4a8 import (
+                    finalize_fp8_to_dense_w4a8,
+                    should_convert_dense_w4a8,
+                )
+
+                group_size, panel4d = dense_config
+                if should_convert_dense_w4a8(layer, group_size):
+                    finalize_fp8_to_dense_w4a8(layer, group_size, panel4d)
+                    return
             from vllm_iluvatar.model_executor.layers.quantization.common.fp8_weights import (
                 finalize_fp8_to_int8,
             )
@@ -194,6 +205,28 @@ class IluFp8LinearMethod(Fp8LinearMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.int8_scheme is not None:
+            if hasattr(layer, "_dense_w4a8_gs"):
+                from vllm_iluvatar.model_executor.layers.quantization.common.dense_w4a8 import (
+                    apply_dense_w4a8,
+                )
+
+                return apply_dense_w4a8(layer, x, bias)
+            if (
+                not isinstance(x, tuple)
+                and x.is_contiguous()
+                and x.dtype == torch.bfloat16
+            ):
+                from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+                    _lookup_activation_prequant,
+                )
+
+                prequant = _lookup_activation_prequant(x)
+                if prequant is not None and prequant[0].dtype == torch.int8:
+                    qx, sx = prequant
+                    if qx.shape == x.shape:
+                        return self.int8_scheme.apply_weights(
+                            layer, (qx, sx, x.dtype), bias
+                        )
             return self.int8_scheme.apply_weights(layer, x, bias)
         if self.block_quant:
             return super().apply(layer, x, bias)

@@ -59,9 +59,20 @@ GLM-5.3 与 GLM-5.2 共用 GLM DSA 实现。ivcore30 上的 MTP 将残差相加�
 | --- | --- |
 | `VLLM_ILU_GLM_MTP_FP8_EH_PROJ=1` | 原生 FP8 后端可用时量化草稿的无偏置输入投影。默认 0，保留原权重。 |
 | `VLLM_ILU_INDEXER_KV_DTYPE=fp8` | GLM 默认使用 BF16。FP8 仅在 `ivcore30` 生效（需要 128 维索引头和 64 维 RoPE），切换时重新加载权重并重建 KV 缓存；在 `ivcore11` 上设置 `fp8` 会回退为 BF16（`ivcore11` 支持 `bf16`/`int8`，见下文）。 |
-| `VLLM_ILU_GLM_IXMM_LL_DECODE=1` | 仅适用于 TP1、DP 多卡、线性 EP 布局及支持的 Decode 捕图档位。默认 0，不进入选择逻辑。 |
-| `VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS` | 限制上项允许的每卡捕图档位上限。默认 0，不增加限制，单独设置不启用低延迟路径。 |
+| `VLLM_ILU_GLM_DSA_PERF=1` | 仅在 `ivcore30` 开启 GLM 专属策略。默认 0。Dense 和词表头 W4A8、Target W8A8、HY4、共享 logits、MTP 联合准备及后续草稿步元数据复用均依赖此项，仍需满足各自条件。开启后仅在实际复用索引且注意力后端支持时省略元数据构建，每步仍刷新槽位。 |
+| `VLLM_ILU_GLM_IXMM_LL_DECODE=1` | 仅适用于 GLM（`ivcore30`、TP1、DP 多卡、线性 EP 布局及支持的 Decode 捕图档位），通过模型侧 `use_ixmm_ll_decode` 独立决策（不要求额外设置 `VLLM_ILU_V41_IXMM_LL_DECODE=1`，也不会影响显式关闭 `VLLM_ILU_V41_IXMM_LL_DECODE=0` 的 DeepSeek-V4.1），默认只覆盖 Target 主干，另开 `VLLM_ILU_GLM_DSA_PERF=1` 后可联合准备启用 CUDA Graph 的 MTP Draft 层，并仅在启用该项或 `VLLM_ILU_MOE_PACKED_INT8_DECODE=1` 时将 `noaux_tc` 路由偏置设为 FP32。默认 0，不进入选择逻辑。 |
+| `VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS` | 限制上项允许的 Target/Draft 每卡捕图档位上限；过滤后为空时不注册该层。默认 0，不增加限制，单独设置不启用低延迟路径。 |
+| `VLLM_ILU_IXMM_COMBINE_V2=1` / `VLLM_ILU_IXMM_LL_EAGER=1` | IXMM LL Decode 的可选子开关：V2 依赖支持 SHMEM 的 IXMM、原生 Combine V2 和按源 PE、token、pick 有序的 Dispatch V2。顺序契约或 V2 接口缺失时保留 V1。Eager 使用全组同步的最大 token 数按 TP 分片选同一档位，缺少可靠计数或超过上限时全组退出 LL。默认均为 0；设回 0 并重启即回退 Combine V1 / 仅捕图路径。 |
+| `VLLM_ILU_IXMM_LL_FUSED_DISPATCH_SHARED_FC1` / `VLLM_ILU_IXMM_LL_FUSED_RECV_SHARED_FC2` | 两项默认均为 1。启用 IXMM LL Decode、TP=1 且所需算子和 Combine 后处理均可用时，必须同时设为 1 才会融合 Dispatch 与共享专家 FC1、Recv 与共享专家 FC2。将任一项设为 0 并重启，两段都回退到拆分路径。Combine V1 和 V2 遵循同一规则。 |
+| `VLLM_ILU_MOE_PACKED_INT8_DECODE=1` | 显式启用 `ivcore30` `ixmm_w4a8`（无 K padding、TP1/PCP1、AG/RS 纯 Decode）及融合 EP Combine 的打包 INT8 分发路径。默认 0，关闭时保留原始 BF16/FP8 分发与量化顺序。 |
+| `VLLM_ILU_MOE_RS_SHARED_OVERLAP=1` | 在 TP1 集合通信 MoE 路径上将共享专家与 ReduceScatter 重叠。默认 0，置 0 并重启回退。 |
 | `VLLM_ILU_GLM_DSA_FUSED_INDEXER_META=1` | 对兼容的 GLM DSA Decode 合并索引元数据准备。默认 0。 |
+| `VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8=1` | 仅针对从块 FP8 在线转换为 W8A16 的 `kv_b_proj`，将权重准备和消费一起切到 HY4 FP8。离线 W8A16 不受影响。默认 0，置 0 并重启回退原 W8A16/BF16 路径。 |
+| `VLLM_ILU_GLM_DSA_FP8_SHARED_LOGITS_BUF=1` | 仅在启用 FP8 Indexer 时生效：在模型初始化阶段（KV 预算探测前）按 `max(64, max_cg, max_seqs*(num_spec+2)) × align8(max_model_len)` 预分配各层共享的 BF16 Decode logits 缓冲，并以弱引用随模型/缓存释放。默认 0，避免对已有 FP8 Indexer 配置增加额外常驻显存。 |
+| `VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD=1` / `VLLM_ILU_GLM_TARGET_W4A8_LM_HEAD=1` | `ivcore30` 上为 Target `lm_head` 构建 W8A8 或 W4A8 代理（W4A8 优先，配合 `VLLM_ILU_GLM_TARGET_W4A8_LM_HEAD_GROUP_SIZE`，默认 128）。默认均为 0。**组合限制**：不可与 `VLLM_ILU_DP_VOCAB_GROUP_SIZE > 0` 同时启用（初始化阶段显式报 `ValueError`，防止闲忙 rank 词表集合通信次数不一致）。 |
+| `VLLM_ILU_GLM_MTP_W4A8_LM_HEAD=1` | `ivcore30` 上为 MTP Draft `lm_head` 构建 W4A8 代理（配合 `VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE`，默认 128）。默认 0，置 0 并重启回退 FP8/BF16 草稿头。 |
+| `VLLM_ILU_FAST_ARGMAX=1` | 默认 0。仅在 `ivcore30` 的 MTP Draft 全词表贪婪采样中启用两阶段 Triton Argmax。词表范围为 32768 至 16777216，捕图前按 Draft 词表大小预热。概率采样和局部 Argmax 归约沿用原路径。设为 0 并重启可恢复原生贪婪采样。 |
+| `VLLM_ILU_KV_BACKFILL_ENABLE=1` | 启用调度器防队首阻塞的年龄受限 KV 回填（配套参数 `VLLM_ILU_KV_BACKFILL_{MAX_WAIT_S,MAX_SKIPS,MAX_SCAN,MAX_PROMOTE,MARGIN_FRAC}`，默认值 `15.0 / 6 / 16 / 2 / 0.04`）。**生效条件**：仅适用于 FCFS 调度策略（`--scheduling-policy fcfs`）且开启 `scheduler_reserve_full_isl=True`；`--scheduling-policy priority` 或关闭全长预留时自动跳过且不触发异常；开启 APC 前缀缓存时按只读前缀命中（区分复用块与可淘汰块）核算队首实际所需块数，在连接器确认异步加载前，队首按同步容量判断，候选仍扣除异步预留块。无法确认阻塞时保持原顺序，绝不越过 `PREEMPTED` 请求。默认 0，取消设置并重启即可回退。 |
 | `VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL=1` | 对支持的单 DCP 半精度索引路径省略有效范围外的填充。此项影响共用该算子的模型，默认 0。 |
 
 ## DeepSeek-V4.1-Flash 在 TG300 上的可选优化

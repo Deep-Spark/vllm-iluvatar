@@ -2084,6 +2084,7 @@ def _decode_worker(model, model_type):
     return worker
 
 
+@pytest.mark.parametrize("with_draft", [False, True])
 @pytest.mark.parametrize(
     "model_type, enabled, tg300, expected",
     [
@@ -2097,8 +2098,9 @@ def _decode_worker(model, model_type):
         ("llama", True, True, False),
     ],
 )
+@pytest.mark.parametrize("glm_perf", [False, True])
 def test_worker_prepares_decode_for_opted_in_models(
-    monkeypatch, model_type, enabled, tg300, expected
+    monkeypatch, model_type, enabled, tg300, expected, with_draft, glm_perf
 ):
     import vllm.distributed
     import vllm.envs
@@ -2107,6 +2109,8 @@ def test_worker_prepares_decode_for_opted_in_models(
     from vllm_iluvatar.models.glm_moe_dsa import model as glm
     from vllm_iluvatar.models.glm_moe_dsa.fp8_model import IluGlmMoeDsaFp8ForCausalLM
 
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_PERF", str(int(glm_perf)))
+    monkeypatch.setattr(glm.perf_config, "is_ivcore30", lambda: tg300)
     monkeypatch.setattr(glm.ilu_envs, "VLLM_ILU_GLM_IXMM_LL_DECODE", enabled)
     monkeypatch.setattr(glm, "is_ivcore30", lambda: tg300)
     model = (
@@ -2117,6 +2121,9 @@ def test_worker_prepares_decode_for_opted_in_models(
     from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
 
     worker = _decode_worker(model, model_type)
+    if with_draft:
+        draft = torch.nn.Module()
+        worker.model_runner.speculator = SimpleNamespace(model=draft)
     monkeypatch.setattr(Worker, "load_model", lambda self: None)
     monkeypatch.setattr(
         merged_dp_sync, "validate_dp_sync_config", lambda *_args, **_kwargs: None
@@ -2128,7 +2135,11 @@ def test_worker_prepares_decode_for_opted_in_models(
     prepare = Mock()
     monkeypatch.setattr(decode, "prepare_model_decode", prepare)
     worker.load_model()
-    if expected:
+    if expected and with_draft and model_type == "glm_moe_dsa" and glm_perf:
+        prepare.assert_called_once_with(
+            model, ep_group, tp_group, extra_models=(draft,)
+        )
+    elif expected:
         prepare.assert_called_once_with(model, ep_group, tp_group)
     else:
         prepare.assert_not_called()
@@ -2463,24 +2474,21 @@ def test_tp_join_uses_preallocated_out_and_tp_team(monkeypatch):
     assert captured["team"] == 7
 
 
+class _PerfMoE(torch.nn.Module, ep.IluFusedMoEEP):
+    def __init__(self, *, with_shared: bool = True):
+        super().__init__()
+        routed = torch.nn.Module()
+        decode.enable_ixmm_ll_decode(routed, (4,))
+        method = SimpleNamespace(_compute=object(), _runtime_weights=object())
+        self.experts = SimpleNamespace(
+            routed_experts=routed,
+            shared_experts=object() if with_shared else None,
+            moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+            _quant_method=method,
+        )
+
+
 def test_prepare_model_decode_discovers_perf_ivcore11_moe(monkeypatch):
-    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
-        IluFusedMoEEP,
-    )
-
-    class _PerfMoE(torch.nn.Module, IluFusedMoEEP):
-        def __init__(self, *, with_shared: bool = True):
-            super().__init__()
-            routed = torch.nn.Module()
-            decode.enable_ixmm_ll_decode(routed, (4,))
-            method = SimpleNamespace(_compute=object(), _runtime_weights=object())
-            self.experts = SimpleNamespace(
-                routed_experts=routed,
-                shared_experts=object() if with_shared else None,
-                moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
-                _quant_method=method,
-            )
-
     model = torch.nn.Module()
     model.add_module("layer0_ffn", _PerfMoE(with_shared=True))
     model.add_module("layer1_no_shared", _PerfMoE(with_shared=False))
@@ -3287,3 +3295,259 @@ def test_pack_w13_v4_inplace_rejects_upstream_upper_bounds(monkeypatch):
         (2, w4a8._V4_MAX_K, 65536),  # k * (n // 2) > UINT32_MAX
     ):
         assert w4a8.pack_w13_v4_inplace(_FakeCudaWeight(bad_shape), None) is False
+
+
+def test_prepare_model_decode_glm_only_flag_equips_target_and_draft_not_v41(
+    monkeypatch,
+):
+    """GLM=1, V41=0 equips GLM Target+Draft while V4.1 stays disabled."""
+    from vllm_iluvatar.models.glm_moe_dsa import model as glm_model
+
+    glm_group = SimpleNamespace(rank_in_group=0, world_size=16, cpu_group=object())
+    v41_group = SimpleNamespace(rank_in_group=0, world_size=16, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1, ranks=[0])
+    monkeypatch.setattr(glm_model, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_GLM_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "0")
+
+    mock_ops = _mock_ixmm_ops()
+    monkeypatch.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
+    monkeypatch.setattr(decode.IxmmLLRuntime, "initialize", lambda self, *_a: True)
+    monkeypatch.setattr(decode, "_layer_compatibility_error", lambda *a, **kw: None)
+    recorded_votes: list[tuple] = []
+
+    def _fake_gather(out, obj, group=None):
+        recorded_votes.append(obj)
+        out[:] = [obj] * len(out)
+
+    monkeypatch.setattr(decode.dist, "all_gather_object", _fake_gather)
+
+    spec = decode.IxmmLLShapeSpec(
+        local_experts=16,
+        ep_size=16,
+        hidden_size=6144,
+        intermediate_size=2048,
+        top_k=8,
+    )
+    cfg = SimpleNamespace(
+        local_num_experts=spec.local_experts,
+        hidden=spec.hidden_size,
+        intermediate=spec.intermediate_size,
+    )
+
+    def _make_moe_owner(caps):
+        routed = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=spec.top_k)
+        )
+        decode.enable_ixmm_ll_decode(routed, caps)
+        weights = SimpleNamespace(
+            w13_weight=torch.zeros((16, 6144, 2048), dtype=torch.int8),
+            w13_weight_scale=torch.ones((16, 1, 4096), dtype=torch.float32),
+            w2_weight=torch.zeros((16, 2048, 3072), dtype=torch.int8),
+            w2_weight_scale=torch.ones((16, 1, 6144), dtype=torch.float32),
+        )
+        compute = SimpleNamespace(
+            config=cfg,
+            prepare_ixmm_nn_weights=lambda w: w,
+        )
+        qm = SimpleNamespace(_compute=compute, _runtime_weights=weights)
+        runner = SimpleNamespace(
+            routed_experts=routed,
+            shared_experts=object(),
+            moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+            _quant_method=qm,
+        )
+
+        class _MoEOwner(torch.nn.Module, ep.IluFusedMoEEP):
+            pass
+
+        owner = _MoEOwner()
+        owner.experts = runner
+        return owner, routed
+
+    class _GlmTargetModel(torch.nn.Module):
+        use_ixmm_ll_decode = staticmethod(
+            glm_model.IluGlmMoeDsaForCausalLM.use_ixmm_ll_decode
+        )
+
+    target_owner, target_routed = _make_moe_owner((4, 8))
+    draft_owner, draft_routed = _make_moe_owner((1, 4, 8))
+    glm_target = _GlmTargetModel()
+    glm_target.layer3 = target_owner
+    glm_draft = torch.nn.Module()
+    glm_draft.layer78 = draft_owner
+
+    decode.prepare_model_decode(
+        glm_target, glm_group, tp_group, extra_models=(glm_draft,)
+    )
+    assert decode._group_cache(glm_group).group_enabled is True
+    assert getattr(target_routed, decode._LAYER_STATE_ATTR, None) is not None
+    assert getattr(draft_routed, decode._LAYER_STATE_ATTR, None) is not None
+
+    # Same env (GLM=1, V41=0) on a V4.1-like model without use_ixmm_ll_decode:
+    # votes False consistently and never invokes maybe_prepare_layer.
+    v41_owner, v41_routed = _make_moe_owner((4, 8))
+    v41_model = torch.nn.Module()
+    v41_model.layer3 = v41_owner
+    prepare_calls = Mock(wraps=decode.maybe_prepare_layer)
+    monkeypatch.setattr(decode, "maybe_prepare_layer", prepare_calls)
+    votes_before = len(recorded_votes)
+    decode.prepare_model_decode(v41_model, v41_group, tp_group)
+    assert len(recorded_votes) == votes_before + 1
+    assert recorded_votes[-1] == (False, ("layer3",))
+    assert prepare_calls.call_count == 0
+    assert getattr(v41_routed, decode._LAYER_STATE_ATTR, None) is None
+
+
+@pytest.mark.parametrize("combine_v2", [False, True])
+@pytest.mark.parametrize("fc1,fc2", [(0, 0), (0, 1), (1, 0), (1, 1)])
+def test_tp1_shared_fusion_requires_both_flags(monkeypatch, combine_v2, fc1, fc2):
+    monkeypatch.setenv("VLLM_ILU_IXMM_LL_FUSED_DISPATCH_SHARED_FC1", str(fc1))
+    monkeypatch.setenv("VLLM_ILU_IXMM_LL_FUSED_RECV_SHARED_FC2", str(fc2))
+    runtime = object.__new__(decode.IxmmLLRuntime)
+    runtime.ops = SimpleNamespace(
+        fused_dispatch_send_fc1=Mock(),
+        fused_dispatch_recv_fc2=Mock(),
+        swiglu_quant=Mock(),
+        combine_supports_shared_x=not combine_v2,
+        combine_v2_supports_epilogue=combine_v2,
+    )
+    runtime.tp_size = 1
+    runtime.use_combine_v2 = combine_v2
+    assert runtime.has_fused_tp1_shared is bool(fc1 and fc2)
+
+
+@pytest.mark.parametrize("peer_enabled", [True, False])
+def test_worker_prepares_dspark_separately(monkeypatch, peer_enabled):
+    """A peer without DSpark must not veto target preparation."""
+    import vllm.distributed
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import model_state
+    from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
+
+    class IluDSparkV41DraftModel(torch.nn.Module):
+        pass
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "0")
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", "1")
+    monkeypatch.setenv("VLLM_ILU_DP_VOCAB_GROUP_SIZE", "0")
+    group = SimpleNamespace(world_size=16, rank_in_group=0, cpu_group=object())
+    monkeypatch.setattr(vllm.distributed, "get_ep_group", lambda: group)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: None)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: group.world_size)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(Worker, "load_model", lambda self: None)
+    monkeypatch.setattr(
+        merged_dp_sync, "validate_dp_sync_config", lambda *_args, **_kwargs: None
+    )
+
+    target = torch.nn.Module()
+    target.ffn = _PerfMoE()
+    target._ilu_decode_prepare_vote = model_state.ivcore11_decode_prepare_vote
+    draft = IluDSparkV41DraftModel()
+    draft.ffn = _PerfMoE()
+    worker = _decode_worker(target, "deepseek_v41")
+    worker.vllm_config.use_v2_model_runner = True
+    runner = worker.model_runner
+    runner.vllm_config = worker.vllm_config
+    runner.speculator = SimpleNamespace(model=draft)
+    runner.model_state = object.__new__(model_state.IluDeepseekV41ModelState)
+
+    def gather(out, vote, group):
+        out[:] = [vote] * len(out)
+        if not peer_enabled:
+            out[-1] = (True, ("ffn",), (False, False, False))
+
+    prepared = []
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    monkeypatch.setattr(
+        decode, "maybe_prepare_layer", lambda layer, *a, **kw: prepared.append(layer)
+    )
+    worker._load_model_with_ilu_config()
+    expected = [target.ffn.experts.routed_experts]
+    if peer_enabled:
+        expected.append(draft.ffn.experts.routed_experts)
+    assert prepared == expected
+
+
+@pytest.mark.parametrize(
+    "counts,expected",
+    [([4, 8], 8), ([4, 12], None), ([0, 4], None), ([4], None), (None, None)],
+)
+def test_eager_ll_uses_one_capacity_for_the_group(monkeypatch, counts, expected):
+    spec = decode.IxmmLLShapeSpec(
+        local_experts=8, ep_size=2, hidden_size=6144, intermediate_size=2048, top_k=8
+    )
+    runtime = decode.IxmmLLRuntime(SimpleNamespace(ops=_mock_ixmm_ops()), spec, [4, 8])
+    state = SimpleNamespace(runtime=runtime)
+    owner = SimpleNamespace(
+        experts=SimpleNamespace(routed_experts=object(), shared_experts=object()),
+        _is_all_ranks_decode_only=lambda: True,
+    )
+    meta = SimpleNamespace(
+        num_tokens_across_dp_cpu=torch.tensor(counts) if counts else None
+    )
+    monkeypatch.setenv("VLLM_ILU_IXMM_LL_EAGER", "1")
+    monkeypatch.setattr(
+        decode, "get_forward_context", lambda: SimpleNamespace(dp_metadata=meta)
+    )
+    monkeypatch.setattr(
+        decode, "get_ep_group", lambda: SimpleNamespace(rank_in_group=0)
+    )
+    monkeypatch.setattr(decode, "get_layer_state", lambda _: state)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    for n in counts or [4]:
+        hidden = torch.zeros(n, 16, dtype=torch.bfloat16)
+        assert decode.select_ixmm_ll_decode(owner, hidden, n) == (
+            None if expected is None else (state, expected)
+        )
+    runtime.tp_size = 2
+    meta.num_tokens_across_dp_cpu = torch.tensor([12])
+    assert decode.select_ixmm_ll_decode(owner, hidden, 6, scatter=True) == (state, 8)
+    assert decode.select_ixmm_ll_decode(owner, hidden, 12) is None
+    monkeypatch.setattr(decode, "should_skip_dp_coordination", lambda: True)
+    assert decode.select_ixmm_ll_decode(owner, hidden, 4) is None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert decode.select_ixmm_ll_decode(owner, hidden, 4) == (state, 4)
+
+
+@pytest.mark.parametrize(
+    "ordered,available,expected",
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_combine_v2_requires_ordered_dispatch_and_native_combine(
+    monkeypatch, ordered, available, expected
+):
+    monkeypatch.setenv("VLLM_ILU_IXMM_COMBINE_V2", "1")
+    ops = _mock_ixmm_ops()
+    ops.ordered_routes = ordered
+    ops.combine_v2 = Mock() if available else None
+    ops.combine_v2_workspace_size = Mock(return_value=512)
+    runtime = decode.IxmmLLRuntime(SimpleNamespace(ops=ops), _valid_spec(), [8])
+    assert runtime.use_combine_v2 is expected
+    assert ops.combine_v2_workspace_size.called is expected
+    assert ops.combine_workspace_size.called is not expected
+
+
+def test_native_ixmm_dispatch_contract_enables_v2(monkeypatch):
+    """Load real bindings and plan a bucket without constructing a SHMEM team."""
+    comm = pytest.importorskip("ixmm.comm")
+    gct = pytest.importorskip("ixmm.comm.groupgemm_combine_token")
+    if not getattr(comm, "shmem_uid_size", lambda: 0)() or not hasattr(
+        gct, "groupgemm_combine_token_v2_w4i_a8i_bf16"
+    ):
+        pytest.skip("requires IXMM SHMEM and Combine v2")
+    if not torch.cuda.is_available() or decode.is_ivcore11():
+        pytest.skip("requires ivcore30")
+    monkeypatch.setenv("VLLM_ILU_IXMM_COMBINE_V2", "1")
+    cache = decode._IxmmLLGroupCache(ops=decode._load_ixmm_ops())
+    runtime = decode.IxmmLLRuntime(cache, _valid_spec(), [8])
+    assert runtime.use_combine_v2 and runtime.shared_combine_v2_bytes > 0
+    monkeypatch.setenv("VLLM_ILU_IXMM_COMBINE_V2", "0")
+    assert not decode.IxmmLLRuntime(cache, _valid_spec(), [8]).use_combine_v2

@@ -535,6 +535,10 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_MTP_FP8_LM_HEAD: bool = True
     VLLM_ILU_GLM_DSA_FP8_ABSORB_UP: bool = True
     VLLM_ILU_MOE_DECODE_PREQUANT_FP8: bool = True
+    VLLM_ILU_MOE_W4A8_PANEL4D: bool = False
+    VLLM_ILU_MOE_W4A8_PANEL4D_INPLACE: bool = False
+    VLLM_ILU_MOE_W4A8_PANEL4D_W13_ONLY: bool = False
+    VLLM_ILU_SUPPRESS_W4A8_QUANT_LOG: bool = True
     VLLM_ILU_GLM_DSA_TOPK_CONVERT_CACHE: bool = True
     VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS: bool = False
     VLLM_ILU_INDEXER_KV_DTYPE: str = "bf16"
@@ -553,8 +557,14 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM5_FP8_ATTN: bool = False
     VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_MOE_AG_SHARED_OVERLAP: bool = False
+    VLLM_ILU_MOE_RS_SHARED_OVERLAP: bool = False
     VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP: bool = False
     VLLM_ILU_V41_IXMM_LL_DECODE: bool = False
+    VLLM_ILU_IXMM_LL_EAGER: bool = False
+    VLLM_ILU_IXMM_COMBINE_V2: bool = False
+    VLLM_ILU_IXMM_LL_FUSED_DISPATCH_SHARED_FC1: bool = True
+    VLLM_ILU_IXMM_LL_FUSED_RECV_SHARED_FC2: bool = True
+    VLLM_ILU_FAST_ARGMAX: bool = False
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
     VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS: bool = False
@@ -656,6 +666,12 @@ if TYPE_CHECKING:
     VLLM_ILU_PP_PREFILL_COALESCE_MS: float = 0.0
     VLLM_ILU_PP_MAX_CONCURRENT_BATCHES: int = 0
     VLLM_ILU_PP_DECODE_MICROBATCH: bool = True
+    VLLM_ILU_KV_BACKFILL_ENABLE: bool = False
+    VLLM_ILU_KV_BACKFILL_MAX_WAIT_S: float = 15.0
+    VLLM_ILU_KV_BACKFILL_MAX_SKIPS: int = 6
+    VLLM_ILU_KV_BACKFILL_MAX_SCAN: int = 16
+    VLLM_ILU_KV_BACKFILL_MAX_PROMOTE: int = 2
+    VLLM_ILU_KV_BACKFILL_MARGIN_FRAC: float = 0.04
     # Default True on ivcore11 (MR) via _v2_pp_token_p2p_default, False elsewhere.
     VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P: bool = False
     VLLM_ILU_PP_SYNC_SENDRECV: bool = True
@@ -1240,6 +1256,22 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "0",
     ),
     "VLLM_ILU_DP_PREFILL_REARM": _bool_reader("VLLM_ILU_DP_PREFILL_REARM", "1"),
+    "VLLM_ILU_KV_BACKFILL_ENABLE": _bool_reader("VLLM_ILU_KV_BACKFILL_ENABLE", "0"),
+    "VLLM_ILU_KV_BACKFILL_MAX_WAIT_S": _float_reader(
+        "VLLM_ILU_KV_BACKFILL_MAX_WAIT_S", 15.0, minimum=0.0
+    ),
+    "VLLM_ILU_KV_BACKFILL_MAX_SKIPS": _int_reader(
+        "VLLM_ILU_KV_BACKFILL_MAX_SKIPS", 6, minimum=0
+    ),
+    "VLLM_ILU_KV_BACKFILL_MAX_SCAN": _int_reader(
+        "VLLM_ILU_KV_BACKFILL_MAX_SCAN", 16, minimum=1
+    ),
+    "VLLM_ILU_KV_BACKFILL_MAX_PROMOTE": _int_reader(
+        "VLLM_ILU_KV_BACKFILL_MAX_PROMOTE", 2, minimum=1
+    ),
+    "VLLM_ILU_KV_BACKFILL_MARGIN_FRAC": _float_reader(
+        "VLLM_ILU_KV_BACKFILL_MARGIN_FRAC", 0.04, minimum=0.0
+    ),
     "VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS": _int_reader(
         "VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS", 8, minimum=0, raise_error=True
     ),
@@ -1287,6 +1319,16 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_MOE_DECODE_PREQUANT_FP8": _bool_reader(
         "VLLM_ILU_MOE_DECODE_PREQUANT_FP8", "1"
     ),
+    "VLLM_ILU_MOE_W4A8_PANEL4D": _bool_reader("VLLM_ILU_MOE_W4A8_PANEL4D", "0"),
+    "VLLM_ILU_MOE_W4A8_PANEL4D_INPLACE": _bool_reader(
+        "VLLM_ILU_MOE_W4A8_PANEL4D_INPLACE", "0"
+    ),
+    "VLLM_ILU_MOE_W4A8_PANEL4D_W13_ONLY": _bool_reader(
+        "VLLM_ILU_MOE_W4A8_PANEL4D_W13_ONLY", "0"
+    ),
+    "VLLM_ILU_SUPPRESS_W4A8_QUANT_LOG": _bool_reader(
+        "VLLM_ILU_SUPPRESS_W4A8_QUANT_LOG", "1"
+    ),
     "VLLM_ILU_GLM_MTP_FP8_LM_HEAD": _bool_reader("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1"),
     "VLLM_ILU_GLM_DSA_FP8_ABSORB_UP": _bool_reader(
         "VLLM_ILU_GLM_DSA_FP8_ABSORB_UP", "1"
@@ -1304,7 +1346,19 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # VLLM_ILU_DISABLE_DEEPEP=1, and VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency.
     # Launches using only CLI --all2all-backend deepep_low_latency must set this
     # explicitly because env defaults are resolved before CLI config parsing.
+    "VLLM_ILU_MOE_RS_SHARED_OVERLAP": _bool_reader(
+        "VLLM_ILU_MOE_RS_SHARED_OVERLAP", "0"
+    ),
     "VLLM_ILU_V41_IXMM_LL_DECODE": _v41_ixmm_ll_decode_enabled,
+    "VLLM_ILU_IXMM_LL_EAGER": _bool_reader("VLLM_ILU_IXMM_LL_EAGER", "0"),
+    "VLLM_ILU_IXMM_COMBINE_V2": _bool_reader("VLLM_ILU_IXMM_COMBINE_V2", "0"),
+    "VLLM_ILU_IXMM_LL_FUSED_DISPATCH_SHARED_FC1": _bool_reader(
+        "VLLM_ILU_IXMM_LL_FUSED_DISPATCH_SHARED_FC1", "1"
+    ),
+    "VLLM_ILU_IXMM_LL_FUSED_RECV_SHARED_FC2": _bool_reader(
+        "VLLM_ILU_IXMM_LL_FUSED_RECV_SHARED_FC2", "1"
+    ),
+    "VLLM_ILU_FAST_ARGMAX": _bool_reader("VLLM_ILU_FAST_ARGMAX", "0"),
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),

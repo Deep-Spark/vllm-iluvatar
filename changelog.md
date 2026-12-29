@@ -14,6 +14,11 @@
 
 ### Added
 
+- 新增[固定专家压测](docs/guides/5-how-to-use-dp-ep.md#固定专家压测)，默认关闭。
+  设置 `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=fixed_experts` 和 `VLLM_ILU_FIXED_EXPERT_IDS`
+  可让 Top-K 一致的 MoE 层按指定 ID 等权选路，仅用于负载测试。原有配置无需迁移；
+  取消两个变量并重启即可恢复模型路由。
+
 - ivcore11 上的 V2 Runner 在绑定 KV cache 后预编译插件 GDN 的 MTP1 Conv1D 内核，
   减少首次纯 Prefill 和混合批次的 JIT 等待。预编译不执行卷积，不发送预热请求。
 

@@ -998,9 +998,11 @@ def _count_lookup_calls(
     assert worker is not None
     original = worker.lookup
 
-    def _counted_lookup(num_tokens: int, block_hashes: Any) -> Any:
+    def _counted_lookup(
+        num_tokens: int, block_hashes: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         calls.append(int(num_tokens))
-        return original(num_tokens, block_hashes)
+        return original(num_tokens, block_hashes, *args, **kwargs)
 
     monkeypatch.setattr(worker, "lookup", _counted_lookup)
     return calls

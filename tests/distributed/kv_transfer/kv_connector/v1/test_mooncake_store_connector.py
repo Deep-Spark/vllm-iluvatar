@@ -4113,3 +4113,497 @@ def test_pp_global_eagle_group_propagation_across_stages(
     finally:
         worker_pp0.shutdown()
         worker_pp1.shutdown()
+
+
+def test_scheduler_rpc_and_general_lookup_skip_local_prefix(
+    monkeypatch, tmp_path
+) -> None:
+    """End-to-end Scheduler -> 5-frame ZMQ LookupKey RPC -> Worker general lookup
+    and RecvingThread skip local GPU prefix [0, start_tokens) and exact-multiple tail."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        ReqMeta,
+    )
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    vllm_cfg, kv_cfg, caches = _build_standard_setup(
+        "skip-local-prefix-e2e", load_async=False
+    )
+    worker_conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    sched_conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    try:
+        worker_conn.register_kv_caches(caches)
+        cw = worker_conn.connector_worker
+        sched = sched_conn.connector_scheduler
+        assert cw is not None and cw.kv_send_thread is not None and sched is not None
+
+        # Populate distinct non-zero patterns per (layer, block) before seeding
+        # so end-to-end load verifies bit-exact suffix restore and untouched local prefix.
+        expected_suffix: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for l_idx, (layer, tensor) in enumerate(caches.items()):
+            for bid in (1, 2, 3, 4):
+                tensor[bid].fill_(float((l_idx + 1) * 10 + bid))
+            expected_suffix[layer] = (tensor[3].clone(), tensor[4].clone())
+
+        # Seed 4 full blocks (64 tokens, block_size=16) into SharedDRAMCluster.
+        tokens = list(range(65))
+        hashes = _make_hashes(tokens, 16)
+        assert len(hashes) == 4
+        seed_meta = ReqMeta(
+            req_id="req-seed",
+            token_len_chunk=64,
+            block_ids=([1, 2, 3, 4],),
+            block_hashes=hashes,
+            can_save=True,
+            store_job_id=0,
+            num_prompt_tokens=65,
+        )
+        with cw.kv_send_thread.done_task_lock:
+            cw.kv_send_thread.stored_requests[seed_meta.req_id] = {0}
+        cw.kv_send_thread._handle_request(seed_meta)
+        assert len(cluster.objects) == 4
+
+        probed_batches: list[list[str]] = []
+        orig_exist = cw.store.batch_is_exist
+
+        def _spy_exist(keys: list[str]) -> list[int]:
+            probed_batches.append(list(keys))
+            return orig_exist(keys)
+
+        monkeypatch.setattr(cw.store, "batch_is_exist", _spy_exist)
+
+        # Exact multiple num_tokens=64 probes only 3 usable blocks (48 tokens), not 4.
+        req_64 = _mock_req("req-64", tokens[:64], hashes)
+        matched, _ = sched.get_num_new_matched_tokens(req_64, 0)
+        assert matched == 48
+        assert len(probed_batches[-1]) == 3
+
+        # num_tokens=16 (== block_size) cannot yield any usable block -> 0 probes.
+        probed_batches.clear()
+        req_16 = _mock_req("req-16", tokens[:16], hashes[:1])
+        assert sched.get_num_new_matched_tokens(req_16, 0) == (0, False)
+        assert probed_batches == []
+
+        # Local GPU hit already covers all usable blocks even though keyed_tokens=48 > 32
+        # (max_usable_tokens = (48 - 1) // 16 * 16 = 32 <= 32) -> 0 probes.
+        req_48 = _mock_req("req-48", tokens[:48], hashes[:3])
+        assert sched.get_num_new_matched_tokens(req_48, 32) == (0, False)
+        assert probed_batches == []
+
+        # max_num_new_tokens smaller than alignment also short-circuits with 0 probes.
+        assert sched.get_num_new_matched_tokens(req_64, 32, max_num_new_tokens=8) == (
+            0,
+            False,
+        )
+        assert probed_batches == []
+
+        # Evict blocks 0..1 from Mooncake while keeping blocks 2..3 alive.
+        evict_hexes = {hashes[0].hex(), hashes[1].hex()}
+        with cluster.lock:
+            for k in [k for k in cluster.objects if any(h in k for h in evict_hexes)]:
+                del cluster.objects[k]
+            assert len(cluster.objects) == 2
+
+        # With num_computed_tokens=0, Block 0 miss yields 0.
+        req_miss = _mock_req("req-miss", tokens, hashes)
+        assert sched.get_num_new_matched_tokens(req_miss, 0) == (0, False)
+
+        # With num_computed_tokens=32, ZMQ 5-frame RPC passes start_tokens=32,
+        # skips evicted blocks 0..1, probes only blocks 2..3, and hits +32 tokens!
+        probed_batches.clear()
+        req_hit = _mock_req("req-hit", tokens, hashes)
+        matched, is_async = sched.get_num_new_matched_tokens(req_hit, 32)
+        assert (matched, is_async) == (32, False)
+        assert len(probed_batches) == 1 and len(probed_batches[0]) == 2
+
+        # Place sentinels on resident local blocks [1, 2] and zero destination [5, 6].
+        sentinels: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for l_idx, (layer, tensor) in enumerate(caches.items()):
+            tensor[1].fill_(float(100 + l_idx))
+            tensor[2].fill_(float(200 + l_idx))
+            sentinels[layer] = (tensor[1].clone(), tensor[2].clone())
+            tensor[5].zero_()
+            tensor[6].zero_()
+
+        sched.update_state_after_alloc(req_hit, _mock_blocks(([1, 2, 5, 6],)), 32)
+        meta = sched.build_connector_meta(
+            _sched_output(
+                new_reqs=[
+                    _new_req_data("req-hit", tokens, ([1, 2, 5, 6],), num_computed=32)
+                ],
+                num_scheduled_tokens={"req-hit": 33},
+            )
+        )
+        cw.start_load_kv(meta)
+        assert cw.get_block_ids_with_load_errors() == set()
+        for layer, tensor in caches.items():
+            assert torch.equal(tensor[5], expected_suffix[layer][0])
+            assert torch.equal(tensor[6], expected_suffix[layer][1])
+            assert torch.equal(tensor[1], sentinels[layer][0])
+            assert torch.equal(tensor[2], sentinels[layer][1])
+
+        # General lookup() suffix miss returns 0 (never falsely reports start_tokens).
+        with cluster.lock:
+            for k in [k for k in cluster.objects if hashes[2].hex() in k]:
+                del cluster.objects[k]
+        assert cw.lookup(65, hashes, start_tokens=32).hit_length == 0
+    finally:
+        sched_conn.shutdown()
+        worker_conn.shutdown()
+
+
+def test_async_lookup_client_invalidates_stale_future_on_key_change(
+    monkeypatch, tmp_path
+) -> None:
+    """lookup_async=True reuses in-flight futures on identical keys, invalidates
+    stale futures when start_tokens/num_tokens change, and discards on short-circuit."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        build_pool_key_string,
+    )
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    vllm_cfg, kv_cfg, _ = _build_standard_setup("async-lookup-key", load_async=False)
+    vllm_cfg.kv_transfer_config.kv_connector_extra_config["lookup_async"] = True
+    worker_conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    sched_conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    gate = threading.Event()
+    entered = threading.Event()
+    try:
+        cw = worker_conn.connector_worker
+        sched = sched_conn.connector_scheduler
+        assert cw is not None and sched is not None and sched.client is not None
+        assert sched.lookup_async is True
+
+        tokens = list(range(65))
+        hashes = _make_hashes(tokens, 16)
+        prefix = cw._lookup_key_prefixes[0][0]
+        with cluster.lock:
+            for h in hashes:
+                cluster.objects[build_pool_key_string(prefix, h.hex())] = b"x"
+
+        probed_batches: list[list[str]] = []
+        orig_exist = cw.store.batch_is_exist
+
+        def _gated_exist(keys: list[str]) -> list[int]:
+            probed_batches.append(list(keys))
+            entered.set()
+            gate.wait(timeout=5.0)
+            return orig_exist(keys)
+
+        monkeypatch.setattr(cw.store, "batch_is_exist", _gated_exist)
+
+        def _wait_ready(req_id: str) -> None:
+            entry = sched.client.futures.get(req_id)
+            assert entry is not None
+            entry[1].result(timeout=5.0)
+
+        # 1. Identical key reuses in-flight future (only 1 RPC issued).
+        req_reuse = _mock_req("req-reuse", tokens, hashes)
+        assert sched.get_num_new_matched_tokens(req_reuse, 32) == (None, False)
+        assert entered.wait(timeout=5.0)
+        assert sched.get_num_new_matched_tokens(req_reuse, 32) == (None, False)
+        gate.set()
+        _wait_ready("req-reuse")
+        assert sched.get_num_new_matched_tokens(req_reuse, 32) == (32, False)
+        assert len(probed_batches) == 1
+
+        # Evict Block 0 so start=0 misses while start=32 hits blocks 2..3.
+        with cluster.lock:
+            del cluster.objects[build_pool_key_string(prefix, hashes[0].hex())]
+
+        # 2. start_tokens shrinks (32 -> 0, e.g. local HBM evicted while waiting):
+        #    cancels stale start=32 future and re-probes from 0 -> miss (0).
+        gate.clear()
+        entered.clear()
+        req_shrink = _mock_req("req-shrink", tokens, hashes)
+        assert sched.get_num_new_matched_tokens(req_shrink, 32) == (None, False)
+        assert entered.wait(timeout=5.0)
+        old_entry = sched.client.futures["req-shrink"]
+        assert sched.get_num_new_matched_tokens(req_shrink, 0) == (None, False)
+        assert sched.client.futures["req-shrink"] is not old_entry
+        gate.set()
+        _wait_ready("req-shrink")
+        assert sched.get_num_new_matched_tokens(req_shrink, 0) == (0, False)
+
+        # 3. start_tokens grows (0 -> 32): invalidates start=0 future and hits +32!
+        gate.clear()
+        entered.clear()
+        req_grow = _mock_req("req-grow", tokens, hashes)
+        assert sched.get_num_new_matched_tokens(req_grow, 0) == (None, False)
+        assert entered.wait(timeout=5.0)
+        assert sched.get_num_new_matched_tokens(req_grow, 32) == (None, False)
+        gate.set()
+        _wait_ready("req-grow")
+        assert sched.get_num_new_matched_tokens(req_grow, 32) == (32, False)
+
+        # 4. Same start_tokens=32, but num_tokens (via max_num_new_tokens) increases:
+        #    invalidates capped future and returns full +32 hit (not capped +16).
+        gate.clear()
+        entered.clear()
+        req_cap = _mock_req("req-cap", tokens, hashes)
+        assert sched.get_num_new_matched_tokens(req_cap, 32, max_num_new_tokens=16) == (
+            None,
+            False,
+        )
+        assert entered.wait(timeout=5.0)
+        assert sched.get_num_new_matched_tokens(req_cap, 32, max_num_new_tokens=32) == (
+            None,
+            False,
+        )
+        gate.set()
+        _wait_ready("req-cap")
+        assert sched.get_num_new_matched_tokens(req_cap, 32, max_num_new_tokens=32) == (
+            32,
+            False,
+        )
+
+        # 5. Short-circuit while pending discards in-flight future cleanly.
+        gate.clear()
+        entered.clear()
+        req_sc = _mock_req("req-sc", tokens, hashes)
+        assert sched.get_num_new_matched_tokens(req_sc, 32) == (None, False)
+        assert entered.wait(timeout=5.0)
+        assert "req-sc" in sched.client.futures
+        assert sched.get_num_new_matched_tokens(req_sc, 32, max_num_new_tokens=8) == (
+            0,
+            False,
+        )
+        assert "req-sc" not in sched.client.futures
+    finally:
+        gate.set()
+        sched_conn.shutdown()
+        worker_conn.shutdown()
+
+
+def test_special_lookup_paths_with_start_tokens(monkeypatch, tmp_path) -> None:
+    """Verify EAGLE drop, Mamba partial-hit tail boundaries, and Hybrid Full+SWA
+    shared_prefix_boundary all preserve semantics when start_tokens > 0."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        build_pool_key_string,
+    )
+
+    extra = {
+        "master_server_address": "127.0.0.1:50051",
+        "metadata_server": "http://127.0.0.1:18080/metadata",
+        "protocol": "rdma",
+        "device_name": "mlx5_2",
+        "cpu_bytes_to_use": "64MiB",
+        "load_async": False,
+    }
+
+    # --- 1. EAGLE (drop_eagle_block=True) + exact multiple + start_tokens > 0 ---
+    cluster_eagle = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster_eagle, tmp_path)
+    eagle_spec = FullAttentionSpec(
+        block_size=64, num_kv_heads=2, head_size=32, dtype=torch.float16
+    )
+    eagle_kv_cfg = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["model.layers.0.attn"], eagle_spec, is_eagle_group=True)
+        ],
+    )
+    eagle_vcfg = _make_vllm_cfg("eagle-start", block_size=64, extra_config=dict(extra))
+    eagle_vcfg.speculative_config = SimpleNamespace(use_eagle_block_drop=lambda: True)
+    eagle_worker_conn = IluMooncakeStoreConnector(
+        eagle_vcfg, KVConnectorRole.WORKER, eagle_kv_cfg
+    )
+    try:
+        cw = eagle_worker_conn.connector_worker
+        assert cw is not None and cw.coord.eagle_group_ids == {0}
+        tokens = list(range(256))
+        hashes = _make_hashes(tokens, 64)
+        prefix = cw._lookup_key_prefixes[0][0]
+        with cluster_eagle.lock:
+            for h in hashes:
+                cluster_eagle.objects[build_pool_key_string(prefix, h.hex())] = b"x"
+
+        probed: list[list[str]] = []
+        orig_exist = cw.store.batch_is_exist
+        monkeypatch.setattr(
+            cw.store,
+            "batch_is_exist",
+            lambda keys: probed.append(list(keys)) or orig_exist(keys),
+        )
+
+        # Tail block is NOT trimmed before EAGLE drop: 4 blocks present -> drop 1 -> 192.
+        assert cw.lookup(256, hashes, start_tokens=0).hit_length == 192
+        assert len(probed[-1]) == 4
+
+        # Evict blocks 0..1; start_tokens=128 probes only blocks 2..3 (2 keys) -> 192.
+        with cluster_eagle.lock:
+            del cluster_eagle.objects[build_pool_key_string(prefix, hashes[0].hex())]
+            del cluster_eagle.objects[build_pool_key_string(prefix, hashes[1].hex())]
+        probed.clear()
+        assert cw.lookup(256, hashes, start_tokens=128).hit_length == 192
+        assert len(probed) == 1 and len(probed[0]) == 2
+
+        # Direct worker.lookup() short-circuits usable <= start with 0 probes.
+        probed.clear()
+        assert cw.lookup(64, hashes[:1], start_tokens=0).hit_length == 0
+        assert cw.lookup(256, hashes, start_tokens=192).hit_length == 0
+        assert probed == []
+
+        # Evict block 3: EAGLE drops 192 -> 128 <= start (128) -> returns 0.
+        with cluster_eagle.lock:
+            del cluster_eagle.objects[build_pool_key_string(prefix, hashes[3].hex())]
+        assert cw.lookup(256, hashes, start_tokens=128).hit_length == 0
+    finally:
+        eagle_worker_conn.shutdown()
+
+    # --- 2. Mamba partial-hit (fine_grained=True) + start_tokens > 0 ---
+    cluster_mamba = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster_mamba, tmp_path)
+    full_spec = FullAttentionSpec(
+        block_size=64, num_kv_heads=2, head_size=32, dtype=torch.float16
+    )
+    mamba_spec = MambaSpec(
+        shapes=((4, 8),),
+        dtypes=(torch.float32,),
+        block_size=64,
+        mamba_cache_mode="align",
+    )
+    mamba_kv_cfg = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["model.layers.0.attn"], full_spec),
+            KVCacheGroupSpec(["model.layers.1.mamba"], mamba_spec),
+        ],
+    )
+    mamba_vcfg = _make_vllm_cfg(
+        "mamba-start", block_size=16, prefix_match_unit=16, extra_config=dict(extra)
+    )
+    mamba_worker_conn = IluMooncakeStoreConnector(
+        mamba_vcfg, KVConnectorRole.WORKER, mamba_kv_cfg
+    )
+    try:
+        cw = mamba_worker_conn.connector_worker
+        assert cw is not None and cw.coord.enable_partial_hash_hits is True
+        assert cw.coord.lcm_block_size == 64 and cw.coord.hit_alignment == 16
+        tokens = list(range(128))
+        hashes = _make_hashes(tokens, 16)
+        assert len(hashes) == 8
+        full_prefix = cw._lookup_key_prefixes[0][0]
+        mamba_prefix = cw._lookup_key_prefixes[1][0]
+        # Only suffix keys exist in Mooncake (Block 0 hashes[0..3] absent):
+        # Full block 1 stored at hashes[7] (128 tok); Mamba state at hashes[5] (96 tok).
+        with cluster_mamba.lock:
+            cluster_mamba.objects[
+                build_pool_key_string(full_prefix, hashes[7].hex())
+            ] = b"x"
+            cluster_mamba.objects[
+                build_pool_key_string(mamba_prefix, hashes[5].hex())
+            ] = b"x"
+
+        probed_m: list[list[str]] = []
+        orig_exist = cw.store.batch_is_exist
+        monkeypatch.setattr(
+            cw.store,
+            "batch_is_exist",
+            lambda keys: probed_m.append(list(keys)) or orig_exist(keys),
+        )
+
+        # start=64 injects hashes[0..3] via local_exists (unit_stride=16), probes only
+        # suffix hashes[4..7] across 2 groups (8 keys, not 16), and resolves tail bounds.
+        res = cw.lookup(128, hashes, start_tokens=64)
+        assert res.hit_length == 96
+        assert res.tail_key_boundaries == (
+            TailKeyBoundary(0, 128),
+            TailKeyBoundary(1, 96),
+        )
+        assert len(probed_m) == 1 and len(probed_m[0]) == 8
+
+        # Direct worker.lookup() short-circuits usable=64 <= start=64 with 0 probes.
+        probed_m.clear()
+        assert cw.lookup(80, hashes[:5], start_tokens=64).hit_length == 0
+        assert probed_m == []
+    finally:
+        mamba_worker_conn.shutdown()
+
+    # --- 3. Hybrid Full+SWA shared_prefix_boundary + start_tokens > 0 ---
+    cluster_hyb = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster_hyb, tmp_path)
+    mla_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    swa_spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    hyb_kv_cfg = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["layers.0.attn"], mla_spec),
+            KVCacheGroupSpec(["layers.1.swa"], swa_spec),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    hyb_vcfg = _make_vllm_cfg(
+        "hybrid-junction-start",
+        use_mla=True,
+        num_kv_heads=1,
+        block_size=64,
+        extra_config=dict(extra),
+    )
+    hyb_worker_conn = IluMooncakeStoreConnector(
+        hyb_vcfg, KVConnectorRole.WORKER, hyb_kv_cfg
+    )
+    hyb_sched_conn = IluMooncakeStoreConnector(
+        hyb_vcfg, KVConnectorRole.SCHEDULER, hyb_kv_cfg
+    )
+    try:
+        cw = hyb_worker_conn.connector_worker
+        sched = hyb_sched_conn.connector_scheduler
+        assert cw is not None and sched is not None
+        tokens = list(range(513))
+        hashes = _make_hashes(tokens, 64)
+        assert len(hashes) == 8
+        full_prefix = cw._lookup_key_prefixes[0][0]
+        # Full blocks 2..5 exist (suffix up to 384 tok); blocks 0..1 evicted and SWA
+        # has no suffix checkpoints -> hit=0, shared_prefix_boundary=384 (> start=128).
+        with cluster_hyb.lock:
+            for idx in range(2, 6):
+                cluster_hyb.objects[
+                    build_pool_key_string(full_prefix, hashes[idx].hex())
+                ] = b"x"
+
+        res_keep = cw.lookup(513, hashes, start_tokens=128)
+        assert res_keep.hit_length == 0
+        assert res_keep.shared_prefix_boundary == 384
+
+        # End-to-end Scheduler propagates junction 384 (> num_computed=128) onto request.
+        req_keep = _mock_req("req-junc-keep", tokens, hashes)
+        req_keep.shared_prefix_boundary = 0
+        assert sched.get_num_new_matched_tokens(req_keep, 128) == (0, False)
+        assert req_keep.shared_prefix_boundary == 384
+        assert sched._shared_prefix_boundaries["req-junc-keep"] == 384
+
+        # Evict Full suffix blocks 2..5: Full only covers local [0, 128) -> junction <= start
+        # is cleared to 0.
+        with cluster_hyb.lock:
+            cluster_hyb.objects.clear()
+        res_clear = cw.lookup(513, hashes, start_tokens=128)
+        assert res_clear.hit_length == 0
+        assert res_clear.shared_prefix_boundary == 0
+
+        # Scheduler ignores ext_junction <= num_computed_tokens even on unaligned calls.
+        monkeypatch.setattr(
+            sched.client,
+            "lookup",
+            lambda *a, **kw: MooncakeLookupResult(0, shared_prefix_boundary=128),
+        )
+        req_ignore = _mock_req("req-junc-ignore", tokens, hashes)
+        req_ignore.shared_prefix_boundary = 0
+        assert sched.get_num_new_matched_tokens(req_ignore, 160) == (0, False)
+        assert req_ignore.shared_prefix_boundary == 0
+        assert "req-junc-ignore" not in sched._shared_prefix_boundaries
+    finally:
+        hyb_sched_conn.shutdown()
+        hyb_worker_conn.shutdown()

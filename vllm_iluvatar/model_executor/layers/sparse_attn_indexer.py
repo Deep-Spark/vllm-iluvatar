@@ -1094,28 +1094,55 @@ def _indexer_logits_and_topk(
         topk_indices_buffer,
     )
     if dcp_world_size > 1:
-        if envs.VLLM_ILU_GLM_DCP_PACKED_TOPK:
-            from vllm.distributed import get_dcp_group
+        assert logits is not None, "DCP requires explicit indexer scores"
+        _merge_dcp_topk(
+            logits,
+            topk_indices_buffer,
+            topk_tokens,
+            dcp_rank,
+            dcp_world_size,
+            cp_interleave,
+            valid_lens=cu_seqlen_ke,
+        )
 
-            from .dcp_sparse_utils import merge_topk
 
-            assert logits is not None, "DCP requires explicit indexer scores"
-            merge_topk(
-                logits,
-                topk_indices_buffer,
-                cu_seqlen_ke,
-                get_dcp_group(),
-                cp_interleave,
-            )
-        else:
-            _merge_dcp_topk_global_ilu(
-                logits,
-                topk_indices_buffer,
-                topk_tokens,
-                dcp_rank,
-                dcp_world_size,
-                cp_interleave,
-            )
+def _merge_dcp_topk(
+    logits: torch.Tensor | None,
+    topk_indices_buffer: torch.Tensor,
+    topk_tokens: int,
+    dcp_rank: int,
+    dcp_world_size: int,
+    cp_interleave: int,
+    *,
+    valid_lens: torch.Tensor | None = None,
+    score_dtype: torch.dtype | None = None,
+) -> None:
+    """Dispatch DCP global top-k merge consistently for empty and non-empty shards."""
+    if dcp_world_size <= 1:
+        return
+    if envs.VLLM_ILU_GLM_DCP_PACKED_TOPK:
+        from vllm.distributed import get_dcp_group
+
+        from .dcp_sparse_utils import merge_topk
+
+        merge_topk(
+            logits,
+            topk_indices_buffer,
+            valid_lens,
+            get_dcp_group(),
+            cp_interleave,
+            score_dtype=score_dtype,
+        )
+    else:
+        _merge_dcp_topk_global_ilu(
+            logits,
+            topk_indices_buffer,
+            topk_tokens,
+            dcp_rank,
+            dcp_world_size,
+            cp_interleave,
+            score_dtype=score_dtype,
+        )
 
 
 def ilu_sparse_attn_indexer(
@@ -1260,7 +1287,7 @@ def ilu_sparse_attn_indexer(
             if chunk.max_context_len == 0:
                 rows = topk_indices_buffer[chunk.token_start : chunk.token_end]
                 if dcp_world_size > 1:
-                    _merge_dcp_topk_global_ilu(
+                    _merge_dcp_topk(
                         None,
                         rows,
                         topk_tokens,
@@ -1341,7 +1368,7 @@ def ilu_sparse_attn_indexer(
             # with zero columns. Under DCP, ranks with empty local shards must
             # still join the collective merge so non-empty ranks never stall.
             if dcp_world_size > 1:
-                _merge_dcp_topk_global_ilu(
+                _merge_dcp_topk(
                     None,
                     topk_indices_buffer[:num_decode_tokens],
                     topk_tokens,

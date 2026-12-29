@@ -54,7 +54,9 @@ def _load_ixmm_v4_ops():
 
 
 def _load_ixmm_v5_ops(device: torch.device | None = None):
-    if not torch.cuda.is_available():
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    if not torch.cuda.is_available() or not is_ivcore30():
         return None
     dev_idx = (
         int(device.index)
@@ -88,7 +90,7 @@ def _load_ixmm_v5_ops(device: torch.device | None = None):
 def _get_v5_workspace(device: torch.device) -> torch.Tensor:
     dev_idx = (
         int(device.index)
-        if device.index is not None
+        if device is not None and device.index is not None
         else int(torch.cuda.current_device())
     )
     ws = _V5_WORKSPACE_CACHE.get(dev_idx)
@@ -105,8 +107,11 @@ def _get_v5_workspace(device: torch.device) -> torch.Tensor:
 
 def can_use_v5_fc1(w: torch.Tensor | None, dtype: torch.dtype = torch.bfloat16) -> bool:
     """Return True iff IXMM V5 FC1 (TG-300 ivcore30, canonical NN weight) is usable."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
     if (
-        dtype != torch.bfloat16
+        not is_ivcore30()
+        or dtype != torch.bfloat16
         or w is None
         or not w.is_cuda
         or not w.is_contiguous()

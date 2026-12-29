@@ -792,6 +792,8 @@ class IluWorker(Worker):
         orig_cls = self._try_replace_model_runner_class()
         try:
             if getattr(self.parallel_config, "decode_context_parallel_size", 1) > 1:
+                # Clear any warmup/profiling graphs before memory determination
+                # so DCP graph pools do not retain stale KV/scratch references.
                 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 
                 if torch.cuda.is_available():

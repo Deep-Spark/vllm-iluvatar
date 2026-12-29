@@ -1277,6 +1277,11 @@ def _can_skip_subsequent_draft_attn_metadata(self) -> bool:
     layers = getattr(inner, "layers", None)
     if not isinstance(layers, torch.nn.ModuleDict) or not layers:
         return False
+    if (
+        getattr(self, "dcp_size", 1) > 1
+        or getattr(self, "num_speculative_steps", 0) <= 1
+    ):
+        return False
     for layer in layers.values():
         mtp_block = getattr(layer, "mtp_block", None)
         self_attn = getattr(mtp_block, "self_attn", None)

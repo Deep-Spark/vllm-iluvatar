@@ -54,7 +54,7 @@ _INT32_MAX = (1 << 31) - 1
 _WORLD_PAIRS_ENV = "IXMM_FUSED_ROUTE_AG_SHARED_AR_WORLD_PAIRS"
 _BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 _AR_NORM_WORLD_PAIRS_ENV = "IXMM_FUSED_TP_AR_RESADD_NORM_WORLD_PAIRS"
-_ACTIVE_TP_AR_NORM: dict[int, tuple[Any, torch.Tensor, int, int, int]] = {}
+_ACTIVE_TP_AR_NORM: dict[int, tuple[Any, torch.Tensor, int, int, int, int]] = {}
 
 _CAPACITIES_ATTR = "_ilu_ixmm_ll_capacities"
 _LAYER_STATE_ATTR = "_ilu_ixmm_ll_state"
@@ -335,9 +335,9 @@ def _host_identity() -> tuple[str | None, str]:
     return (boot_id or None, hostname)
 
 
-def _world_pairs_allowed() -> bool:
+def _world_pairs_allowed(env_name: str = _WORLD_PAIRS_ENV) -> bool:
     """Return whether WORLD_PAIRS fallback is unset or enabled (C++ atoi rule)."""
-    raw = os.environ.get(_WORLD_PAIRS_ENV)
+    raw = os.environ.get(env_name)
     if raw is None:
         return True
     try:
@@ -733,12 +733,17 @@ class IxmmLLRuntime:
 
     @property
     def has_fused_tp1_shared(self) -> bool:
+        combine_epilogue = (
+            bool(getattr(self.ops, "combine_v2_supports_epilogue", False))
+            if getattr(self, "use_combine_v2", False)
+            else bool(getattr(self.ops, "combine_supports_shared_x", False))
+        )
         return (
             self.tp_size == 1
             and getattr(self.ops, "fused_dispatch_send_fc1", None) is not None
             and getattr(self.ops, "fused_dispatch_recv_fc2", None) is not None
             and getattr(self.ops, "swiglu_quant", None) is not None
-            and bool(getattr(self.ops, "combine_supports_shared_x", False))
+            and combine_epilogue
         )
 
     @staticmethod
@@ -1146,6 +1151,7 @@ class IxmmLLRuntime:
                     os.environ.setdefault(_WORLD_PAIRS_ENV, "1")
                 else:
                     self.tp_workspace_bytes = 0
+                    self.tp_ar_norm_workspace_bytes = 0
                     self.tp_out = None
                     if int(group.rank_in_group) == 0:
                         logger.warning(
@@ -1208,40 +1214,101 @@ class IxmmLLRuntime:
                     )
 
         if self.tp_ar_norm_workspace_bytes:
-            os.environ.setdefault(_AR_NORM_WORLD_PAIRS_ENV, "1")
-            ar_alloc_bytes = self.tp_ar_norm_workspace_bytes + 255
-            ar_addr, ar_storage = self._cache.alloc_symmetric_bytes(
-                group, ar_alloc_bytes, dev
-            )
+            use_tp_ar_norm = True
+            if self.tp_team is None:
+                can_ar_world_pairs = _world_pairs_allowed(_AR_NORM_WORLD_PAIRS_ENV)
+                control = getattr(group, "cpu_group", None)
+                if control is not None and dist.is_initialized():
+                    ar_votes: list[bool | None] = [None] * int(group.world_size)
+                    dist.all_gather_object(ar_votes, can_ar_world_pairs, group=control)
+                    use_tp_ar_norm = all(bool(v) for v in ar_votes)
+                else:
+                    use_tp_ar_norm = can_ar_world_pairs
+                if use_tp_ar_norm:
+                    os.environ.setdefault(_AR_NORM_WORLD_PAIRS_ENV, "1")
+                else:
+                    self.tp_ar_norm_workspace_bytes = 0
+                    if int(group.rank_in_group) == 0:
+                        logger.warning(
+                            "IXMM fused TP AR+norm unavailable (%s=%r without "
+                            "NVSHMEM TP sub-team); falling back to standard "
+                            "o_proj AllReduce + RMSNorm",
+                            _AR_NORM_WORLD_PAIRS_ENV,
+                            os.environ.get(_AR_NORM_WORLD_PAIRS_ENV),
+                        )
 
-            def init_ar_norm():
-                offset = (-ar_addr) % 256
-                self.tp_ar_norm_workspace = ar_storage.narrow(
-                    0, offset, self.tp_ar_norm_workspace_bytes
+            if use_tp_ar_norm:
+                ar_team = 0 if self.tp_team is None else int(self.tp_team)
+                ar_alloc_bytes = self.tp_ar_norm_workspace_bytes + 255
+                ar_addr, ar_storage = self._cache.alloc_symmetric_bytes(
+                    group, ar_alloc_bytes, dev
                 )
-                self.tp_ar_norm_workspace.zero_()
+
+                def init_ar_norm():
+                    offset = (-ar_addr) % 256
+                    self.tp_ar_norm_workspace = ar_storage.narrow(
+                        0, offset, self.tp_ar_norm_workspace_bytes
+                    )
+                    self.tp_ar_norm_workspace.zero_()
+                    if is_cuda:
+                        torch.cuda.current_stream(dev).synchronize()
+
+                _group_stage(group, "TP AR+norm workspace", init_ar_norm, local=True)
+                dist.barrier(group=group.cpu_group)
+
+                # Pre-warm fused TP AR+ResAdd+RMSNorm outside CUDA Graph capture
+                # so one-time communicator state initialization completes before
+                # any captured graph runs.
+                def warmup_ar_norm():
+                    assert self.tp_ar_norm_workspace is not None
+                    h = self.spec.hidden_size
+                    w_x = torch.zeros((1, h), dtype=torch.bfloat16, device=dev)
+                    w_res = torch.zeros((1, h), dtype=torch.bfloat16, device=dev)
+                    w_weight = torch.ones((h,), dtype=torch.bfloat16, device=dev)
+                    w_norm = torch.empty((1, h), dtype=torch.bfloat16, device=dev)
+                    w_q = torch.empty((1, h), dtype=torch.int8, device=dev)
+                    w_s = torch.empty((1,), dtype=torch.float32, device=dev)
+                    self.ops.tp_ar_norm_quant(
+                        w_x,
+                        w_res,
+                        w_weight,
+                        1e-5,
+                        w_res,
+                        w_norm,
+                        tp_size=self.tp_ar_norm_tp_size,
+                        workspace=self.tp_ar_norm_workspace,
+                        team=ar_team,
+                        quant_out=w_q,
+                        quant_scale_out=w_s,
+                    )
+
+                _group_stage(group, "TP AR+norm warmup launch", warmup_ar_norm)
                 if is_cuda:
-                    torch.cuda.current_stream(dev).synchronize()
-
-            _group_stage(group, "TP AR+norm workspace", init_ar_norm, local=True)
-            if is_cuda and self.tp_ar_norm_workspace is not None:
-                dev_idx = self.tp_ar_norm_workspace.device.index
-                key = 0 if dev_idx is None else int(dev_idx)
-                _ACTIVE_TP_AR_NORM[key] = (
-                    self.ops.tp_ar_norm_quant,
-                    self.tp_ar_norm_workspace,
-                    self.tp_ar_norm_tp_size,
-                    self.spec.hidden_size,
-                    self.tp_ar_norm_max_tokens,
-                )
-                logger.info_once(
-                    "IXMM fused TP AR+ResAdd+RMSNorm+INT8 enabled "
-                    "(tp=%d, hidden=%d, max_tokens=%d, ws=%d bytes)",
-                    self.tp_ar_norm_tp_size,
-                    self.spec.hidden_size,
-                    self.tp_ar_norm_max_tokens,
-                    self.tp_ar_norm_workspace_bytes,
-                )
+                    _group_stage(
+                        group,
+                        "TP AR+norm warmup completion",
+                        lambda: torch.cuda.current_stream(dev).synchronize(),
+                    )
+                if is_cuda and self.tp_ar_norm_workspace is not None:
+                    dev_idx = self.tp_ar_norm_workspace.device.index
+                    key = 0 if dev_idx is None else int(dev_idx)
+                    _ACTIVE_TP_AR_NORM[key] = (
+                        self.ops.tp_ar_norm_quant,
+                        self.tp_ar_norm_workspace,
+                        self.tp_ar_norm_tp_size,
+                        self.spec.hidden_size,
+                        self.tp_ar_norm_max_tokens,
+                        ar_team,
+                    )
+                    logger.info_once(
+                        "IXMM fused TP AR+ResAdd+RMSNorm+INT8 enabled "
+                        "(tp=%d, team=%d, hidden=%d, max_tokens=%d, ws=%d bytes)",
+                        self.tp_ar_norm_tp_size,
+                        ar_team,
+                        self.spec.hidden_size,
+                        self.tp_ar_norm_max_tokens,
+                        self.tp_ar_norm_workspace_bytes,
+                    )
 
         dist.barrier(group=group.cpu_group)
 
@@ -2287,7 +2354,7 @@ def select_ixmm_ll_decode(owner, hidden, local_tokens):
     # Capture-only left MTP step0/tail on NVSM. NVSM dispatch only accepts
     # BF16 and re-quantizes, so fuse_norm INT8 could not feed send outside
     # the graph. Eager IXMM reuses the same capacity buffers +
-    # ``dispatch_quant_input`` path when VLLM_ILU_IXMM_LL_EAGER=1 (default).
+    # ``dispatch_quant_input`` path when VLLM_ILU_IXMM_LL_EAGER=1.
     capturing = torch.cuda.is_current_stream_capturing()
     if not capturing and not envs.VLLM_ILU_IXMM_LL_EAGER:
         return None
@@ -2363,7 +2430,7 @@ def prepare_model_decode(model, ep_group, tp_group, *, extra_models=()):
 
 def _active_tp_ar_norm_for_device(
     device: torch.device | None = None,
-) -> tuple[Any, torch.Tensor, int, int, int] | None:
+) -> tuple[Any, torch.Tensor, int, int, int, int] | None:
     if not _ACTIVE_TP_AR_NORM:
         return None
     if device is not None:
@@ -2385,7 +2452,7 @@ def can_use_ixmm_fused_tp_ar_resadd_norm(
     active = _active_tp_ar_norm_for_device(device)
     if active is None:
         return False
-    _, _, _, active_hidden, max_tokens = active
+    _, _, _, active_hidden, max_tokens, _ = active
     return 0 < num_tokens <= max_tokens and hidden_size == active_hidden
 
 
@@ -2399,7 +2466,7 @@ def run_ixmm_fused_tp_ar_resadd_norm_quant(
     """Run fused TP AllReduce + ResidualAdd + RMSNorm + per-token INT8 quant."""
     active = _active_tp_ar_norm_for_device(input_.device)
     assert active is not None
-    op_fn, workspace, tp_size, _, _ = active
+    op_fn, workspace, tp_size, _, _, team = active
     x = input_ if input_.is_contiguous() else input_.contiguous()
     res = residual if residual.is_contiguous() else residual.contiguous()
     t, h = x.shape
@@ -2415,7 +2482,7 @@ def run_ixmm_fused_tp_ar_resadd_norm_quant(
         norm_out,
         tp_size=tp_size,
         workspace=workspace,
-        team=0,
+        team=team,
         quant_out=q_out,
         quant_scale_out=scales,
     )

@@ -67,11 +67,15 @@ def test_worker_passes_extra_models_only_via_capability_attr(monkeypatch):
     from vllm_iluvatar.models.glm_moe_dsa.fp8_model import (
         IluGlmMoeDsaFp8ForCausalLM,
     )
+    from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
     from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
 
     monkeypatch.setattr(glm.ilu_envs, "VLLM_ILU_GLM_IXMM_LL_DECODE", True)
     monkeypatch.setattr(glm, "is_ivcore30", lambda: True)
     monkeypatch.setattr(Worker, "load_model", lambda self: None)
+    monkeypatch.setattr(
+        merged_dp_sync, "validate_dp_sync_config", lambda *a, **kw: None
+    )
     monkeypatch.setattr(vllm.envs, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, raising=False)
     ep_group, tp_group = object(), object()
     monkeypatch.setattr(vllm.distributed, "get_ep_group", lambda: ep_group)
@@ -109,7 +113,7 @@ def test_worker_passes_extra_models_only_via_capability_attr(monkeypatch):
 def test_active_tp_ar_norm_isolated_by_device_and_cleared_on_close(monkeypatch):
     monkeypatch.setattr(decode, "_ACTIVE_TP_AR_NORM", {})
     ws = torch.empty(16, dtype=torch.int8)
-    decode._ACTIVE_TP_AR_NORM[0] = (object(), ws, 4, 512, 64)
+    decode._ACTIVE_TP_AR_NORM[0] = (object(), ws, 4, 512, 64, 7)
 
     assert decode.can_use_ixmm_fused_tp_ar_resadd_norm(
         16, 512, device=torch.device("cuda:0")
@@ -132,6 +136,46 @@ def test_active_tp_ar_norm_isolated_by_device_and_cleared_on_close(monkeypatch):
     runtime.tp_ar_norm_workspace = ws
     runtime.close()
     assert decode._ACTIVE_TP_AR_NORM == {}
+
+
+def test_tp_ar_norm_passes_registered_tp_team(monkeypatch):
+    seen_kwargs = []
+
+    def fake_op(*args, **kwargs):
+        seen_kwargs.append(kwargs)
+
+    ws = torch.empty(16, dtype=torch.int8)
+    monkeypatch.setattr(
+        decode,
+        "_active_tp_ar_norm_for_device",
+        lambda device=None: (fake_op, ws, 4, 8, 64, 13),
+    )
+    x = torch.zeros((2, 8), dtype=torch.bfloat16)
+    res = torch.zeros((2, 8), dtype=torch.bfloat16)
+    w = torch.ones((8,), dtype=torch.bfloat16)
+    decode.run_ixmm_fused_tp_ar_resadd_norm_quant(x, res, w, 1e-5)
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0]["team"] == 13
+    assert seen_kwargs[0]["tp_size"] == 4
+
+
+def test_has_fused_tp1_shared_checks_combine_v2_epilogue():
+    runtime = object.__new__(decode.IxmmLLRuntime)
+    runtime.tp_size = 1
+    runtime.use_combine_v2 = True
+    runtime.ops = SimpleNamespace(
+        fused_dispatch_send_fc1=object(),
+        fused_dispatch_recv_fc2=object(),
+        swiglu_quant=object(),
+        combine_supports_shared_x=True,
+        combine_v2_supports_epilogue=False,
+    )
+    assert not runtime.has_fused_tp1_shared
+    runtime.ops.combine_v2_supports_epilogue = True
+    assert runtime.has_fused_tp1_shared
+    runtime.use_combine_v2 = False
+    runtime.ops.combine_v2_supports_epilogue = False
+    assert runtime.has_fused_tp1_shared
 
 
 def _expected_local_lengths(lengths, world_size, rank, interleave):
@@ -443,3 +487,116 @@ def test_decoder_layer_direct_ixmm_ll_gate_excludes_v41_flag(
     )
     assert layer.mlp._ixmm_ll_decode_enabled is expect_direct_enabled
     assert bool(enable_calls) is expect_direct_enabled
+
+
+def test_merge_topk_empty_shard_and_consistent_dispatch(monkeypatch):
+    from vllm_iluvatar.model_executor.layers import sparse_attn_indexer as sai
+
+    class _FakeTwoRankGroup:
+        world_size = 2
+        rank_in_group = 1
+
+        def all_gather(self, tensor, dim=0):
+            peer = (
+                torch.tensor([[1.0, 2.0]], dtype=tensor.dtype)
+                if tensor.is_floating_point()
+                else torch.tensor([[0, 1]], dtype=tensor.dtype)
+            )
+            return torch.cat([peer, tensor], dim=dim)
+
+    monkeypatch.setattr(dcp_sparse_utils.envs, "VLLM_ILU_GLM_DCP_PACKED_TOPK", True)
+    monkeypatch.setattr(dcp_sparse_utils.envs, "VLLM_ILU_GLM_DCP_FUSED_TOPK", False)
+    monkeypatch.setattr("vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: False)
+
+    indices = torch.tensor([[9, 9]], dtype=torch.int32)
+    dcp_sparse_utils.merge_topk(
+        None,
+        indices,
+        None,
+        _FakeTwoRankGroup(),
+        interleave=64,
+        score_dtype=torch.bfloat16,
+    )
+    assert indices.tolist() == [[1, 0]]
+
+    called = []
+    monkeypatch.setattr(sai.envs, "VLLM_ILU_GLM_DCP_PACKED_TOPK", True)
+    monkeypatch.setattr("vllm.distributed.get_dcp_group", lambda: _FakeTwoRankGroup())
+    monkeypatch.setattr(
+        dcp_sparse_utils,
+        "merge_topk",
+        lambda *args, **kwargs: called.append((args[0], kwargs.get("score_dtype"))),
+    )
+    sai._merge_dcp_topk(
+        None,
+        torch.empty((2, 4), dtype=torch.int32),
+        4,
+        dcp_rank=1,
+        dcp_world_size=2,
+        cp_interleave=64,
+        score_dtype=torch.bfloat16,
+    )
+    assert called == [(None, torch.bfloat16)]
+
+
+def test_speculator_fast_draft_loop_rejects_dcp_and_single_step():
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive import (
+        speculator as ilu_spec,
+    )
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mtp_block = SimpleNamespace(self_attn=SimpleNamespace(skip_topk=True))
+
+    def _make_spec(dcp_size: int, num_steps: int):
+        return SimpleNamespace(
+            dcp_size=dcp_size,
+            num_speculative_steps=num_steps,
+            model=SimpleNamespace(
+                model=SimpleNamespace(layers=torch.nn.ModuleDict({"0": _FakeLayer()}))
+            ),
+            attn_groups=[
+                [
+                    SimpleNamespace(
+                        backend=SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
+                        metadata_builder=SimpleNamespace(
+                            is_deepseek_v4=False, compress_ratio=1
+                        ),
+                    )
+                ]
+            ],
+        )
+
+    assert ilu_spec._can_skip_subsequent_draft_attn_metadata(_make_spec(1, 4))
+    assert not ilu_spec._can_skip_subsequent_draft_attn_metadata(_make_spec(4, 4))
+    assert not ilu_spec._can_skip_subsequent_draft_attn_metadata(_make_spec(1, 1))
+
+
+def test_can_use_v5_fc1_requires_ivcore30(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8,
+    )
+
+    monkeypatch.setattr("vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: False)
+    w = torch.zeros((2, 256, 128), dtype=torch.int8)
+    assert not w4a8.can_use_v5_fc1(w, torch.bfloat16)
+    assert w4a8._load_ixmm_v5_ops() is None
+
+
+def test_hy4_fp8_kv_b_proj_capability_check():
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_glm_kv_b_w8a16 import (
+        IluFp8ToGlmKVBProjW8A16Method,
+    )
+
+    full_ops = SimpleNamespace(
+        alloc_readsafe_scale=object(),
+        fp8_grouped_per_token_quant=object(),
+        fp8_per_channel_einsum=object(),
+    )
+    partial_ops = SimpleNamespace(
+        alloc_readsafe_scale=object(),
+        fp8_grouped_per_token_quant=object(),
+    )
+    assert IluFp8ToGlmKVBProjW8A16Method._has_hy4_fp8_ops(full_ops)
+    assert not IluFp8ToGlmKVBProjW8A16Method._has_hy4_fp8_ops(partial_ops)

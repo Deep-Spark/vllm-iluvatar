@@ -176,6 +176,14 @@ class IluFp8ToGlmKVBProjW8A16Method(IluGlmKVBProjW8A16Method):
             tuple(layer.W_UV_FP8.shape),
         )
 
+    @staticmethod
+    def _has_hy4_fp8_ops(ixf_ops: Any) -> bool:
+        return (
+            hasattr(ixf_ops, "alloc_readsafe_scale")
+            and hasattr(ixf_ops, "fp8_grouped_per_token_quant")
+            and hasattr(ixf_ops, "fp8_per_channel_einsum")
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.quantization.utils import replace_parameter
 
@@ -186,8 +194,16 @@ class IluFp8ToGlmKVBProjW8A16Method(IluGlmKVBProjW8A16Method):
         )
 
         if ilu_envs.VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8 and is_ivcore30():
-            self._process_hy4_fp8_weights(layer)
-            return
+            import ixformer.inference.functions as ixf_ops
+
+            if self._has_hy4_fp8_ops(ixf_ops):
+                self._process_hy4_fp8_weights(layer)
+                return
+            logger.warning_once(
+                "VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8=1 requested, but required "
+                "ixformer FP8 kv_b_proj ops are unavailable; falling back to "
+                "W8A16 Marlin."
+            )
 
         scale = getattr(layer, "weight_scale_inv", None)
         if scale is None:

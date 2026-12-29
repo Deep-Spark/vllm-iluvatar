@@ -1976,6 +1976,9 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                 "GLM DCP fused local log2-LSE scale+transpose (head-major) + ReduceScatter path"
             )
             return group.reduce_scatter(rs_in, dim=0).squeeze(0)
+        if use_fused_lse:
+            # raw_lse_ht=True returned head-major [H, T]; restore [T, H] for fallback.
+            lse = lse.transpose(0, 1).contiguous()
         result = cp_lse_ag_out_rs(out, lse, group, is_lse_base_on_e=False)
         globally_empty = (self.topk_indices_buffer[:num_tokens] < 0).all(dim=1)
         result.masked_fill_(globally_empty[:, None, None], 0)

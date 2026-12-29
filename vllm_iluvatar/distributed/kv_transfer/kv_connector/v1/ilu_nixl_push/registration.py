@@ -34,10 +34,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_iluvatar.models.glm5next.state_layout import (
-    encode_state_metadata,
-    is_glm5next_config,
-)
+from vllm_iluvatar.models.glm5next.state_layout import encode_state_metadata
 
 from ..ilu_nixl_common.dsv41 import (
     resolve_quantized_kv_format,
@@ -467,6 +464,8 @@ class RegistrationMixin:
             self.src_xfer_handles_by_block_size[self.block_size],
             self.src_blocks_data,
         ) = self.register_local_xfer_handler(self.block_size)
+        if hasattr(self, "src_blocks_data_by_block_size"):
+            self.src_blocks_data_by_block_size[self.block_size] = self.src_blocks_data
 
     def _setup_host_wire(
         self,
@@ -705,6 +704,8 @@ class RegistrationMixin:
             self.src_xfer_handles_by_block_size[self.block_size],
             self.src_blocks_data,
         ) = self.register_local_xfer_handler(self.block_size)
+        if hasattr(self, "src_blocks_data_by_block_size"):
+            self.src_blocks_data_by_block_size[self.block_size] = self.src_blocks_data
         return True
 
     def _resolve_mamba_aux_sizes(self) -> tuple[int, ...]:
@@ -743,7 +744,6 @@ class RegistrationMixin:
         if (
             getattr(self, "use_host_buffer", False)
             or getattr(self, "_is_csa_linear", False)
-            or is_glm5next_config(getattr(self, "vllm_config", None))
             or not kv_caches
         ):
             return kv_caches, {}
@@ -874,8 +874,13 @@ class RegistrationMixin:
                     covered_storages.get(skey, 0), storage_nbytes
                 )
 
+        # Prefer larger payload primaries before smaller side-caches when two
+        # padded views share the same backing base_addr.
         padded_candidates.sort(
-            key=lambda item: self._padded_hma_layer_sort_key(item[0])
+            key=lambda item: (
+                -item[6],
+                *self._padded_hma_layer_sort_key(item[0]),
+            )
         )
         padded_primary_sig_by_addr: dict[int, tuple[int, int, int, bool, str]] = {}
         deferred_by_sig: dict[
@@ -931,7 +936,7 @@ class RegistrationMixin:
 
             if not is_padded_view:
                 normalized[layer_name] = cache
-                padded_primary_sig_by_addr[base_addr] = sig
+                padded_primary_sig_by_addr.setdefault(base_addr, sig)
                 covered_storages[skey] = max(
                     covered_storages.get(skey, 0), storage_nbytes
                 )
@@ -973,7 +978,34 @@ class RegistrationMixin:
         if getattr(self, "_has_mamba", False) and not getattr(
             self, "_ssm_region_indices", None
         ):
-            self._ssm_region_indices = list(range(len(base_addrs)))
+            # Inspect actual pre-existing local regions rather than global
+            # PP-projected _group_spec_types so an attention-only PP stage
+            # (with an empty projected Mamba group) never mislabels attention
+            # regions as SSM.
+            layer_specs = getattr(self, "_layer_specs", None) or {}
+            pre_members = getattr(self, "region_members", None)
+            pre_names = getattr(self, "region_names", None) or ()
+            ssm_indices: list[int] = []
+            for rid in range(len(base_addrs)):
+                names = (
+                    pre_members[rid]
+                    if isinstance(pre_members, list) and rid < len(pre_members)
+                    else ([pre_names[rid]] if rid < len(pre_names) else [])
+                )
+                if any(
+                    isinstance(
+                        spec.kv_cache_specs.get(name)
+                        if isinstance(
+                            spec := layer_specs.get(name), UniformTypeKVCacheSpecs
+                        )
+                        else spec,
+                        MambaSpec,
+                    )
+                    for name in names
+                ):
+                    ssm_indices.append(rid)
+            if ssm_indices:
+                self._ssm_region_indices = ssm_indices
         explicit_map: dict[str, int] = {}
         region_members = getattr(self, "region_members", None)
         track_members = isinstance(region_members, list) and len(region_members) == len(
@@ -1057,6 +1089,8 @@ class RegistrationMixin:
             self.src_xfer_handles_by_block_size[self.block_size],
             self.src_blocks_data,
         ) = self.register_local_xfer_handler(self.block_size)
+        if hasattr(self, "src_blocks_data_by_block_size"):
+            self.src_blocks_data_by_block_size[self.block_size] = self.src_blocks_data
 
     def _build_fa_local(
         self, base_addresses: list[int], block_size_ratio: int
@@ -1139,12 +1173,22 @@ class RegistrationMixin:
             "Remote KV cache base addresses must not be empty."
         )
         first_attn_idx = next(
-            i for i, t in enumerate(self._group_spec_types) if _is_attention_spec(t)
+            (i for i, t in enumerate(self._group_spec_types) if _is_attention_spec(t)),
+            None,
         )
         fa_group_idx = _sharded_attention_group_idx(self._group_spec_types)
+        if fa_group_idx is None:
+            return np.empty((0, 3), dtype=np.uint64)
+        attn_groups = [
+            i for i, t in enumerate(self._group_spec_types) if _is_attention_spec(t)
+        ]
+        uniform_attn_splits = (
+            len({tuple(plan.source_ranks_per_group[g]) for g in attn_groups}) <= 1
+        )
         split_reads = len(plan.source_ranks_per_group[fa_group_idx])
         if (
             not self.packed_block_stride
+            and uniform_attn_splits
             and fa_group_idx == first_attn_idx
             and split_reads > 0
         ):
@@ -1154,16 +1198,28 @@ class RegistrationMixin:
             parts = []
             for region_id, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
                 replicated = self._is_region_replicated(region_id)
+                reg_group = self._region_attention_group_idx(region_id, fa_group_idx)
+                reg_splits = (
+                    len(plan.source_ranks_per_group[reg_group])
+                    if reg_group is not None
+                    and reg_group < len(plan.source_ranks_per_group)
+                    else split_reads
+                )
                 block_len = self.block_len_per_layer[region_id]
                 remote_block_len = block_len // block_size_ratio
                 if block_size_ratio > 1:
                     block_len = remote_block_len
-                if replicated or split_reads == 0:
+                if replicated or reg_splits == 0:
                     num_reads = 1
                     rank_offset = 0
                 else:
-                    num_reads = split_reads
-                    rank_offset = plan.rank_offset_factor * remote_block_len
+                    num_reads = reg_splits
+                    rank_offset = (
+                        self._region_rank_offset_factor(
+                            plan, reg_group, nixl_agent_meta
+                        )
+                        * remote_block_len
+                    )
                 transfer_len = block_len // num_reads
                 addrs = (
                     base_addr
@@ -1187,16 +1243,26 @@ class RegistrationMixin:
         for i, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
             local_region = xfer_indices[i] if use_layer_name_routing else i
             replicated = self._is_region_replicated(local_region)
+            reg_group = self._region_attention_group_idx(local_region, fa_group_idx)
+            reg_splits = (
+                len(plan.source_ranks_per_group[reg_group])
+                if reg_group is not None
+                and reg_group < len(plan.source_ranks_per_group)
+                else split_reads
+            )
             local_block_len = self.block_len_per_layer[local_region]
             remote_kv_block_len = local_block_len // block_size_ratio
             if block_size_ratio > 1:
                 local_block_len = remote_kv_block_len
-            if replicated or split_reads == 0:
+            if replicated or reg_splits == 0:
                 num_reads = 1
                 rank_offset = 0
             else:
-                num_reads = split_reads
-                rank_offset = plan.rank_offset_factor * remote_kv_block_len
+                num_reads = reg_splits
+                rank_offset = (
+                    self._region_rank_offset_factor(plan, reg_group, nixl_agent_meta)
+                    * remote_kv_block_len
+                )
             transfer_len = local_block_len // num_reads
             block_arange = np.arange(region_num_blocks[i], dtype=np.uint64)
             addrs = base_addr + rank_offset + block_arange * block_strides[i]
@@ -1646,6 +1712,20 @@ class RegistrationMixin:
             NixlBaseConnectorWorker.register_kv_caches(self, reg_kv_caches)
         finally:
             self.pp_size = original_pp_size
+        if (
+            reg_kv_caches is not active_kv_caches
+            and self.transfer_topo is not None
+            and self.transfer_topo.tensor_shape is not None
+        ):
+            for layer_name, reg_cache in reg_kv_caches.items():
+                orig_cache = active_kv_caches.get(layer_name)
+                if (
+                    orig_cache is not None
+                    and reg_cache is not orig_cache
+                    and tuple(reg_cache.shape) == tuple(self.transfer_topo.tensor_shape)
+                ):
+                    self.transfer_topo.tensor_shape = orig_cache.shape
+                    break
         if self._padded_block_len_by_addr:
             self._apply_padded_hma_block_lens(
                 self.kv_caches_base_addr[self.engine_id][self.tp_rank]
@@ -1696,16 +1776,19 @@ class RegistrationMixin:
 
 def _sharded_attention_group_idx(
     group_spec_types: tuple[type[Any], ...] | list[type[Any]],
-) -> int:
+) -> int | None:
     for idx, spec_type in enumerate(group_spec_types):
         if _is_attention_spec(spec_type) and not issubclass(
             spec_type, (MLAAttentionSpec, SlidingWindowMLASpec)
         ):
             return idx
     return next(
-        idx
-        for idx, spec_type in enumerate(group_spec_types)
-        if _is_attention_spec(spec_type)
+        (
+            idx
+            for idx, spec_type in enumerate(group_spec_types)
+            if _is_attention_spec(spec_type)
+        ),
+        None,
     )
 
 

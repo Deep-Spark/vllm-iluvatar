@@ -20,7 +20,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -236,17 +236,19 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
         # Checkpoint rows are BF16 and the quant ignore matches ``mtp.*``.
         # Pass no quant config so a target regex cannot claim these projections.
-        self.fc_embedding = ReplicatedLinear(
+        self.fc_embedding = ColumnParallelLinear(
             self.hidden_size,
             self.hidden_size,
+            gather_output=True,
             bias=False,
             return_bias=False,
             quant_config=None,
             prefix=f"{prefix}.fc_embedding",
         )
-        self.fc_hidden = ReplicatedLinear(
+        self.fc_hidden = ColumnParallelLinear(
             self.hidden_size,
             self.hidden_size,
+            gather_output=True,
             bias=False,
             return_bias=False,
             quant_config=None,
@@ -320,6 +322,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             carry = getattr(indexer, "pool_carry", None)
             if carry is not None:
                 carry.persist_enabled = enabled
+
+    def set_draft_multi_step_active(self, active: bool) -> None:
+        """Suppress QSA carry host persistence during unverified Steps 1..K-1."""
+        self.set_qsa_carry_persist(not active)
 
     def forward(
         self,
@@ -455,6 +461,9 @@ class Qwen4ExpMTP(LocalArgmaxMixin, nn.Module, SupportsPP, Qwen4ExpMixtureOfExpe
 
     def set_qsa_carry_persist(self, enabled: bool) -> None:
         self.model.set_qsa_carry_persist(enabled)
+
+    def set_draft_multi_step_active(self, active: bool) -> None:
+        self.model.set_draft_multi_step_active(active)
 
     def forward(
         self,

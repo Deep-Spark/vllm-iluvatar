@@ -102,6 +102,7 @@ from .ple_utils import (
     ple_conv_window_state_shape,
     qsa_carry_window_state_shape,
     resolve_num_speculative_tokens,
+    uses_qsa_carry_pd_connector,
 )
 
 
@@ -891,6 +892,7 @@ class Qwen4ExpModel(nn.Module):
             # stays the object the draft graph captured, so a shorter view
             # cannot shrink B out from under that graph.
             buf = self.qsa_pool_carry.state_indices_buf
+            self.qsa_pool_carry.persist_enabled = True
             if state_indices is not None and buf is not None:
                 n = state_indices.shape[0]
                 buf[:n].copy_(state_indices)
@@ -1091,13 +1093,13 @@ def _verify_supported_config(vllm_config: VllmConfig) -> None:
     _verify_kv_transfer_support(vllm_config)
 
 
-_SUPPORTED_KV_CONNECTORS = frozenset(
-    {"IluNixlPushConnector", "IluMooncakeStoreConnector"}
-)
+_PULL_KV_CONNECTORS = frozenset({"IluNixlConnector", "IluNixlPullConnector"})
+_PUSH_KV_CONNECTORS = frozenset({"IluNixlPushConnector", "IluMooncakeStoreConnector"})
+_SUPPORTED_KV_CONNECTORS = _PULL_KV_CONNECTORS | _PUSH_KV_CONNECTORS
 
 
 def _verify_kv_transfer_support(vllm_config: VllmConfig) -> None:
-    """Reject KV connectors that do not carry Qwen4Exp aux Mamba/QSA states."""
+    """Reject KV connectors that cannot carry Qwen4Exp PLE / QSA PD states."""
     kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
     if kv_cfg is None:
         return
@@ -1112,9 +1114,12 @@ def _verify_kv_transfer_support(vllm_config: VllmConfig) -> None:
             if isinstance(entry, dict)
         ]
         if sub_names and all(sub in _SUPPORTED_KV_CONNECTORS for sub in sub_names):
-            return
+            has_pull = any(sub in _PULL_KV_CONNECTORS for sub in sub_names)
+            has_push = any(sub in _PUSH_KV_CONNECTORS for sub in sub_names)
+            if not (has_pull and has_push):
+                return
         raise NotImplementedError(
-            "Qwen4Exp MultiConnector only supports "
+            "Qwen4Exp MultiConnector only supports homogeneous subsets of "
             f"{sorted(_SUPPORTED_KV_CONNECTORS)}, got {sub_names}."
         )
     if name not in _SUPPORTED_KV_CONNECTORS:
@@ -1152,8 +1157,8 @@ def _verify_prefix_caching_support(vllm_config: VllmConfig) -> None:
     cache_config = vllm_config.cache_config
     kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
     if not getattr(cache_config, "enable_prefix_caching", False):
-        # PD decode resumes with prefix caching off. Only pull connectors that
-        # copy the packed GDN PLE window may open that path.
+        # PD decode resumes with prefix caching off. Only connectors declared
+        # able to carry the packed GDN PLE window may open that path.
         if kv_cfg is not None:
             from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.pd_handoff import (
                 pd_endpoint_satisfies_requirements,
@@ -1161,10 +1166,17 @@ def _verify_prefix_caching_support(vllm_config: VllmConfig) -> None:
 
             if not pd_endpoint_satisfies_requirements(vllm_config):
                 raise NotImplementedError(
-                    "Qwen4Exp PD requires IluNixlConnector or "
-                    "IluNixlPullConnector so the packed PLE window is transferred"
+                    "Qwen4Exp PD requires IluNixlConnector, IluNixlPullConnector, "
+                    "IluNixlPushConnector, or IluMooncakeStoreConnector so the "
+                    "packed PLE window is transferred"
                 )
         return
+
+    if kv_cfg is not None and not uses_qsa_carry_pd_connector(vllm_config):
+        raise NotImplementedError(
+            "Qwen4Exp Pull PD does not support prefix caching together with "
+            "a Pull or non-Push/Mooncake KV connector"
+        )
 
     if getattr(cache_config, "prefix_match_unit", None) is not None:
         # Sub-block matches can resume without a matching PLE window snapshot

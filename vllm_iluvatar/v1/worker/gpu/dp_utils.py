@@ -167,7 +167,12 @@ def dispatch_cg_and_sync_dp(
             or 0 < (uniform_token_count or 0) <= decode_query_len
         )
         if reused_decode_only is not None:
-            uniform_decode = bool(reused_decode_only) and width_ok
+            uniform_decode = (
+                dp_size > 1
+                and uniform_token_count is not None
+                and bool(reused_decode_only)
+                and width_ok
+            )
         else:
             uniform_decode = (
                 dp_size > 1
@@ -203,6 +208,7 @@ def dispatch_cg_and_sync_dp(
         decode_only = bool(
             uniform_decode
             and synced is not None
+            and synced.uniform_token_count is not None
             and synced.uniform_token_count == uniform_token_count
             and (agreed_sync_decode_only is None or agreed_sync_decode_only)
         )

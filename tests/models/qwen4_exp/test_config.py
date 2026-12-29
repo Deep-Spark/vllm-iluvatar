@@ -61,12 +61,16 @@ def test_qwen4_exp_qsa_preserves_indexer_config() -> None:
 
 
 def test_qwen4_exp_declares_pd_handoff_requirements() -> None:
-    plain = _text_config()
-    assert plain.pd_handoff_alignment == 1
-    assert plain.pd_required_connectors == (
+    expected_connectors = (
         "IluNixlConnector",
         "IluNixlPullConnector",
+        "IluNixlPushConnector",
+        "IluMooncakeStoreConnector",
     )
+    plain = _text_config()
+    assert plain.pd_handoff_alignment == 1
+    assert plain.pd_required_connectors == expected_connectors
+    assert plain.pd_supports_aux_state_handoff is True
 
     qsa = _text_config(
         indexer_n_heads=2,
@@ -76,10 +80,8 @@ def test_qwen4_exp_declares_pd_handoff_requirements() -> None:
         indexer_compress_ratio=4,
     )
     assert qsa.pd_handoff_alignment == 4
-    assert qsa.pd_required_connectors == (
-        "IluNixlConnector",
-        "IluNixlPullConnector",
-    )
+    assert qsa.pd_required_connectors == expected_connectors
+    assert qsa.pd_supports_aux_state_handoff is True
 
 
 @pytest.mark.parametrize(
@@ -458,6 +460,7 @@ def test_qwen4_exp_pipeline_parallel_config_gate(monkeypatch) -> None:
         ),
         kv_transfer_config=SimpleNamespace(
             kv_connector="IluNixlPushConnector",
+            kv_role="kv_producer",
             is_kv_producer=True,
             is_kv_consumer=False,
         ),
@@ -475,6 +478,7 @@ def test_qwen4_exp_pipeline_parallel_config_gate(monkeypatch) -> None:
         ),
         kv_transfer_config=SimpleNamespace(
             kv_connector="IluMooncakeStoreConnector",
+            kv_role="kv_both",
             is_kv_producer=True,
             is_kv_consumer=True,
         ),

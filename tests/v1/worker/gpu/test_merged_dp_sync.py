@@ -817,7 +817,7 @@ def test_target_decode_vote_still_vetoed_when_dp_ranks_disagree_on_query_len(
 
 @pytest.mark.parametrize("target_decode_vote", [False, True])
 def test_ubatch_return_path_stamps_decode_only_and_guards_drafter_reuse(
-    monkeypatch, target_decode_vote
+    monkeypatch, mock_exchange, target_decode_vote
 ):
     original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
     monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
@@ -835,7 +835,7 @@ def test_ubatch_return_path_stamps_decode_only_and_guards_drafter_reuse(
     def reduce(tensor, group):
         tensor[:, 1] = tensor[:, 0]
 
-    monkeypatch.setattr(merged.dist, "all_reduce", reduce)
+    mock_exchange(reduce, 0)
     ubatch_desc, ubatch_sync = merged.sync_cudagraph_and_dp_padding(
         cudagraph_manager=None,
         desired_batch_desc=Desc(cg_mode=Mode.NONE, num_tokens=total_tok, num_reqs=32),
@@ -869,3 +869,50 @@ def test_ubatch_return_path_stamps_decode_only_and_guards_drafter_reuse(
     )
     assert reused is ubatch_sync
     assert published == [target_decode_vote]
+
+
+def test_dp_sync_reuse_with_none_uniform_token_count_never_claims_decode_only(
+    monkeypatch,
+):
+    original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
+    monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
+    published = []
+    monkeypatch.setattr(dp_utils, "set_last_all_ranks_decode_only", published.append)
+
+    # A reused DPSyncState with uniform_token_count=None (mixed/non-uniform
+    # batch) must NEVER publish decode_only=True even if stamped True.
+    mixed_sync = upstream.DPSyncState(
+        num_tokens_across_dp=torch.tensor([9, 5]),
+        uniform_token_count=None,
+        eager=True,
+        num_reqs=2,
+    )
+    object.__setattr__(mixed_sync, "_ilu_all_ranks_decode_only", True)
+
+    _, returned_dp2 = dp_utils.dispatch_cg_and_sync_dp(
+        None,
+        2,
+        9,
+        None,
+        dp_size=2,
+        dp_rank=0,
+        need_eager=True,
+        dp_sync=mixed_sync,
+    )
+    assert returned_dp2 is mixed_sync
+    assert published == [False]
+
+    # Even at dp_size=1, omitting uniform_decode with a stamped dp_sync and
+    # uniform_token_count=None must not fabricate uniform_decode=True.
+    _, returned_dp1 = dp_utils.dispatch_cg_and_sync_dp(
+        None,
+        2,
+        9,
+        None,
+        dp_size=1,
+        dp_rank=0,
+        need_eager=True,
+        dp_sync=mixed_sync,
+    )
+    assert returned_dp1 is None
+    assert published == [False, False]

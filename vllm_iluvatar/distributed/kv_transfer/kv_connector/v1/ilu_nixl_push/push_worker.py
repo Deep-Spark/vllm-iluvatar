@@ -2878,15 +2878,6 @@ class IluNixlPushConnectorWorkerMixin(
 
         num_local_groups = len(local_logical_ids)
         group_spec_types = getattr(self, "_group_spec_types", ())
-        total_kv_heads = int(getattr(self.transfer_topo, "total_num_kv_heads", 0) or 0)
-        gqa_dup_stride = (
-            min(tp_ratio, self.world_size // total_kv_heads)
-            if tp_ratio > 1 and total_kv_heads > 0 and self.world_size > total_kv_heads
-            else 1
-        )
-        skip_gqa_replica_follower = gqa_dup_stride > 1 and (
-            self.tp_rank % gqa_dup_stride != 0
-        )
 
         handles = []
         active_rkeys: list[int] = []
@@ -2944,8 +2935,17 @@ class IluNixlPushConnectorWorkerMixin(
                             return True
                     elif tp_ratio < 0:
                         return _remote_tp_rank in plan.all_source_ranks
-                    elif skip_gqa_replica_follower:
-                        return False
+                    else:
+                        group_kv_heads = self._group_total_kv_heads(g)
+                        gqa_dup_stride = (
+                            min(tp_ratio, self.world_size // group_kv_heads)
+                            if tp_ratio > 1
+                            and group_kv_heads > 0
+                            and self.world_size > group_kv_heads
+                            else 1
+                        )
+                        if gqa_dup_stride > 1 and (self.tp_rank % gqa_dup_stride != 0):
+                            return False
                     return (
                         g < len(plan.source_ranks_per_group)
                         and _remote_tp_rank in plan.source_ranks_per_group[g]

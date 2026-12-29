@@ -10,6 +10,7 @@ from functools import lru_cache
 import torch
 from vllm.config import VllmConfig
 
+from vllm_iluvatar.ilu_util import is_pd_endpoint
 from vllm_iluvatar.model_executor.layers.quantization.conversions.native_to_int8 import (
     quantize_native_to_w8a8_int8,
 )
@@ -45,12 +46,39 @@ def ple_conv_window_state_shape(
     return channels, state_len + resolve_num_speculative_tokens(vllm_config)
 
 
+_QSA_CARRY_PD_CONNECTORS = frozenset(
+    {"IluNixlPushConnector", "IluMooncakeStoreConnector"}
+)
+
+
+def uses_qsa_carry_pd_connector(vllm_config: VllmConfig) -> bool:
+    """True when KV transfer uses Push/Mooncake aux-state handoff (not Pull)."""
+
+    if not is_pd_endpoint(vllm_config):
+        return False
+    kv_cfg = vllm_config.kv_transfer_config
+    connector = getattr(kv_cfg, "kv_connector", None)
+    if not connector:
+        return False
+    if str(connector) == "MultiConnector":
+        extra = getattr(kv_cfg, "kv_connector_extra_config", None) or {}
+        sub_names = [
+            str(entry["kv_connector"])
+            for entry in (extra.get("connectors") or ())
+            if isinstance(entry, dict) and entry.get("kv_connector")
+        ]
+        return bool(sub_names) and all(
+            name in _QSA_CARRY_PD_CONNECTORS for name in sub_names
+        )
+    return str(connector) in _QSA_CARRY_PD_CONNECTORS
+
+
 def qsa_carry_window_state_shape(
     vllm_config: VllmConfig,
 ) -> tuple[int, int] | None:
-    """Return the GDN-page-backed QSA tail-carry shape when a KV connector is active."""
+    """Return the GDN-page-backed QSA tail-carry shape for Push/Mooncake PD."""
 
-    if getattr(vllm_config, "kv_transfer_config", None) is None:
+    if not uses_qsa_carry_pd_connector(vllm_config):
         return None
     text_config = vllm_config.model_config.hf_text_config
     if getattr(text_config, "indexer_n_heads", None) is None:
@@ -101,12 +129,9 @@ def assign_gdn_host_layer_ids(
 
 def is_kv_producer_only(vllm_config: VllmConfig) -> bool:
     """Return True only for ``kv_role='kv_producer'`` (excludes ``'kv_both'``)."""
-    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
-    if kv_cfg is None:
+    if not is_pd_endpoint(vllm_config):
         return False
-    return bool(getattr(kv_cfg, "is_kv_producer", False)) and not bool(
-        getattr(kv_cfg, "is_kv_consumer", False)
-    )
+    return str(vllm_config.kv_transfer_config.kv_role) == "kv_producer"
 
 
 @lru_cache(maxsize=1)

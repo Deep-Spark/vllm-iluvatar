@@ -50,6 +50,7 @@ from vllm_iluvatar.v1.attention.backends.ilu_gdn_attn import (
 _shared_gdn_workspaces: dict[tuple[int, str, int | None], torch.Tensor] = {}
 _GDN_GATE_ACT = {"sigmoid": 0, "silu": 1}
 _ixformer_gdn_activation_abi_ready = False
+_ixformer_gdn_activation_abi_incompatible = False
 
 
 def _run_ixformer_rmsnorm_gated(
@@ -59,20 +60,29 @@ def _run_ixformer_rmsnorm_gated(
     out: torch.Tensor,
     eps: float,
     activation: int,
-) -> None:
-    """Call the activation-aware ABI and report stale ixformer clearly."""
+    *,
+    allow_legacy_fallback: bool = False,
+) -> bool:
+    """Call the activation-aware ABI; optionally allow legacy 5-arg fallback."""
     global _ixformer_gdn_activation_abi_ready
+    global _ixformer_gdn_activation_abi_incompatible
     if _ixformer_gdn_activation_abi_ready:
         ixf_c_ops.infer.qwen_gdn_rmsnorm_gated(x, z, weight, out, eps, activation)
-        return
+        return True
+    if allow_legacy_fallback and _ixformer_gdn_activation_abi_incompatible:
+        return False
     try:
         ixf_c_ops.infer.qwen_gdn_rmsnorm_gated(x, z, weight, out, eps, activation)
     except TypeError as exc:
+        if allow_legacy_fallback:
+            _ixformer_gdn_activation_abi_incompatible = True
+            return False
         raise RuntimeError(
             "The installed ixformer is too old for activation-aware qwen38 "
             "GDN kernels; rebuild and reinstall ixformer."
         ) from exc
     _ixformer_gdn_activation_abi_ready = True
+    return True
 
 
 def _register_qwen_gdn_attention(cls):
@@ -159,24 +169,39 @@ def fused_gdn_gating(
     g = torch.empty(batch, num_heads, dtype=torch.float32, device=a.device)
     beta_output = torch.empty(batch, num_heads, dtype=b.dtype, device=b.device)
     if (
-        output_index is None
+        not torch.compiler.is_compiling()
+        and output_index is None
+        and a.dim() == 2
+        and b.dim() == 2
+        and a.shape == b.shape
         and batch > 0
         and num_heads > 0
         and a.is_cuda
         and b.is_cuda
+        and A_log.is_cuda
+        and dt_bias.is_cuda
+        and A_log.is_contiguous()
+        and dt_bias.is_contiguous()
+        and tuple(A_log.shape) == (num_heads,)
+        and tuple(dt_bias.shape) == (num_heads,)
         and a.dtype == torch.bfloat16
         and b.dtype == torch.bfloat16
         and A_log.dtype == torch.float32
         and dt_bias.dtype in (torch.float32, torch.bfloat16)
         and a.stride(-1) == 1
         and b.stride(-1) == 1
-        and (is_ivcore30() or is_ivcore11())
+        and token_stride >= num_heads
+        and is_ivcore11()
         and hasattr(ixf_c_ops.infer, "qwen_gdn_gating")
     ):
         ixf_c_ops.infer.qwen_gdn_gating(
             A_log, a, b, dt_bias, g, beta_output, float(beta), float(threshold)
         )
         return g, beta_output
+    if not A_log.is_contiguous():
+        A_log = A_log.contiguous()
+    if not dt_bias.is_contiguous():
+        dt_bias = dt_bias.contiguous()
     fused_gdn_gating_kernel[grid](
         g,
         beta_output,
@@ -482,24 +507,36 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     def _can_use_ixformer_rmsnorm_gated(self, x: torch.Tensor, z: torch.Tensor) -> bool:
         if self._qwen38_kernel() == "ixformer":
             return True
+        if (
+            torch.compiler.is_compiling()
+            or _ixformer_gdn_activation_abi_incompatible
+            or not is_ivcore11()
+            or not hasattr(ixf_c_ops.infer, "qwen_gdn_rmsnorm_gated")
+            or getattr(self, "_gate_act_code", None) is None
+        ):
+            return False
         norm = getattr(self, "norm", None)
         weight = getattr(norm, "weight", None)
         return (
-            x.is_cuda
+            x.dim() in (2, 3)
+            and z.dim() in (2, 3)
+            and x.is_cuda
             and z.is_cuda
             and x.numel() > 0
+            and x.numel() == z.numel()
             and x.dtype == torch.bfloat16
             and z.dtype == torch.bfloat16
             and getattr(self, "head_v_dim", None) == 128
             and norm is not None
             and weight is not None
+            and weight.is_cuda
+            and weight.is_contiguous()
             and weight.dtype == torch.bfloat16
+            and tuple(weight.shape) == (128,)
             and getattr(norm, "norm_before_gate", True)
             and getattr(norm, "group_size", None) is None
             and x.stride(-1) == 1
             and z.stride(-1) == 1
-            and is_ivcore11()
-            and hasattr(ixf_c_ops.infer, "qwen_gdn_rmsnorm_gated")
         )
 
     def _output_projection(
@@ -515,23 +552,40 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         """
         if not self._can_use_ixformer_rmsnorm_gated(core_attn_out, z):
             return super()._output_projection(core_attn_out, z)
+        is_ixformer_core = self._qwen38_kernel() == "ixformer"
+        x = core_attn_out
+        if not is_ixformer_core:
+            if z.dim() == 2 and (
+                z.size(1) % self.head_v_dim != 0 or z.stride(0) < z.size(1)
+            ):
+                return super()._output_projection(core_attn_out, z)
+            if x.dim() == 2 and (
+                x.size(1) % self.head_v_dim != 0 or x.stride(0) < x.size(1)
+            ):
+                return super()._output_projection(core_attn_out, z)
         if z.dim() == 2:
             z = z.view(z.size(0), -1, self.head_v_dim)
-        x = core_attn_out
         if x.dim() == 2:
             x = x.view(x.size(0), -1, self.head_v_dim)
-        if self._qwen38_kernel() != "ixformer" and (
-            x.stride(1) != 128 or z.stride(1) != 128
+        if not is_ixformer_core and (
+            x.shape != z.shape
+            or x.size(2) != 128
+            or x.stride(1) != 128
+            or z.stride(1) != 128
+            or x.stride(0) < x.size(1) * 128
+            or z.stride(0) < z.size(1) * 128
         ):
             return super()._output_projection(core_attn_out, z)
-        _run_ixformer_rmsnorm_gated(
+        if not _run_ixformer_rmsnorm_gated(
             x,
             z,
             self.norm.weight,
             x,
             float(self.norm.eps),
             self._gate_act_code,
-        )
+            allow_legacy_fallback=not is_ixformer_core,
+        ):
+            return super()._output_projection(core_attn_out, z)
         output, _ = self.out_proj(x.flatten(-2))
         return output
 

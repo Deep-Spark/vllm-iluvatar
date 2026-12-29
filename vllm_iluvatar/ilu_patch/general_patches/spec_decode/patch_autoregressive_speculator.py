@@ -142,9 +142,10 @@ def _apply() -> None:
     # speculative_config.enforce_eager by forcing CUDAGraphMode.NONE.
     AutoRegressiveSpeculator.init_cudagraph_manager = wrapped_init_cg
     # [ILU override] on_prefill_begin / on_multi_step_decode_{begin,end} -
-    # delta: suppress QSA carry host persistence during unverified Steps 1..K-1.
+    # delta: notify draft models implementing set_draft_multi_step_active(bool)
+    # when entering/leaving unverified multi-step decode (Steps 1..K-1).
     # MTPSpeculator overrides these three hooks without calling super(), so
-    # wrap both classes (set_qsa_carry_persist is idempotent if super() is added).
+    # wrap both classes (set_draft_multi_step_active is idempotent).
     AutoRegressiveSpeculator.on_prefill_begin = wrapped_prefill_begin
     AutoRegressiveSpeculator.on_multi_step_decode_begin = wrapped_msd_begin
     AutoRegressiveSpeculator.on_multi_step_decode_end = wrapped_msd_end

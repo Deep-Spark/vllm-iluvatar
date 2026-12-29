@@ -93,10 +93,16 @@ class Qwen4ExpModelState(MambaHybridModelState):
         self._persistent_block_tables: tuple[torch.Tensor, ...] | None = None
         self._raw_input_ids_buf: torch.Tensor | None = None
         self._apc = bool(vllm_config.cache_config.enable_prefix_caching)
-        # PD decode admits a request whose prompt KV was pulled from the
-        # prefiller, so num_computed_tokens is already nonzero while the kit
-        # keeps prefix caching off. That resume is not a cache hit.
+        # PD decode admits a request whose prompt KV was transferred from the
+        # prefiller, so num_computed_tokens is already nonzero while prefix
+        # caching may be off. Only Push/Mooncake consumers carry sub-group QSA
+        # tail state in GDN aux pages; Pull PD relies on group-aligned handoff.
         self._pd_kv = pd_endpoint_satisfies_requirements(vllm_config)
+        kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+        self._pd_qsa_carry_consumer = bool(
+            qsa_carry_window_state_shape(vllm_config) is not None
+            and getattr(kv_cfg, "is_kv_consumer", False)
+        )
         self._compress_ratio = int(
             vllm_config.model_config.hf_text_config.indexer_compress_ratio
         )
@@ -331,13 +337,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
                 self.qsa_carry.raw_history[:, req_index].zero_()
         num_computed = new_req_data.num_computed_tokens
         if num_computed:
-            has_kv_conn = bool(getattr(self, "_pd_kv", False)) or (
-                getattr(
-                    getattr(self, "vllm_config", None), "kv_transfer_config", None
-                )
-                is not None
-            )
-            if not self._apc and not has_kv_conn:
+            if not self._apc and not getattr(self, "_pd_kv", False):
                 raise RuntimeError(
                     "Qwen4Exp nonzero resume requires prefix caching or a "
                     "PD KV connector"
@@ -659,7 +659,14 @@ class Qwen4ExpModelState(MambaHybridModelState):
                 )
                 blocks = table[:, 0].to(torch.long)
                 blocks_by_group[group_id] = blocks
-            packed = indexer.state_host.qsa_carry_window[blocks]
+            host = getattr(indexer, "state_host", None)
+            qsa_window = getattr(host, "qsa_carry_window", None)
+            if host is None or qsa_window is None:
+                raise RuntimeError(
+                    "QSA carry restore requires a bound GDN state_host with "
+                    f"qsa_carry_window for indexer {getattr(indexer, 'prefix', row)!r}"
+                )
+            packed = qsa_window[blocks]
             acc_fp32 = (
                 packed[:, :2, :]
                 .reshape(len(matched), -1)
@@ -825,6 +832,11 @@ class Qwen4ExpModelState(MambaHybridModelState):
                 n_tokens,
                 int(getattr(input_batch, "num_tokens_after_padding", n_tokens)),
             )
+            if padded_tokens > raw_buf.shape[0]:
+                raise RuntimeError(
+                    f"Qwen4Exp raw_input_ids staging overflow: padded_tokens="
+                    f"{padded_tokens} exceeds buffer capacity {raw_buf.shape[0]}"
+                )
             raw_ids = raw_buf[:padded_tokens]
             raw_ids[:n_tokens].copy_(input_batch.input_ids, non_blocking=True)
             if padded_tokens > n_tokens:

@@ -788,12 +788,22 @@ def test_ivcore11_gating_and_rmsnorm_dispatch_and_fallback(monkeypatch):
     monkeypatch.setattr(module, "fused_gdn_gating_kernel", FakeKernel())
 
     class _FakeCudaTensor:
-        def __init__(self, shape, strides, dtype, numel=None):
+        def __init__(
+            self,
+            shape,
+            strides,
+            dtype,
+            numel=None,
+            *,
+            is_cuda: bool = True,
+            contiguous: bool = True,
+        ):
             self._shape = shape
             self._strides = strides
             self.dtype = dtype
             self.device = torch.device("cpu")
-            self.is_cuda = True
+            self.is_cuda = is_cuda
+            self._contiguous = contiguous
             self._numel = numel if numel is not None else int(torch.Size(shape).numel())
 
         @property
@@ -812,28 +822,48 @@ def test_ivcore11_gating_and_rmsnorm_dispatch_and_fallback(monkeypatch):
         def numel(self):
             return self._numel
 
+        def is_contiguous(self):
+            return self._contiguous
+
+        def contiguous(self):
+            return self
+
         def flatten(self, start_dim=0):
             return self
 
-    # 1. fused_gdn_gating hits ixformer on CUDA BF16 with output_index=None.
-    a_log = torch.zeros(16, dtype=torch.float32)
-    dt_bias = torch.zeros(16, dtype=torch.bfloat16)
+    # 1. fused_gdn_gating hits ixformer on ivcore11 CUDA BF16 with output_index=None.
+    a_log = _FakeCudaTensor((16,), (1,), torch.float32)
+    dt_bias = _FakeCudaTensor((16,), (1,), torch.bfloat16)
     a_bf16 = _FakeCudaTensor((4, 16), (32, 1), torch.bfloat16)
     b_bf16 = _FakeCudaTensor((4, 16), (32, 1), torch.bfloat16)
     module.fused_gdn_gating(a_log, a_bf16, b_bf16, dt_bias)
     assert len(gating_calls) == 1 and len(triton_calls) == 0
 
-    # 2. fused_gdn_gating falls back to Triton on fp16 or output_index != None.
+    # 2. fused_gdn_gating falls back to Triton on fp16, output_index != None,
+    #    non-contiguous A_log/dt_bias, CPU A_log, torch.compile tracing, or ivcore30.
     a_fp16 = _FakeCudaTensor((4, 16), (32, 1), torch.float16)
     b_fp16 = _FakeCudaTensor((4, 16), (32, 1), torch.float16)
     module.fused_gdn_gating(a_log, a_fp16, b_fp16, dt_bias)
     module.fused_gdn_gating(
         a_log, a_bf16, b_bf16, dt_bias, output_index=torch.arange(4)
     )
-    assert len(gating_calls) == 1 and len(triton_calls) == 2
+    a_log_noncontig = _FakeCudaTensor((16,), (2,), torch.float32, contiguous=False)
+    module.fused_gdn_gating(a_log_noncontig, a_bf16, b_bf16, dt_bias)
+    module.fused_gdn_gating(
+        torch.zeros(16, dtype=torch.float32), a_bf16, b_bf16, dt_bias
+    )
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    module.fused_gdn_gating(a_log, a_bf16, b_bf16, dt_bias)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(module, "is_ivcore11", lambda: False)
+    monkeypatch.setattr(module, "is_ivcore30", lambda: True)
+    module.fused_gdn_gating(a_log, a_bf16, b_bf16, dt_bias)
+    monkeypatch.setattr(module, "is_ivcore30", lambda: False)
+    monkeypatch.setattr(module, "is_ivcore11", lambda: True)
+    assert len(gating_calls) == 1 and len(triton_calls) == 6
 
     # 3. _output_projection hits ixformer on ivcore11 CUDA BF16 head_v_dim=128
-    #    and falls back on head_v_dim != 128 or non-packed head stride.
+    #    and falls back on torch.compile, bad strides, bad weight, or legacy ABI.
     parent_cls = module.IluQwenGatedDeltaNetAttention.__mro__[1]
     parent_calls: list[str] = []
     monkeypatch.setattr(
@@ -857,15 +887,57 @@ def test_ivcore11_gating_and_rmsnorm_dispatch_and_fallback(monkeypatch):
     op._output_projection(x_ok, z_ok)
     assert len(rmsnorm_calls) == 1 and len(parent_calls) == 0
 
+    # Dynamo tracing must bypass raw C++ PyCapsule and route through parent.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    op._output_projection(x_ok, z_ok)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 1
+
     # Non-packed head stride falls back to parent.
     z_bad_stride = _FakeCudaTensor((4, 8, 128), (4096, 256, 1), torch.bfloat16)
     op._output_projection(x_ok, z_bad_stride)
-    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 1
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 2
+
+    # Non-contiguous or wrong-shape weight falls back to parent.
+    op.norm.weight = _FakeCudaTensor((128,), (2,), torch.bfloat16, contiguous=False)
+    op._output_projection(x_ok, z_ok)
+    op.norm.weight = _FakeCudaTensor((64,), (1,), torch.bfloat16)
+    op._output_projection(x_ok, z_ok)
+    op.norm.weight = _FakeCudaTensor((128,), (1,), torch.bfloat16)
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 4
+
+    # 2D input with non-divisible trailing dim falls back before .view().
+    x_2d_bad = _FakeCudaTensor((4, 200), (200, 1), torch.bfloat16)
+    z_2d_bad = _FakeCudaTensor((4, 200), (200, 1), torch.bfloat16)
+    op._output_projection(x_2d_bad, z_2d_bad)
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 5
 
     # head_v_dim != 128 falls back to parent.
     op.head_v_dim = 64
     op._output_projection(x_ok, z_ok)
-    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 2
+    op.head_v_dim = 128
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 6
+
+    # Legacy 5-arg ixformer ABI falls back gracefully on ivcore11 instead of raising.
+    monkeypatch.setattr(module, "_ixformer_gdn_activation_abi_ready", False)
+    monkeypatch.setattr(module, "_ixformer_gdn_activation_abi_incompatible", False)
+
+    def legacy_5arg_rmsnorm(x, z, w, out, eps):
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(
+        module.ixf_c_ops,
+        "infer",
+        SimpleNamespace(
+            qwen_gdn_gating=fake_qwen_gdn_gating,
+            qwen_gdn_rmsnorm_gated=legacy_5arg_rmsnorm,
+        ),
+    )
+    op._output_projection(x_ok, z_ok)
+    assert module._ixformer_gdn_activation_abi_incompatible is True
+    assert len(parent_calls) == 7
+    # Subsequent calls skip the C++ call immediately via cached flag.
+    assert op._can_use_ixformer_rmsnorm_gated(x_ok, z_ok) is False
 
 
 @test_forward_core

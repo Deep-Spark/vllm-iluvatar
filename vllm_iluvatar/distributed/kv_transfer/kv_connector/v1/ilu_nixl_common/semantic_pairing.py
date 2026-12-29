@@ -1242,6 +1242,7 @@ def validate_pp_hma_region_lengths(
     block_size_ratio: int,
     tp_ratio: int = 1,
     kv_head_ratio: int | None = None,
+    kv_head_ratio_by_region: dict[int, int] | None = None,
     replicated_region_ids: set[int] | None = None,
     hybrid_mla_mamba: bool = False,
     group_spec_types: tuple[Any, ...] = (),
@@ -1278,8 +1279,15 @@ def validate_pp_hma_region_lengths(
         expected_remote_len = local_block_len // block_size_ratio
         extra_expected: int | None = None
         if not replicated:
+            region_kv_ratio = (
+                kv_head_ratio_by_region.get(l_rid, kv_head_ratio)
+                if kv_head_ratio_by_region is not None
+                else kv_head_ratio
+            )
             ratio = (
-                kv_head_ratio if not is_ssm and kv_head_ratio is not None else tp_ratio
+                region_kv_ratio
+                if not is_ssm and region_kv_ratio is not None
+                else tp_ratio
             )
             expected_remote_len = (
                 local_block_len * ratio if ratio >= 1 else local_block_len // (-ratio)

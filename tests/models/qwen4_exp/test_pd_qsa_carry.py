@@ -106,7 +106,12 @@ def _qwen4_vllm_config(
         else None
     )
     kv_transfer_cfg = (
-        SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
+        SimpleNamespace(
+            kv_connector="IluNixlPushConnector",
+            kv_role="kv_producer",
+            is_kv_producer=True,
+            is_kv_consumer=False,
+        )
         if with_kv_connector
         else None
     )
@@ -324,9 +329,18 @@ def test_qsa_carry_persist_and_restore_roundtrip(
     d_state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
     d_state.device = torch.device("cpu")
     d_state._apc = mamba_cache_mode == "align"
+    d_state._pd_kv = True
+    d_state._pd_qsa_carry_consumer = True
     d_state._compress_ratio = compress_ratio
     d_state.cache_config = SimpleNamespace(mamba_cache_mode=mamba_cache_mode)
-    d_state.vllm_config = SimpleNamespace(kv_transfer_config=object())
+    d_state.vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="IluNixlPushConnector",
+            kv_role="kv_consumer",
+            is_kv_producer=False,
+            is_kv_consumer=True,
+        )
+    )
     d_state._qsa_indexers = (indexer,)
     d_state._qsa_host_group_ids = None
     d_state._pending_qsa_restore_num_computed = {}
@@ -356,13 +370,16 @@ def test_qsa_carry_persist_and_restore_roundtrip(
     if expected_hist is not None and d_state.qsa_carry.raw_history is not None:
         assert torch.equal(d_state.qsa_carry.raw_history[0, 2], expected_hist)
 
-    # Without a KV connector, unaligned resume is still rejected.
+    # Without a Push/Mooncake carry consumer (standalone or Pull PD or pure
+    # producer), unaligned resume is rejected with RuntimeError.
     standalone_state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
     standalone_state._apc = True
+    standalone_state._pd_kv = False
+    standalone_state._pd_qsa_carry_consumer = False
     standalone_state._compress_ratio = compress_ratio
     standalone_state.vllm_config = SimpleNamespace(kv_transfer_config=None)
     standalone_state.qsa_carry = None
-    with pytest.raises(AssertionError, match="compression-group boundary"):
+    with pytest.raises(RuntimeError, match="compression-group boundary"):
         standalone_state.add_request(
             0, SimpleNamespace(num_computed_tokens=num_computed)
         )
@@ -1273,7 +1290,12 @@ def test_qsa_2pool_hma_real_register_kv_caches_extends_xfer_indices_and_isolates
         get_total_num_hidden_layers=lambda: 4,
         architectures=["Qwen4ExpForCausalLM"],
     )
-    worker.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    worker.kv_transfer_config = SimpleNamespace(
+        kv_connector="IluNixlPushConnector",
+        kv_role="kv_consumer",
+        is_kv_producer=False,
+        is_kv_consumer=True,
+    )
     worker.vllm_config = SimpleNamespace(
         model_config=worker.model_config,
         cache_config=SimpleNamespace(cache_dtype="auto"),
@@ -2153,9 +2175,12 @@ def test_deferred_hma_multilayer_xfer_indices_and_uncovered_conflict_guard() -> 
 def test_verify_kv_transfer_support_and_sparse_moe_shared_expert_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # KV connector whitelist: allow Push / Mooncake / MultiConnector of both; reject Pull.
+    # KV connector whitelist: allow Pull, Push, Mooncake, and homogeneous MultiConnector;
+    # reject unsupported connectors and mixed Pull+Push MultiConnector.
     for ok_cfg in (
         None,
+        SimpleNamespace(kv_connector="IluNixlConnector"),
+        SimpleNamespace(kv_connector="IluNixlPullConnector"),
         SimpleNamespace(kv_connector="IluNixlPushConnector"),
         SimpleNamespace(kv_connector="IluMooncakeStoreConnector"),
         SimpleNamespace(
@@ -2171,7 +2196,6 @@ def test_verify_kv_transfer_support_and_sparse_moe_shared_expert_guards(
         _verify_kv_transfer_support(SimpleNamespace(kv_transfer_config=ok_cfg))
 
     for bad_cfg in (
-        SimpleNamespace(kv_connector="IluNixlConnector"),
         SimpleNamespace(kv_connector="NixlConnector"),
         SimpleNamespace(
             kv_connector="MultiConnector",
@@ -2443,12 +2467,11 @@ def test_unpadded_qsa_shared_hma_pool_defers_cleanly_and_guards_block_tokens() -
     )
 
 
-def test_qwen4_mtp_supports_in_graph_local_argmax_and_replicated_fc(
+def test_qwen4_mtp_supports_in_graph_local_argmax_and_column_parallel_fc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import inspect
-
     from vllm_iluvatar.model_executor.layers.logits_processor import IluLogitsProcessor
+    from vllm_iluvatar.models.qwen4_exp import mtp as mtp_mod
     from vllm_iluvatar.models.qwen4_exp.mtp import (
         Qwen4ExpMTP,
         Qwen4ExpMultiTokenPredictor,
@@ -2459,10 +2482,50 @@ def test_qwen4_mtp_supports_in_graph_local_argmax_and_replicated_fc(
 
     assert Qwen4ExpMTP.supports_draft_local_argmax is True
     assert Qwen4ExpMTP.supports_in_graph_local_argmax is True
-    init_src = inspect.getsource(Qwen4ExpMultiTokenPredictor.__init__)
-    assert "self.fc_embedding = ReplicatedLinear(" in init_src
-    assert "self.fc_hidden = ReplicatedLinear(" in init_src
-    assert "ColumnParallelLinear" not in init_src
+
+    class _FakeLinear(torch.nn.Module):
+        def __init__(self, kind: str, *args: Any, **kwargs: Any) -> None:
+            super().__init__()
+            self.kind = kind
+            self.args = args
+            self.kwargs = kwargs
+
+    class _DummyModule(torch.nn.Module):
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            super().__init__()
+            self.mlp = SimpleNamespace(is_fused_shared_expert_enabled=False)
+
+    monkeypatch.setattr(
+        mtp_mod,
+        "ColumnParallelLinear",
+        lambda *a, **kw: _FakeLinear("column_parallel", *a, **kw),
+    )
+    monkeypatch.setattr(mtp_mod, "VocabParallelEmbedding", _DummyModule)
+    monkeypatch.setattr(mtp_mod, "Qwen4ExpDecoderLayer", _DummyModule)
+    monkeypatch.setattr(mtp_mod, "GemmaRMSNorm", _DummyModule)
+    monkeypatch.setattr(mtp_mod, "GatedResidual", _DummyModule)
+
+    mini_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(
+                vocab_size=32,
+                hidden_size=16,
+                hc_count=2,
+                hc_lowrank=8,
+                rms_norm_eps=1e-6,
+                num_hidden_layers=4,
+                mtp_num_hidden_layers=1,
+            ),
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+    )
+
+    pred = Qwen4ExpMultiTokenPredictor(vllm_config=mini_cfg, prefix="mtp")
+    assert pred.fc_embedding.kind == "column_parallel"
+    assert pred.fc_embedding.kwargs["gather_output"] is True
+    assert pred.fc_hidden.kind == "column_parallel"
+    assert pred.fc_hidden.kwargs["gather_output"] is True
 
     captured: list[tuple[object, torch.Tensor]] = []
     mtp = Qwen4ExpMTP.__new__(Qwen4ExpMTP)
@@ -2481,13 +2544,15 @@ def test_qwen4_mtp_supports_in_graph_local_argmax_and_replicated_fc(
     mtp_in_graph = Qwen4ExpMTP.__new__(Qwen4ExpMTP)
     torch.nn.Module.__init__(mtp_in_graph)
     mtp_in_graph.logits_processor = object.__new__(IluLogitsProcessor)
-    monkeypatch.setattr(spec_mod, "is_ivcore11", lambda: True)
     fake_spec = SimpleNamespace(
         use_local_argmax_reduction=True,
         draft_logits=None,
         model=mtp_in_graph,
     )
+    monkeypatch.setattr(spec_mod, "is_ivcore11", lambda: True)
     assert spec_mod._uses_in_graph_local_argmax(fake_spec) is True
+    monkeypatch.setattr(spec_mod, "is_ivcore11", lambda: False)
+    assert spec_mod._uses_in_graph_local_argmax(fake_spec) is False
 
 
 def test_speculator_multi_step_hooks_suppress_qsa_carry_persist() -> None:
@@ -2677,6 +2742,201 @@ def test_pp_invariant_gdn_host_assignment_and_partition_guard() -> None:
         _build_stage(11, 20, with_mtp=False)
 
 
+def test_pp_default_vs_custom_partition_qsa_carry_guard(monkeypatch) -> None:
+    """Real 40-layer Qwen4-35B-A3B PP8/PP3 default vs custom partition contract.
+
+    With QSA carry enabled, every QSA layer and its canonical GDN host must sit
+    on the same PP rank. vLLM's default even ``get_pp_indices`` splits layer 15
+    from host 14 and layer 35 from host 34 at PP=8 (and layer 27 from host 26
+    at PP=3), passing ``_verify_supported_config`` but failing fast in
+    ``_init_qsa_carry``. Custom ``VLLM_PP_LAYER_PARTITION`` layouts
+    (ModelZoo #416 PP=8 ``5,5,6,4,5,5,6,4`` and PP=3 ``12,16,12``) keep all QSA
+    and PLE layers co-located with their GDN hosts across every rank.
+    """
+    from vllm.config import KVTransferConfig
+    from vllm.config.compilation import CompilationMode
+    from vllm.distributed.utils import get_pp_indices
+
+    from vllm_iluvatar.models.qwen4_exp.config import Qwen4ExpTextConfig
+    from vllm_iluvatar.models.qwen4_exp.model import _verify_supported_config
+    from vllm_iluvatar.models.qwen4_exp.ple_utils import assign_gdn_host_layer_ids
+
+    layer_types = [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+    ] * 10
+    text_cfg = Qwen4ExpTextConfig(
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=40,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        layer_types=layer_types,
+        ple_layer_ids=[2],
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        hc_count=4,
+        hc_lowrank=32,
+        ple_embed_dim=128,
+        ngram_size=3,
+        heads_per_ngram=8,
+        mtp_num_hidden_layers=1,
+    )
+    gdn_global = [i for i, t in enumerate(layer_types) if t == "linear_attention"]
+    qsa_global = [i for i, t in enumerate(layer_types) if t == "full_attention"]
+    expected_no_mtp = assign_gdn_host_layer_ids(
+        qsa_global, gdn_global, prefer_same=False
+    )
+    expected_with_mtp = assign_gdn_host_layer_ids(
+        [*qsa_global, 40], gdn_global, prefer_same=False
+    )
+
+    def _make_cfg(
+        pp_size: int, *, apc: bool, mamba_mode: str, num_spec: int
+    ) -> SimpleNamespace:
+        kv_cfg = KVTransferConfig(
+            kv_connector="IluNixlPushConnector",
+            kv_role="kv_producer",
+        )
+        spec_cfg = (
+            SimpleNamespace(method="mtp", num_speculative_tokens=num_spec)
+            if num_spec > 0
+            else None
+        )
+        return SimpleNamespace(
+            use_v2_model_runner=True,
+            model_config=SimpleNamespace(
+                dtype=torch.bfloat16,
+                hf_text_config=text_cfg,
+            ),
+            cache_config=SimpleNamespace(
+                mamba_cache_dtype="auto",
+                mamba_ssm_cache_dtype="auto",
+                mamba_cache_mode=mamba_mode,
+                block_size=1280,
+                enable_prefix_caching=apc,
+                prefix_match_unit=None,
+                cpu_offload_gb=0,
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=pp_size,
+                enable_eplb=False,
+                enable_dbo=False,
+                ubatch_size=1,
+            ),
+            compilation_config=SimpleNamespace(
+                mode=CompilationMode.NONE,
+                cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+                static_forward_context={},
+            ),
+            speculative_config=spec_cfg,
+            num_speculative_tokens=num_spec,
+            kv_transfer_config=kv_cfg,
+        )
+
+    def _init_rank(
+        pp_size: int,
+        rank: int,
+        *,
+        apc: bool = False,
+        mamba_mode: str = "none",
+        num_spec: int = 0,
+    ) -> dict[int, int]:
+        cfg = _make_cfg(pp_size, apc=apc, mamba_mode=mamba_mode, num_spec=num_spec)
+        _verify_supported_config(cfg)
+        start, end = get_pp_indices(40, rank, pp_size)
+        stage = nn.Module()
+        for lid in range(start, end):
+            if layer_types[lid] == "linear_attention":
+                gdn = _FakeGDN.__new__(_FakeGDN)
+                nn.Module.__init__(gdn)
+                gdn.layer_idx = lid
+                gdn.prefix = f"model.layers.{lid}.linear_attn"
+                stage.add_module(f"gdn_{lid}", gdn)
+            else:
+                idx = QSAIndexer.__new__(QSAIndexer)
+                nn.Module.__init__(idx)
+                idx.layer_id = lid
+                idx.index_head_dim = 128
+                idx.prefix = f"model.layers.{lid}.self_attn.indexer"
+                stage.add_module(f"qsa_{lid}", idx)
+            if lid == 1:
+                ple = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
+                nn.Module.__init__(ple)
+                ple.layer_idx = lid
+                stage.add_module(f"ple_{lid}", ple)
+        if num_spec > 0 and rank == pp_size - 1:
+            mtp_idx = QSAIndexer.__new__(QSAIndexer)
+            nn.Module.__init__(mtp_idx)
+            mtp_idx.layer_id = 40
+            mtp_idx.index_head_dim = 128
+            mtp_idx.prefix = "mtp.layers.40.self_attn.indexer"
+            cfg.compilation_config.static_forward_context["mtp.layers.40"] = (
+                SimpleNamespace(indexer=mtp_idx)
+            )
+        _install_ple_window_states(stage, cfg)
+        ms = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
+        ms.vllm_config = cfg
+        ms.max_num_reqs = 4
+        ms.device = torch.device("cpu")
+        ms._compress_ratio = 4
+        ms._qsa_indexers = ()
+        ms._init_qsa_carry(stage)
+        return {
+            int(idx.layer_id): int(idx.state_host.layer_idx) for idx in ms._qsa_indexers
+        }
+
+    # 1. Default PP=8 (5 layers/rank): ranks 3 and 7 miss canonical hosts 14 and 34.
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    for bad_rank, bad_layer, missing_host in ((3, 15, 14), (7, 35, 34)):
+        with pytest.raises(
+            ValueError,
+            match=(
+                f"QSA layer {bad_layer} requires canonical GDN host layer "
+                f"{missing_host} on the same PP rank"
+            ),
+        ):
+            _init_rank(8, bad_rank)
+    for ok_rank in (0, 1, 2, 4, 5, 6):
+        _init_rank(8, ok_rank)
+
+    # 2. ModelZoo #416 custom PP=8 (5,5,6,4,5,5,6,4): every rank passes cleanly
+    #    both without MTP/APC and with full Push+APC+align+MTP3 producer config.
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "5,5,6,4,5,5,6,4")
+    pp8_no_mtp: dict[int, int] = {}
+    pp8_with_mtp: dict[int, int] = {}
+    for rank in range(8):
+        pp8_no_mtp.update(_init_rank(8, rank))
+        pp8_with_mtp.update(
+            _init_rank(8, rank, apc=True, mamba_mode="align", num_spec=3)
+        )
+    assert pp8_no_mtp == expected_no_mtp
+    assert pp8_with_mtp == expected_with_mtp
+
+    # 3. Default PP=3 (13/14/13) vs custom PP=3 (12,16,12): rank 2 misses host 26.
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    _init_rank(3, 0)
+    _init_rank(3, 1)
+    with pytest.raises(
+        ValueError,
+        match="QSA layer 27 requires canonical GDN host layer 26 on the same PP rank",
+    ):
+        _init_rank(3, 2)
+
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "12,16,12")
+    pp3_custom: dict[int, int] = {}
+    for rank in range(3):
+        pp3_custom.update(_init_rank(3, rank))
+    assert pp3_custom == expected_no_mtp
+
+
 def test_mtp_predictor_forward_runs_on_pp_last_rank(monkeypatch) -> None:
     """Qwen4ExpMultiTokenPredictor must not require is_first_rank on PP > 1."""
     from vllm_iluvatar.models.qwen4_exp import mtp as qwen4_mtp
@@ -2801,6 +3061,7 @@ def test_pp_align_layout_uses_persistent_req_indexed_tables(monkeypatch) -> None
         speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=3),
         kv_transfer_config=SimpleNamespace(
             kv_connector="IluMooncakeStoreConnector",
+            kv_role="kv_both",
             is_kv_producer=True,
             is_kv_consumer=True,
         ),
@@ -2864,3 +3125,414 @@ def test_pp_align_layout_uses_persistent_req_indexed_tables(monkeypatch) -> None
     )
     assert seen_align_mode == [False]
     assert ms_empty._align_mode is False
+
+
+def test_qwen4_pull_and_push_pd_coexistence_contracts() -> None:
+    """Pull PD keeps 3-state aligned handoff; Push/Mooncake enables 4-state QSA carry."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.pd_handoff import (
+        check_pd_connector_support,
+        pd_endpoint_satisfies_requirements,
+    )
+    from vllm_iluvatar.models.qwen4_exp.config import Qwen4ExpTextConfig
+    from vllm_iluvatar.models.qwen4_exp.model import _verify_prefix_caching_support
+    from vllm_iluvatar.models.qwen4_exp.ple_utils import uses_qsa_carry_pd_connector
+
+    text_cfg = Qwen4ExpTextConfig(
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        layer_types=[
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+        ],
+        ple_layer_ids=[2],
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        hc_count=4,
+        hc_lowrank=32,
+        ple_embed_dim=128,
+        ngram_size=3,
+        heads_per_ngram=8,
+    )
+
+    def _cfg(connector, role, *, apc=False, extra=None):
+        kv_cfg = SimpleNamespace(
+            kv_connector=connector,
+            kv_role=role,
+            is_kv_producer=role in ("kv_producer", "kv_both"),
+            is_kv_consumer=role in ("kv_consumer", "kv_both"),
+            kv_connector_extra_config=extra or {},
+        )
+        return SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=text_cfg),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=apc, prefix_match_unit=None
+            ),
+            kv_transfer_config=kv_cfg,
+            speculative_config=None,
+            num_speculative_tokens=0,
+        )
+
+    # Untyped / incomplete stubs that are not valid PD endpoints must NEVER
+    # silently enable QSA carry (no UT-only bypass).
+    for non_pd_kv_cfg in (
+        object(),
+        SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+        SimpleNamespace(kv_connector=None, kv_role="kv_producer"),
+        SimpleNamespace(kv_connector="IluNixlPushConnector", kv_role=None),
+    ):
+        non_pd_cfg = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=text_cfg),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=True, prefix_match_unit=None
+            ),
+            kv_transfer_config=non_pd_kv_cfg,
+            speculative_config=None,
+            num_speculative_tokens=0,
+        )
+        assert pd_endpoint_satisfies_requirements(non_pd_cfg) is False
+        assert uses_qsa_carry_pd_connector(non_pd_cfg) is False
+        assert qsa_carry_window_state_shape(non_pd_cfg) is None
+        with pytest.raises(NotImplementedError):
+            _verify_prefix_caching_support(non_pd_cfg)
+
+    # Pull PD: accepted without APC, rejected with APC, no 4th QSA carry state.
+    pull_cfg = _cfg("IluNixlConnector", "kv_consumer", apc=False)
+    assert pd_endpoint_satisfies_requirements(pull_cfg) is True
+    assert uses_qsa_carry_pd_connector(pull_cfg) is False
+    assert qsa_carry_window_state_shape(pull_cfg) is None
+    _verify_prefix_caching_support(pull_cfg)
+    check_pd_connector_support(
+        pull_cfg, connector_name="IluNixlConnector", supports_keep_alignment=True
+    )
+    with pytest.raises(NotImplementedError, match="Pull PD"):
+        _verify_prefix_caching_support(
+            _cfg("IluNixlConnector", "kv_consumer", apc=True)
+        )
+
+    # Push & MultiConnector(Push+Mooncake): accepted with or without APC, allocates QSA carry.
+    push_cfg = _cfg("IluNixlPushConnector", "kv_consumer", apc=True)
+    assert pd_endpoint_satisfies_requirements(push_cfg) is True
+    assert uses_qsa_carry_pd_connector(push_cfg) is True
+    assert qsa_carry_window_state_shape(push_cfg) == (2, 32)
+    _verify_prefix_caching_support(push_cfg)
+    check_pd_connector_support(
+        push_cfg,
+        connector_name="IluNixlPushConnector",
+        supports_keep_alignment=False,
+        supports_aux_mamba_states=True,
+    )
+
+    multi_cfg = _cfg(
+        "MultiConnector",
+        "kv_producer",
+        apc=True,
+        extra={
+            "connectors": [
+                {"kv_connector": "IluNixlPushConnector"},
+                {"kv_connector": "IluMooncakeStoreConnector"},
+            ]
+        },
+    )
+    assert pd_endpoint_satisfies_requirements(multi_cfg) is True
+    assert uses_qsa_carry_pd_connector(multi_cfg) is True
+    check_pd_connector_support(
+        multi_cfg,
+        connector_name="MultiConnector",
+        supports_keep_alignment=False,
+        supports_aux_mamba_states=True,
+    )
+
+    # Pure producer or missing state_host must fail clearly.
+    prod_state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
+    prod_state.rope_state = None
+    prod_state.prompt_embeds_state = None
+    prod_state._align_mode = False
+    prod_state.num_accepted_tokens_gpu = torch.ones(2, dtype=torch.int32)
+    prod_state._apc = True
+    prod_state._pd_kv = True
+    prod_state._pd_qsa_carry_consumer = False
+    prod_state._compress_ratio = 4
+    prod_state.vllm_config = push_cfg
+    prod_state.qsa_carry = None
+    with pytest.raises(RuntimeError, match="compression-group boundary"):
+        prod_state.add_request(0, SimpleNamespace(num_computed_tokens=13))
+
+
+def test_push_cross_model_boundaries_mamba_only_pp_hetero_gqa_and_padded_hma() -> None:
+    """Verify Mamba-only PP stages, heterogeneous GQA groups, and padded HMA registration."""
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        _sharded_attention_group_idx,
+    )
+
+    # 1. Mamba-only PP stage: _sharded_attention_group_idx returns None cleanly
+    #    and _build_fa_remote / _remote_transfer_regions / _build_local_splits_from_plan
+    #    do not raise StopIteration.
+    assert _sharded_attention_group_idx([MambaSpec]) is None
+    w = IluNixlPushConnectorWorker.__new__(IluNixlPushConnectorWorker)
+    w._group_spec_types = (MambaSpec,)
+    w._has_mamba = True
+    w._is_hma_required = True
+    w._is_csa_linear = False
+    w._mamba_aux_sizes = ()
+    w._ple_region_index = None
+    w._ssm_region_indices = [0]
+    w._logical_num_blocks = 2
+    w.transfer_topo = SimpleNamespace(
+        block_size=64,
+        block_size_ratio=lambda _bs: 1,
+        total_num_kv_heads=0,
+    )
+    plan_mamba = SimpleNamespace(
+        all_source_ranks=[0, 1],
+        source_ranks_per_group=[[0, 1]],
+        rank_offset_factor=0,
+    )
+    w.tp_mappings = {"eng": plan_mamba}
+    w.packed_block_stride = 0
+    w._fa_desc_replicated = lambda n: [False] * n
+    meta = SimpleNamespace(kv_caches_base_addr=[0x1000], block_size=64, num_blocks=2)
+    assert len(w._build_fa_remote(plan_mamba, meta, 1)) == 0
+    src_ssm = np.asarray([[0x1000, 128, 0], [0x1080, 128, 0]], dtype=np.uint64)
+    splits = list(w._build_local_splits_from_plan(plan_mamba, src_ssm, num_fa_descs=0))
+    assert len(splits) == 2
+    assert splits[0][0] == (0x1000, 64, 0) and splits[1][0] == (0x1040, 64, 0)
+
+    # 2. Heterogeneous KV-head attention groups (g0=2 heads replicated at TP4,
+    #    g1=8 heads sharded at TP4): _group_total_kv_heads distinguishes both,
+    #    and _build_local_splits_from_plan splits per region's own group.
+    hw = IluNixlPushConnectorWorker.__new__(IluNixlPushConnectorWorker)
+    hw.world_size = 4
+    hw.tp_rank = 1
+    hw._has_mamba = False
+    hw._is_csa_linear = False
+    hw._mamba_aux_sizes = ()
+    hw._ple_region_index = None
+    hw._logical_num_blocks = 1
+    hw._group_spec_types = (FullAttentionSpec, FullAttentionSpec)
+    hw.kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["model.layers.0.self_attn"],
+                FullAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["model.layers.1.self_attn"],
+                FullAttentionSpec(
+                    block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+                ),
+            ),
+        ],
+    )
+    hw.transfer_topo = SimpleNamespace(
+        total_num_kv_heads=2,
+        tp_ratio=lambda remote_tp: 4 // remote_tp,
+        get_engine_info=lambda _eid: SimpleNamespace(remote_tp_size=2),
+    )
+    assert hw._group_total_kv_heads(0) == 2
+    assert hw._group_total_kv_heads(1) == 8
+    # Under P_TP=4 > D_TP=2 on tp_rank=1: g0 (2 heads, dup_stride=2) keeps
+    # offset 0 while g1 (8 heads, dup_stride=1) writes to offset 1.
+    p_gt_d_plan = SimpleNamespace(rank_offset_factor=0)
+    d_meta = SimpleNamespace(engine_id="d_eng")
+    assert hw._region_rank_offset_factor(p_gt_d_plan, 0, d_meta) == 0
+    assert hw._region_rank_offset_factor(p_gt_d_plan, 1, d_meta) == 1
+
+    # _fa_desc_group_ids preserves per-region group mapping when
+    # _transfer_layer_region_indices is empty and SSM placeholder slots exist.
+    hw._transfer_layer_region_indices = ()
+    hw._ssm_region_indices = [0]
+    hw._group_spec_types = (MambaSpec, FullAttentionSpec, FullAttentionSpec)
+    hw.region_group_ids = [0, 1, 2]
+    hw.region_num_blocks = [2, 2, 2]
+    assert hw._fa_desc_group_ids(6, 1) == [1, 1, 1, 1, 2, 2]
+    hw._group_spec_types = (FullAttentionSpec, FullAttentionSpec)
+
+    # Per-group splitting when P_TP=2 -> D_TP=4: g0 has 1 target split (replicated
+    # head across D0,D1), g1 has 2 target splits (head split across D0,D1).
+    hw.region_group_ids = [0, 1]
+    hw.region_num_blocks = [1, 1]
+    hw._transfer_layer_region_indices = (0, 1)
+    hw._fa_desc_replicated = lambda n: [False] * n
+    hetero_plan = SimpleNamespace(
+        all_source_ranks=[0, 1],
+        source_ranks_per_group=[[0], [0, 1]],
+        rank_offset_factor=0,
+    )
+    src_fa = np.asarray([[0x2000, 256, 0], [0x3000, 512, 0]], dtype=np.uint64)
+    hetero_splits = list(
+        hw._build_local_splits_from_plan(hetero_plan, src_fa, num_fa_descs=2)
+    )
+    assert hetero_splits[0] == [(0x2000, 256, 0), (0x3000, 256, 0)]
+    assert hetero_splits[1] == [(0x2000, 256, 0), (0x3100, 256, 0)]
+
+    # 3. _normalize_padded_hma_kv_caches without model hardcode:
+    #    - Unpadded standalone MLA (GLM-5.3 / DeepSeek) returns unchanged.
+    #    - Larger padded primary wins over smaller padded side-cache even when
+    #      smaller cache has an earlier layer index.
+    #    - Attention-only PP stage (_ssm_region_indices=[]) is NOT overwritten.
+    rw = IluNixlPushConnectorWorker.__new__(IluNixlPushConnectorWorker)
+    rw.use_host_buffer = False
+    rw._is_csa_linear = False
+    rw.nixl_memory_type = "VRAM"
+    rw._physical_blocks_per_logical_kv_block = 1
+    mla_t = torch.empty((4, 32), dtype=torch.bfloat16)
+    mla_spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.bfloat16
+    )
+    rw._layer_specs = {"model.layers.0.mla": mla_spec}
+    rw.kv_cache_config = SimpleNamespace(
+        num_blocks=4, transfer_group_index_by_layer={}, transfer_groups=()
+    )
+    norm_mla, padded_map = rw._normalize_padded_hma_kv_caches(
+        {"model.layers.0.mla": mla_t}
+    )
+    assert norm_mla == {"model.layers.0.mla": mla_t}
+    assert padded_map == {}
+    assert rw._deferred_padded_hma_regions == []
+
+    # Larger padded primary vs smaller padded side-cache sharing base_addr.
+    pool = torch.empty((4, 256), dtype=torch.uint8)
+    small_side = pool[:, :32]  # payload=32B, stride=256B, earlier layer index 0
+    big_primary = pool[:, :128]  # payload=128B, stride=256B, later layer index 5
+    s_small = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.bfloat16,
+        page_size_padded=256,
+    )
+    s_big = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=32,
+        dtype=torch.bfloat16,
+        page_size_padded=256,
+    )
+    rw._layer_specs = {"model.layers.0.side": s_small, "model.layers.5.main": s_big}
+    norm_pair, padded_pair = rw._normalize_padded_hma_kv_caches(
+        {"model.layers.0.side": small_side, "model.layers.5.main": big_primary}
+    )
+    assert "model.layers.5.main" in norm_pair
+    assert "model.layers.0.side" not in norm_pair
+    assert padded_pair[int(pool.data_ptr())] == 128
+    assert len(rw._deferred_padded_hma_regions) == 1
+    assert rw._deferred_padded_hma_regions[0][6] == ["model.layers.0.side"]
+
+    # Attention-only PP stage with realistic PP-projected _group_spec_types
+    # (still containing an empty MambaSpec group) keeps _ssm_region_indices=[]
+    # and refreshes src_blocks_data_by_block_size on append.
+    rw.engine_id = "eng"
+    rw.tp_rank = 0
+    rw.block_size = 16
+    rw._has_mamba = True
+    rw._group_spec_types = (MambaSpec, FullAttentionSpec, MLAAttentionSpec)
+    rw._ssm_region_indices = []
+    rw.kv_caches_base_addr = {"eng": {0: [int(pool.data_ptr())]}}
+    rw.block_len_per_layer = [128]
+    rw.block_stride_per_layer = [256]
+    rw.region_num_blocks = [4]
+    rw.region_group_ids = [0]
+    rw.region_names = ["model.layers.5.main"]
+    rw.region_mem_types = ["VRAM"]
+    rw._region_is_mla = [False]
+    rw.src_xfer_handles_by_block_size = {}
+    rw.src_blocks_data_by_block_size = {}
+    new_descs = np.zeros((8, 3), dtype=np.uint64)
+    rw.register_local_xfer_handler = lambda _bs: ("handle", new_descs)
+    rw._append_deferred_padded_hma_regions()
+    assert rw._ssm_region_indices == []
+    assert rw.src_blocks_data_by_block_size[16] is new_descs
+
+
+def test_speculator_exception_recovery_and_custom_ops_topk_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-step decode exception must restore draft state; topk validates dtypes."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar import _custom_ops
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive.speculator import (
+        make_multi_step_decode,
+    )
+
+    events: list[bool] = []
+    fake_model = SimpleNamespace(
+        set_draft_multi_step_active=lambda active: events.append(active)
+    )
+    fake_spec = SimpleNamespace(
+        model=fake_model,
+        decode_cudagraph_manager=None,
+    )
+
+    def crashing_msd(*_args, **_kwargs):
+        events.append(True)
+        raise RuntimeError("boom")
+
+    wrapped = make_multi_step_decode(crashing_msd)
+    monkeypatch.setattr(
+        "vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive.speculator._use_tp1_full_draft_graph",
+        lambda _s: True,
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        wrapped(
+            fake_spec,
+            1,
+            False,
+            SimpleNamespace(cg_mode=CUDAGraphMode.NONE),
+            None,
+            1,
+        )
+    assert events == [True, False]
+
+    # _custom_ops.topk_softmax rejects non-int32/int64 topk_ids.
+    with pytest.raises(ValueError, match="int32 or int64"):
+        _custom_ops.topk_softmax(
+            torch.empty((2, 2), dtype=torch.float32),
+            torch.empty((2, 2), dtype=torch.uint8),
+            torch.empty((2, 2), dtype=torch.int32),
+            torch.empty((2, 4), dtype=torch.float32),
+        )
+
+
+def test_asymmetric_pull_pd_preserves_shared_target_mtp_eagle_group() -> None:
+    """Shared target+MTP group marked is_eagle_group=True must not be dropped on Pull."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.xfer_plan_mixin import (
+        _select_asymmetric_pull_transfer_group_ids,
+    )
+
+    t_groups = [
+        SimpleNamespace(
+            layer_names=["model.layers.3.self_attn", "mtp.layers.40.self_attn"],
+            is_eagle_group=True,
+        ),
+        SimpleNamespace(
+            layer_names=["model.layers.0.linear_attn"],
+            is_eagle_group=False,
+        ),
+        SimpleNamespace(
+            layer_names=["mtp.layers.40.indexer.compressed_key_cache"],
+            is_eagle_group=True,
+        ),
+    ]
+
+    # Producer without MTP has 2 groups (main attn + linear); consumer has 3
+    # (shared target+MTP main attn, linear, draft-only compressed-K).
+    transfer_ids = _select_asymmetric_pull_transfer_group_ids(
+        t_groups, num_remote_groups=2, target_total_layers=40
+    )
+    assert transfer_ids == [0, 1]

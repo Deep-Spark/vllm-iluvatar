@@ -893,8 +893,9 @@ class IluWorker(Worker):
                     if warmup is not None:
                         warmup()
                         break
+                model_state = getattr(self.model_runner, "model_state", None)
                 bind_persistent_bt = getattr(
-                    self.model_runner.model_state,
+                    model_state,
                     "bind_persistent_block_tables",
                     None,
                 )

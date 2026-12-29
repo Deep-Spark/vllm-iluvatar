@@ -82,7 +82,10 @@ def test_compressed_key_page_is_unpadded_for_kv_connector_without_prefix_caching
     None
 ):
     vllm_config = _vllm_config(enable_prefix_caching=False)
-    vllm_config.kv_transfer_config = object()
+    vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="IluNixlPushConnector",
+        kv_role="kv_producer",
+    )
     spec = _compressed_key_cache(vllm_config, "qsa.0").get_kv_cache_spec(vllm_config)
 
     main_spec = _main_kv_spec()
@@ -107,7 +110,10 @@ def test_compressed_key_page_is_unpadded_for_kv_connector_without_prefix_caching
 
 def test_compressed_key_page_is_padded_for_kv_connector_with_prefix_caching() -> None:
     vllm_config = _vllm_config(enable_prefix_caching=True)
-    vllm_config.kv_transfer_config = object()
+    vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="IluNixlPushConnector",
+        kv_role="kv_producer",
+    )
     spec = _compressed_key_cache(vllm_config, "qsa.0").get_kv_cache_spec(vllm_config)
 
     main_spec = _main_kv_spec()
@@ -186,9 +192,22 @@ def test_prefix_caching_accepts_kv_connector() -> None:
     from vllm_iluvatar.models.qwen4_exp.attention import Qwen4ExpQSAIxformerBackend
     from vllm_iluvatar.models.qwen4_exp.qsa_cache import QSAStateBackend
 
-    vllm_config = _vllm_config(enable_prefix_caching=True)
-    vllm_config.kv_transfer_config = object()
-    _verify_prefix_caching_support(vllm_config)
+    for kv_role in ("kv_producer", "kv_consumer"):
+        vllm_config = _vllm_config(enable_prefix_caching=True)
+        vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector="IluNixlPushConnector",
+            kv_role=kv_role,
+        )
+        _verify_prefix_caching_support(vllm_config)
+
+    pull_apc_config = _vllm_config(enable_prefix_caching=True)
+    pull_apc_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="IluNixlConnector",
+        kv_role="kv_consumer",
+    )
+    with pytest.raises(NotImplementedError, match="Pull PD"):
+        _verify_prefix_caching_support(pull_apc_config)
+
     assert Qwen4ExpQSAIxformerBackend.supports_kv_connector() is True
     assert QSAStateBackend.supports_kv_connector() is True
 

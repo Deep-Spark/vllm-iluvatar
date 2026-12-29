@@ -67,7 +67,7 @@ def test_glm_loop_int8_kv_and_indexer_specs_dcp(
         vcfg, tcfg, "model.layers.54.self_attn.attn", src
     )
     idx_cache = GlmLoopIndexerCache(
-        132, torch.uint8, "model.layers.26.self_attn.indexer.k_cache", vcfg.cache_config
+        128, torch.uint8, "model.layers.26.self_attn.indexer.k_cache", vcfg.cache_config
     )
 
     src_spec = src.get_kv_cache_spec(vcfg)

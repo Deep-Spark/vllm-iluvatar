@@ -2783,12 +2783,14 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
             )
         else:
             kv_c_normed = self.kv_a_layernorm(kv_a)
+            mla_kwargs: dict[str, object] = {"return_fp8_output": can_fuse_o_proj_fp8}
+            if getattr(self.mla_attn, "_prefill_q_pack_no_kv_slots", None) is not None:
+                mla_kwargs["prefill_q_pack_weight"] = self.kv_a_layernorm.weight
             attn_out = self.mla_attn(
                 q,
                 kv_c_normed,
                 k_pe,
                 positions,
-                return_fp8_output=can_fuse_o_proj_fp8,
-                prefill_q_pack_weight=self.kv_a_layernorm.weight,
+                **mla_kwargs,
             )
         return self.o_proj(attn_out)[0]

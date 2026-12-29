@@ -569,7 +569,7 @@ def test_compat_hash_asymmetric_p_d_and_fp8_scale_guard(monkeypatch, tmp_path):
     assert const_p != compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
     for bad_scalar in ("0", "-0.5", "nan", "inf"):
         monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", bad_scalar)
-        with pytest.raises(ValueError, match="finite positive float"):
+        with pytest.raises(ValueError, match="finite float32 KV scale >= 1e-12"):
             compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
     monkeypatch.delenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", raising=False)
 

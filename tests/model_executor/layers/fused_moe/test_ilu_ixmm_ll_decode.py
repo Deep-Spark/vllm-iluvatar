@@ -2114,8 +2114,13 @@ def test_worker_prepares_decode_for_opted_in_models(
         if model_type == "glm_moe_dsa"
         else torch.nn.Module()
     )
+    from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
+
     worker = _decode_worker(model, model_type)
     monkeypatch.setattr(Worker, "load_model", lambda self: None)
+    monkeypatch.setattr(
+        merged_dp_sync, "validate_dp_sync_config", lambda *_args, **_kwargs: None
+    )
     monkeypatch.setattr(vllm.envs, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, raising=False)
     ep_group, tp_group = object(), object()
     monkeypatch.setattr(vllm.distributed, "get_ep_group", lambda: ep_group)

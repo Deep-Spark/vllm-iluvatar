@@ -446,6 +446,9 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
         num_experts, N, _ = w1.size()
 
         max_num_tokens_per_expert = hidden_states.shape[0] // num_experts
+        # Non-graph moe_w4a8_group_gemm requires CPU counts and sums them on the
+        # host; the device-count path is graph-only and does not accept the
+        # offsets / w_i8scales used here, so this D2H sync must stay.
         num_tokens_per_local_experts = expert_tokens_meta.expert_num_tokens.cpu()
 
         if self.quant_mode != "w4a8":

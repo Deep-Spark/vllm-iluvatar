@@ -525,6 +525,10 @@ class IluWorker(Worker):
             refresh_heads = getattr(model, "refresh_fp8_draft_heads", None)
             if refresh_heads is not None:
                 refresh_heads()
+        elif model is not None:
+            refresh_target_head = getattr(model, "refresh_w8a8_target_head", None)
+            if refresh_target_head is not None:
+                refresh_target_head()
 
         if self._weight_update_is_draft and self._cq_worker_state is not None:
             from vllm.config import set_current_vllm_config

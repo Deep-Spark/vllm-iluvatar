@@ -600,3 +600,152 @@ def test_hy4_fp8_kv_b_proj_capability_check():
     )
     assert IluFp8ToGlmKVBProjW8A16Method._has_hy4_fp8_ops(full_ops)
     assert not IluFp8ToGlmKVBProjW8A16Method._has_hy4_fp8_ops(partial_ops)
+
+
+def test_prefill_q_pack_disabled_under_dcp():
+    from vllm_iluvatar.models.glm_moe_dsa.attention import IluGlmMoeDsaSparseMLA
+
+    attn = object.__new__(IluGlmMoeDsaSparseMLA)
+    attn._prefill_q_pack_no_kv_slots = torch.full((16,), -1, dtype=torch.int64)
+    attn._fp8_kv_scale_frozen = True
+    attn.kv_cache = torch.empty((1,), dtype=torch.uint8)
+    meta = SimpleNamespace(
+        num_prefills=1,
+        num_decode_tokens=0,
+        pcp_world_size=1,
+        block_size=64,
+        num_actual_tokens=4,
+    )
+    q = torch.empty((4, 16, 192), dtype=torch.bfloat16)
+
+    attn.dcp_world_size = 1
+    assert attn._can_fuse_prefill_q_pack(q, meta)
+    attn.dcp_world_size = 4
+    assert not attn._can_fuse_prefill_q_pack(q, meta)
+
+
+def test_can_use_hy4_kv_up_checks_ndim_and_alignment():
+    from vllm_iluvatar.models.glm_moe_dsa.attention import IluGlmMoeDsaSparseMLA
+
+    w = torch.empty((16, 512, 192), dtype=torch.float8_e4m3fn)
+    x_2d = SimpleNamespace(
+        is_cuda=True,
+        ndim=2,
+        dtype=torch.bfloat16,
+        shape=(4, 192),
+        stride=lambda d: (192, 1)[d],
+        data_ptr=lambda: 0x1000,
+    )
+    assert not IluGlmMoeDsaSparseMLA._can_use_hy4_kv_up(x_2d, w)
+
+    x_unaligned = SimpleNamespace(
+        is_cuda=True,
+        ndim=3,
+        dtype=torch.bfloat16,
+        shape=(4, 16, 192),
+        stride=lambda d: (16 * 192, 192, 1)[d],
+        data_ptr=lambda: 0x1008,
+    )
+    assert not IluGlmMoeDsaSparseMLA._can_use_hy4_kv_up(x_unaligned, w)
+
+    x_ok = SimpleNamespace(
+        is_cuda=True,
+        ndim=3,
+        dtype=torch.bfloat16,
+        shape=(4, 16, 192),
+        stride=lambda d: (16 * 192, 192, 1)[d],
+        data_ptr=lambda: 0x1000,
+    )
+    assert IluGlmMoeDsaSparseMLA._can_use_hy4_kv_up(x_ok, w)
+
+
+def test_target_w8a8_lm_head_inplace_refresh_and_dp_vocab_guard(monkeypatch):
+    import vllm.envs as vllm_envs
+
+    import vllm_iluvatar.envs as ilu_envs
+    from vllm_iluvatar.models.glm_moe_dsa import fp8_model
+
+    monkeypatch.setattr(ilu_envs, "VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD", True)
+    monkeypatch.setattr("vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: True)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    head_weight = torch.randn((32, 64), dtype=torch.bfloat16).as_subclass(
+        _FakeCudaTensor
+    )
+    head = SimpleNamespace(weight=head_weight, tp_size=1, shard_indices=(0, 32, 0, 32))
+    model = object.__new__(fp8_model.IluGlmMoeDsaFp8ForCausalLM)
+    model.lm_head = head
+    model._w8a8_lm_head_proxy = None
+
+    # DP vocab projection active -> skip target W8A8 proxy.
+    monkeypatch.setattr(vllm_envs, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 4, raising=False)
+    model.refresh_w8a8_target_head()
+    assert model._w8a8_lm_head_proxy is None
+
+    # Build once, then reload in place preserving weight/scale addresses.
+    monkeypatch.setattr(vllm_envs, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, raising=False)
+    model.refresh_w8a8_target_head()
+    proxy = model._w8a8_lm_head_proxy
+    assert proxy is not None
+    w_ptr, s_ptr = proxy.weight.data_ptr(), proxy.weight_scale.data_ptr()
+    head.weight.mul_(2.0)
+    model.refresh_w8a8_target_head()
+    assert model._w8a8_lm_head_proxy is proxy
+    assert proxy.weight.data_ptr() == w_ptr
+    assert proxy.weight_scale.data_ptr() == s_ptr
+
+
+def test_mtp_w4a8_lm_head_fallback_on_value_error_and_reload_guard(monkeypatch):
+    import vllm.envs as vllm_envs
+
+    from vllm_iluvatar.models.glm_moe_dsa import fp8_mtp
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    monkeypatch.setattr(fp8_mtp, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(vllm_envs, "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD", True, raising=False)
+    monkeypatch.setattr(vllm_envs, "VLLM_ILU_GLM_MTP_FP8_LM_HEAD", True, raising=False)
+    monkeypatch.setattr(
+        vllm_envs, "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE", 128, raising=False
+    )
+
+    head_w = torch.randn((32, 128), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    layer = SimpleNamespace(
+        shared_head=SimpleNamespace(
+            head=SimpleNamespace(weight=head_w, tp_size=1, shard_indices=(0, 32, 0, 32))
+        ),
+        _fp8_head_proxy=None,
+    )
+    mtp = object.__new__(fp8_mtp.IluGlmMoeDsaFp8MTP)
+    mtp.model = SimpleNamespace(layers={"78": layer})
+    mtp.quant_config = object()
+
+    orig_w4a8_cls = fp8_mtp._W4A8DraftLMHeadProxy
+    fp8_sentinel = SimpleNamespace(refresh=Mock())
+    monkeypatch.setattr(
+        fp8_mtp,
+        "_W4A8DraftLMHeadProxy",
+        Mock(side_effect=ValueError("unsupported N alignment")),
+    )
+    monkeypatch.setattr(
+        fp8_mtp, "_Fp8DraftLMHeadProxy", Mock(return_value=fp8_sentinel)
+    )
+    mtp.refresh_fp8_draft_heads()
+    assert layer._fp8_head_proxy is fp8_sentinel
+
+    # Disabling W4A8 on reload when an active W4A8 proxy exists must raise.
+    monkeypatch.setattr(fp8_mtp, "_W4A8DraftLMHeadProxy", orig_w4a8_cls)
+    w4a8_proxy = object.__new__(orig_w4a8_cls)
+    layer._fp8_head_proxy = w4a8_proxy
+    monkeypatch.setattr(
+        vllm_envs, "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD", False, raising=False
+    )
+    with pytest.raises(ValueError, match="Cannot disable"):
+        mtp.refresh_fp8_draft_heads()

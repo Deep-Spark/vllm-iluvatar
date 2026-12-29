@@ -288,7 +288,10 @@ class IluGlmMoeDsaFp8MultiTokenPredictor(IluGlmMoeDsaMultiTokenPredictor):
 
     def get_head_inputs(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
-    ) -> tuple[torch.nn.Module | _Fp8DraftLMHeadProxy, torch.Tensor]:
+    ) -> tuple[
+        torch.nn.Module | _Fp8DraftLMHeadProxy | _W4A8DraftLMHeadProxy,
+        torch.Tensor,
+    ]:
         """Use the same head and final normalization for logits and greedy drafts."""
         layer_idx = self.mtp_start_layer_idx + spec_step_idx % self.num_mtp_layers
         layer = self.layers[str(layer_idx)]
@@ -370,7 +373,11 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
     def refresh_fp8_draft_heads(self, *, allow_meta: bool = False) -> None:
         """Requantize after a checkpoint load or a finalized weight transfer."""
         use_w4a8 = envs.VLLM_ILU_GLM_MTP_W4A8_LM_HEAD and is_ivcore30()
-        use_fp8 = envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD and is_ivcore30()
+        use_fp8 = (
+            envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD
+            and is_ivcore30()
+            and self.quant_config is not None
+        )
         enabled = use_w4a8 or use_fp8
         w4a8_gs = envs.VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE
         for layer in self.model.layers.values():
@@ -394,7 +401,12 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
                 and weight.shape[1] % 64 == 0
             )
             if layer._fp8_head_proxy is not None:
-                if not supported:
+                proxy_enabled = (
+                    use_w4a8
+                    if isinstance(layer._fp8_head_proxy, _W4A8DraftLMHeadProxy)
+                    else use_fp8
+                )
+                if not supported or not proxy_enabled:
                     raise ValueError("Cannot disable the active FP8 MTP head on reload")
                 layer._fp8_head_proxy.refresh(head)
             elif supported:
@@ -418,6 +430,7 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
                             AttributeError,
                             OSError,
                             RuntimeError,
+                            ValueError,
                         ) as exc:
                             logger.warning_once(
                                 "GLM FP8 MTP: failed to build W4A8 draft lm_head "

@@ -345,31 +345,54 @@ class _W8A8TargetLMHeadLinearMethod:
         return out.reshape(*orig_shape, n)
 
 
+def _quantize_target_lm_head_w8a8(
+    weight: torch.Tensor,
+    *,
+    qweight: torch.Tensor | None = None,
+    scales: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n, k = weight.shape
+    if qweight is None:
+        qweight = torch.empty((n, k), dtype=torch.int8, device=weight.device)
+    if scales is None:
+        scales = torch.empty((n,), dtype=torch.float32, device=weight.device)
+    step = 8192
+    for n0 in range(0, n, step):
+        n1 = min(n0 + step, n)
+        wf = weight[n0:n1].float()
+        amax = wf.abs().amax(dim=1)
+        sc = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
+        scales[n0:n1] = sc
+        qweight[n0:n1] = (
+            torch.round(wf / sc.unsqueeze(1)).clamp(-127, 127).to(torch.int8)
+        )
+    return qweight, scales
+
+
 class _W8A8TargetLMHeadProxy:
     """Target-only W8A8 INT8 LM head proxy; original lm_head stays untouched."""
 
     def __init__(self, head: torch.nn.Module) -> None:
         self.tp_size = head.tp_size
         self.shard_indices = head.shard_indices
-        w = head.weight.data
-        n, k = w.shape
-        self.output_size_per_partition = n
-        self.input_size_per_partition = k
-        qweight = torch.empty((n, k), dtype=torch.int8, device=w.device)
-        scales = torch.empty((n,), dtype=torch.float32, device=w.device)
-        step = 8192
-        for n0 in range(0, n, step):
-            n1 = min(n0 + step, n)
-            wf = w[n0:n1].float()
-            amax = wf.abs().amax(dim=1)
-            sc = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
-            scales[n0:n1] = sc
-            qweight[n0:n1] = (
-                torch.round(wf / sc.unsqueeze(1)).clamp(-127, 127).to(torch.int8)
-            )
-        self.weight = qweight.contiguous()
-        self.weight_scale = scales.contiguous()
+        w = head.weight.detach()
+        self.output_size_per_partition, self.input_size_per_partition = w.shape
+        self.weight, self.weight_scale = _quantize_target_lm_head_w8a8(w)
         self.quant_method = _W8A8TargetLMHeadLinearMethod()
+
+    @torch.inference_mode()
+    def refresh(self, head: torch.nn.Module) -> None:
+        """Keep captured CUDA Graph tensor addresses intact across weight reloads."""
+        if (
+            head.weight.shape != self.weight.shape
+            or head.weight.device != self.weight.device
+            or head.tp_size != self.tp_size
+            or head.shard_indices != self.shard_indices
+        ):
+            raise ValueError("W8A8 target lm_head layout changed during weight reload")
+        _quantize_target_lm_head_w8a8(
+            head.weight.detach(), qweight=self.weight, scales=self.weight_scale
+        )
 
 
 class IluGlmMoeDsaFp8ForCausalLM(IluGlmMoeDsaForCausalLM):
@@ -379,26 +402,58 @@ class IluGlmMoeDsaFp8ForCausalLM(IluGlmMoeDsaForCausalLM):
     _w8a8_lm_head_proxy: _W8A8TargetLMHeadProxy | None = None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = super().load_weights(weights)
+        if any(
+            name == "lm_head.weight" or name.endswith(".lm_head.weight")
+            for name in loaded
+        ):
+            self.refresh_w8a8_target_head(allow_meta=True)
+        return loaded
+
+    @torch.inference_mode()
+    def refresh_w8a8_target_head(self, *, allow_meta: bool = False) -> None:
+        """Build or refresh the target W8A8 LM head proxy in place."""
+        import vllm.envs as vllm_envs
+
         import vllm_iluvatar.envs as ilu_envs
         from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
-        loaded = super().load_weights(weights)
-        if ilu_envs.VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD and is_ivcore30():
-            weight = getattr(self.lm_head, "weight", None)
-            if (
-                weight is not None
-                and weight.is_cuda
-                and weight.dtype in (torch.bfloat16, torch.float16)
-                and weight.ndim == 2
-                and weight.shape[0] % 16 == 0
-                and weight.shape[1] % 16 == 0
-            ):
-                self._w8a8_lm_head_proxy = _W8A8TargetLMHeadProxy(self.lm_head)
-                logger.info_once(
-                    "GLM FP8 Target: built W8A8 INT8 lm_head proxy %s (TN)",
-                    tuple(weight.shape),
+        requested = ilu_envs.VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD and is_ivcore30()
+        if requested and getattr(vllm_envs, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0) > 0:
+            logger.warning_once(
+                "GLM FP8 Target: skipping VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD "
+                "because VLLM_ILU_DP_VOCAB_GROUP_SIZE > 0 owns target lm_head "
+                "projection."
+            )
+            requested = False
+        if not requested and self._w8a8_lm_head_proxy is None:
+            return
+        weight = getattr(self.lm_head, "weight", None)
+        if weight is not None and weight.device.type == "meta":
+            if allow_meta:
+                return
+            raise ValueError("W8A8 target lm_head was not materialized after transfer")
+        supported = (
+            requested
+            and weight is not None
+            and weight.is_cuda
+            and weight.dtype in (torch.bfloat16, torch.float16)
+            and weight.ndim == 2
+            and weight.shape[0] % 16 == 0
+            and weight.shape[1] % 16 == 0
+        )
+        if self._w8a8_lm_head_proxy is not None:
+            if not supported:
+                raise ValueError(
+                    "Cannot disable the active W8A8 target lm_head on reload"
                 )
-        return loaded
+            self._w8a8_lm_head_proxy.refresh(self.lm_head)
+        elif supported:
+            self._w8a8_lm_head_proxy = _W8A8TargetLMHeadProxy(self.lm_head)
+            logger.info_once(
+                "GLM FP8 Target: built W8A8 INT8 lm_head proxy %s (TN)",
+                tuple(weight.shape),
+            )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         proxy = self._w8a8_lm_head_proxy

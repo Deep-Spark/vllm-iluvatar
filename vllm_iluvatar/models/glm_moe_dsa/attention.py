@@ -1683,11 +1683,13 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
     def _can_use_hy4_kv_up(x: torch.Tensor, w: torch.Tensor) -> bool:
         return (
             x.is_cuda
+            and x.ndim == 3
             and x.dtype == torch.bfloat16
             and 1 <= x.shape[0] <= 48
             and x.stride(2) == 1
             and (x.stride(0) & 7) == 0
             and (x.stride(1) & 7) == 0
+            and (x.data_ptr() & 15) == 0
             and (x.shape[2] & 63) == 0
             and x.shape[2] <= 512
             and (w.shape[1] & 15) == 0
@@ -2293,6 +2295,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         slots = self._prefill_q_pack_no_kv_slots
         if (
             slots is None
+            or getattr(self, "dcp_world_size", 1) > 1
             or not self._fp8_kv_scale_frozen
             or q.dtype != torch.bfloat16
             or self.kv_cache.numel() == 0

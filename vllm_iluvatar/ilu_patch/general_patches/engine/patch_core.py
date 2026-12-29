@@ -4,8 +4,9 @@
 Corresponds to: vllm/v1/engine/core.py at 341bf7d4.
 EngineCore.step_with_batch_queue bounds initial PP admission waits when
 VLLM_ILU_PP_PREFILL_COALESCE_MS is positive. DPEngineCoreProc synchronizes
-prefills only with VLLM_ILU_DP_ENABLE_SYNC_PREFILLS and a positive
-VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS. Check all enabled methods before binding.
+prefills only with VLLM_ILU_DP_ENABLE_SYNC_PREFILLS and either a positive
+VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS or VLLM_ILU_DP_PREFILL_COALESCE_MS.
+Check all enabled methods before binding.
 Remove each wrapper when upstream provides equivalent scheduling.
 """
 

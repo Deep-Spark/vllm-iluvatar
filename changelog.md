@@ -14,6 +14,11 @@
 
 ### Added
 
+- ivcore30 上 GLM-Loop 原生 EPLB、Looped-PP DP>1 子环与 DP 空闲突发聚合（新增开关默认关闭，不影响既有默认路径）：
+  - 在线 block-FP8 -> `ixmm_w4a8`（仅 `ivcore30`，排除 `ivcore11` Hybrid LL/NVSM）开放原生 EPLB（要求 `linear` expert placement），支持冗余专家加载、DP/SP 切片负载统计与 CoreX 512 MiB 分块 `uint8 all_gather` 权重重排；不传 `--enable-eplb` 即保持关闭。
+  - 新增 `VLLM_ILU_GLM_LOOP_SUBRING_DP=0` 与 `VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS=0`（auto）：显式设为 `1` / `>=2`（配合 `PP=2`、`--enforce-eager` 及 `VLLM_ILU_PP_DECODE_MICROBATCH=0`）时启用 2-stage Looped-PP `K`-MB `1F1B`；设为 `0` 回退原 `DP=1` 子环路径。同步修复 `PP>1 + DP>1` 非末级 PP rank 下的 EPLB 步数错位死锁。
+  - 新增 `VLLM_ILU_DP_PREFILL_COALESCE_MS=0`：需与 `VLLM_ILU_DP_ENABLE_SYNC_PREFILLS=1` 联合使用，按确定性 10ms 整轮 + 末轮余量在 CPU 侧有界聚合空闲唤醒突发（自动遵循上游节流并按 `current_wave` 跨波重置）；设为 `0` 关闭。
+
 - ivcore11 上的 V2 Runner 在绑定 KV cache 后预编译插件 GDN 的 MTP1 Conv1D 内核，
   减少首次纯 Prefill 和混合批次的 JIT 等待。预编译不执行卷积，不发送预热请求。
 

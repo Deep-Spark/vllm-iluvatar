@@ -576,7 +576,7 @@ GLM-5.2 的 ModelZoo 复测保留了模型参数；已激活开发环境时需�
 公共约束：
 
 - Hybrid 自定义通信入口要求 DP>1、EP、PCP=1；LL hidden size 当前限定为 2048、2560、3072、4096、5120、6144、7168、8192，并需配置足够的 token 容量。
-- 当前 MXFP4 与 block-FP8 Method 均不支持 EPLB。W4A8 要求连续 expert placement；FP4FP8 backend 可使用 expert_map。
+- 当前 MXFP4 与 ivcore11 block-FP8 Method（含 Hybrid LL/NVSM 派生 scale 路径）均不支持 EPLB；ivcore30 上 block-FP8 -> `ixmm_w4a8`（含在线 `IluFp8ToW4A8NNOnlineMoEMethod`）支持原生 EPLB 且要求连续（`linear`）expert placement；FP4FP8 backend 可使用 expert_map。
 - 150 上的 `ixinfer_w4a8_nn_v1` 支持 block-FP8、MXFP4、MXFP8，要求专家层 `tp_size == 1`、`local_num_experts >= 2`，且 Decode Graph GEMM 仅支持 BF16 输出。
 - 底层 registry 中的 ivcore30/IxInfer TN 不属于当前 MXFP4/block-FP8 公共 mode，不列入本表。
 

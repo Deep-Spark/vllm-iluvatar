@@ -8,60 +8,10 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
-def local_lengths(lengths, world_size, rank, interleave):
-    """Count this rank's keys in the global half-open range [0, length)."""
-    period = world_size * interleave
-    return (lengths // period) * interleave + (
-        lengths % period - rank * interleave
-    ).clamp(min=0, max=interleave)
-
-
 def local_to_global(indices, world_size, rank, interleave):
     return ((indices // interleave) * world_size + rank) * interleave + (
         indices % interleave
     )
-
-
-def localize_indexer_metadata(metadata, world_size, rank, interleave, buffers=None):
-    """Localize K ranges, keeping replicated Q offsets and global slot masks."""
-    metadata.dcp_world_size = world_size
-    metadata.dcp_rank = rank
-    metadata.dcp_interleave = interleave
-    chunks = list(metadata.prefill.chunks) if metadata.prefill is not None else []
-    if metadata.decode is not None:
-        chunks.append(metadata.decode)
-    for chunk in chunks:
-        is_decode = chunk is metadata.decode
-        offsets = chunk.cu_seqlens_kv if is_decode else chunk.cu_seq_lens
-        lens = local_lengths(torch.diff(offsets), world_size, rank, interleave)
-        local_offsets = torch.cat((torch.zeros_like(offsets[:1]), lens.cumsum(0)))
-        # Local causal lengths must be derived per query, including every
-        # speculative token, rather than subtracting Q length from local K length.
-        valid = local_lengths(chunk.valid_lens, world_size, rank, interleave)
-        chunk.valid_lens = valid.to(torch.int32)
-        chunk.cu_seqlen_ks = torch.zeros_like(chunk.valid_lens)
-        chunk.cu_seqlen_ke = chunk.valid_lens
-        chunk.max_context_len = (
-            (chunk.max_context_len + world_size * interleave - 1)
-            // (world_size * interleave)
-        ) * interleave
-        chunk.max_kv_len = chunk.max_context_len
-        if is_decode:
-            chunk.cu_seqlens_kv = local_offsets.to(torch.int32)
-            chunk.seq_lens = lens.to(torch.int32)
-            if buffers is not None:
-                n, r = chunk.valid_lens.numel(), lens.numel()
-                buffers["valid"][:n].copy_(chunk.valid_lens)
-                buffers["kv"][: r + 1].copy_(chunk.cu_seqlens_kv)
-                buffers["seq"][:r].copy_(chunk.seq_lens)
-                chunk.valid_lens = buffers["valid"][:n]
-                chunk.cu_seqlen_ks = buffers["ks"][:n]
-                chunk.cu_seqlen_ke = chunk.valid_lens
-                chunk.cu_seqlens_kv = buffers["kv"][: r + 1]
-                chunk.seq_lens = buffers["seq"][:r]
-        else:
-            chunk.cu_seq_lens = local_offsets.to(torch.int32)
-    return metadata
 
 
 def merge_topk(logits, indices, valid_lens, group, interleave):
@@ -87,8 +37,11 @@ def merge_topk(logits, indices, valid_lens, group, interleave):
         )
         # Flat rank-major gather avoids the communicator's dim=1 layout copy.
         gathered = group.all_gather(payload, dim=0)
+        from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
         if (
             envs.VLLM_ILU_GLM_DCP_FUSED_TOPK
+            and is_ivcore30()
             and group.world_size in (4, 8)
             and indices.shape[1] == 2048
             and indices.dtype == torch.int32

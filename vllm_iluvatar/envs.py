@@ -686,7 +686,6 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH: str = ""
     VLLM_ILU_GLM_DCP_PACKED_TOPK: bool = False
     VLLM_ILU_GLM_DCP_PACKED_Q: bool = False
-    VLLM_ILU_GLM_DCP_LOCAL_LOGITS: bool = True
     VLLM_ILU_GLM_DCP_FUSED_TOPK: bool = False
     VLLM_ILU_GLM_DCP_FUSED_LSE: bool = True
     # Cap num_cpus passed to ray.init() for fresh local cluster starts, so the
@@ -1465,7 +1464,6 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_GLM_DCP_PACKED_TOPK": _bool_reader("VLLM_ILU_GLM_DCP_PACKED_TOPK", "0"),
     "VLLM_ILU_GLM_DCP_PACKED_Q": _bool_reader("VLLM_ILU_GLM_DCP_PACKED_Q", "0"),
-    "VLLM_ILU_GLM_DCP_LOCAL_LOGITS": _bool_reader("VLLM_ILU_GLM_DCP_LOCAL_LOGITS", "1"),
     "VLLM_ILU_GLM_DCP_FUSED_TOPK": _bool_reader("VLLM_ILU_GLM_DCP_FUSED_TOPK", "0"),
     "VLLM_ILU_GLM_DCP_FUSED_LSE": _bool_reader("VLLM_ILU_GLM_DCP_FUSED_LSE", "1"),
     # Unset/blank → None (auto-scale in patch_message_queue). Explicit 0 keeps

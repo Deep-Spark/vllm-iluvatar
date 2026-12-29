@@ -854,8 +854,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 or (
                     _corex_arch in ("ivcore11", "ivcore30")
                     and bool(
-                        _model_types
-                        & {"glm_loop", "glm_loop_text", "glm_loop_mtp", "glm_moe_dsa"}
+                        _model_types & {"glm_loop", "glm_loop_text", "glm_loop_mtp"}
                     )
                     and self.compress_ratio == 1
                     and ilu_envs.VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META

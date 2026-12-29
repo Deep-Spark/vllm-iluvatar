@@ -38,6 +38,7 @@ The ``q_a_proj`` + ``kv_a_proj_with_mqa`` fusion is done at *load time* via a
 """
 
 import ctypes
+import inspect
 import json
 import math
 from contextlib import nullcontext
@@ -1886,7 +1887,12 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         local_heads = q_nope.shape[1]
         q_scale = None
         packed_q = (
-            self.use_fp8_attn and envs.VLLM_ILU_GLM_DCP_PACKED_Q and num_tokens >= 4
+            self.use_fp8_attn
+            and envs.VLLM_ILU_GLM_DCP_PACKED_Q
+            and is_ivcore30()
+            and num_tokens >= 4
+            and hasattr(ixf_ops, "dcp_pack_fp8_q")
+            and hasattr(ixf_ops, "dcp_unpack_fp8_q")
         )
         if packed_q:
             payload = (
@@ -1924,21 +1930,38 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             )
         else:
             cache = kv_cache.view(-1, 1, self.head_size)
+
+        def _has_kwarg(fn, kw: str) -> bool:
+            try:
+                params = inspect.signature(fn).parameters.values()
+            except (TypeError, ValueError):
+                return False
+            return any(
+                p.kind is inspect.Parameter.VAR_KEYWORD or p.name == kw for p in params
+            )
+
         use_fused_lse = (
             envs.VLLM_ILU_GLM_DCP_FUSED_LSE
+            and is_ivcore30()
+            and q_nope.dtype == torch.bfloat16
             and self.kv_lora_rank == 512
             and group.world_size <= 8
             and hasattr(ixf_ops, "dcp_lse_scale_transpose_bf16")
+            and _has_kwarg(ixf_ops.dsa_sparse_attention_with_lse, "raw_lse_ht")
         )
+        lse_kwargs = {
+            "q_scale": q_scale,
+            "kv_scale": self._k_scale if self.use_fp8_attn else None,
+        }
+        if use_fused_lse:
+            lse_kwargs["raw_lse_ht"] = True
         out, lse = ixf_ops.dsa_sparse_attention_with_lse(
             query,
             cache,
             indices,
             self.softmax_scale,
             lengths,
-            q_scale=q_scale,
-            kv_scale=self._k_scale if self.use_fp8_attn else None,
-            raw_lse_ht=use_fused_lse,
+            **lse_kwargs,
         )
         if use_fused_lse and out.dtype == torch.bfloat16:
             gathered_lse = group.all_gather(lse.contiguous(), dim=0)
@@ -2393,7 +2416,10 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             is_dcp
             and self.use_fp8_attn
             and envs.VLLM_ILU_GLM_DCP_PACKED_Q
+            and is_ivcore30()
             and num_actual_toks >= 4
+            and hasattr(ixf_ops, "dcp_pack_fp8_q")
+            and hasattr(ixf_ops, "dcp_unpack_fp8_q")
         )
         use_decode_prepare = (
             self._decode_prepare_enabled

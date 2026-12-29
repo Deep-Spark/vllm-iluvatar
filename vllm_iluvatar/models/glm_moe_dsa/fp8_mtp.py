@@ -413,7 +413,12 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
                                 w4a8_gs,
                             )
                             continue
-                        except Exception as exc:
+                        except (
+                            ImportError,
+                            AttributeError,
+                            OSError,
+                            RuntimeError,
+                        ) as exc:
                             logger.warning_once(
                                 "GLM FP8 MTP: failed to build W4A8 draft lm_head "
                                 "(%s); falling back",

@@ -134,13 +134,20 @@ def test_active_tp_ar_norm_isolated_by_device_and_cleared_on_close(monkeypatch):
     assert decode._ACTIVE_TP_AR_NORM == {}
 
 
+def _expected_local_lengths(lengths, world_size, rank, interleave):
+    period = world_size * interleave
+    return (lengths // period) * interleave + (
+        lengths % period - rank * interleave
+    ).clamp(min=0, max=interleave)
+
+
 def test_dcp_sparse_utils_partition_and_remap():
     for world_size in (2, 4):
         for interleave in (1, 16, 64):
             total_len = world_size * interleave * 3 + interleave // 2 + 5
             lens = torch.tensor([0, 1, interleave, total_len], dtype=torch.int64)
             per_rank = [
-                dcp_sparse_utils.local_lengths(lens, world_size, r, interleave)
+                _expected_local_lengths(lens, world_size, r, interleave)
                 for r in range(world_size)
             ]
             assert torch.equal(sum(per_rank), lens)
@@ -240,3 +247,116 @@ def test_mqa_logits_preserves_default_mask_invalid(monkeypatch):
     )
     assert len(seen) == 1
     assert "mask_invalid" not in seen[0]
+
+
+@pytest.mark.parametrize(
+    "tg300, q_dtype, has_raw_lse_ht, expect_fused",
+    [
+        (False, torch.bfloat16, True, False),
+        (True, torch.float16, True, False),
+        (True, torch.bfloat16, False, False),
+        (True, torch.bfloat16, True, True),
+    ],
+)
+def test_dcp_fused_lse_guards_arch_dtype_and_old_ixformer(
+    monkeypatch, tg300, q_dtype, has_raw_lse_ht, expect_fused
+):
+    from vllm.v1.attention.ops import dcp as dcp_ops
+
+    from vllm_iluvatar.models.glm_moe_dsa import attention as attn_mod
+
+    monkeypatch.setattr(attn_mod, "is_ivcore30", lambda: tg300)
+    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DCP_FUSED_LSE", True)
+    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DCP_PACKED_Q", False)
+
+    seen_lse_kwargs: list[dict] = []
+    fused_calls: list[bool] = []
+    fallback_calls: list[bool] = []
+
+    if has_raw_lse_ht:
+
+        def fake_dsa_attn(
+            query,
+            cache,
+            indices,
+            scale,
+            lengths,
+            *,
+            q_scale=None,
+            kv_scale=None,
+            raw_lse_ht=False,
+        ):
+            seen_lse_kwargs.append({"raw_lse_ht": raw_lse_ht})
+            t, h = query.shape[0], query.shape[1]
+            out = torch.zeros((t, h, 512), dtype=q_dtype)
+            lse = torch.zeros((h, t) if raw_lse_ht else (t, h), dtype=torch.float32)
+            return out, lse
+
+    else:
+
+        def fake_dsa_attn(
+            query, cache, indices, scale, lengths, *, q_scale=None, kv_scale=None
+        ):
+            seen_lse_kwargs.append({})
+            t, h = query.shape[0], query.shape[1]
+            return (
+                torch.zeros((t, h, 512), dtype=q_dtype),
+                torch.zeros((t, h), dtype=torch.float32),
+            )
+
+    def fake_fused_lse(out, gathered_lse, rank, world_size, *, lse_head_major=False):
+        fused_calls.append(lse_head_major)
+        return torch.zeros(
+            (world_size, out.shape[0], out.shape[1] // world_size, 512), dtype=out.dtype
+        )
+
+    def fake_fallback(out, lse, group, is_lse_base_on_e=False):
+        fallback_calls.append(True)
+        return torch.zeros(
+            (out.shape[0], out.shape[1] // group.world_size, 512), dtype=out.dtype
+        )
+
+    monkeypatch.setattr(
+        attn_mod.ixf_ops, "dsa_sparse_attention_with_lse", fake_dsa_attn, raising=False
+    )
+    monkeypatch.setattr(
+        attn_mod.ixf_ops, "dcp_lse_scale_transpose_bf16", fake_fused_lse, raising=False
+    )
+    monkeypatch.setattr(dcp_ops, "cp_lse_ag_out_rs", fake_fallback)
+
+    class _FakeGroup:
+        world_size = 2
+        rank_in_group = 0
+
+        def all_gather(self, x, dim=0):
+            return torch.cat([x, x], dim=dim)
+
+        def reduce_scatter(self, x, dim=0):
+            return x[:1]
+
+    layer = object.__new__(attn_mod.IluGlmMoeDsaSparseMLA)
+    layer.dcp_group = _FakeGroup()
+    layer.use_fp8_attn = False
+    layer.head_size = 576
+    layer.kv_lora_rank = 512
+    layer.softmax_scale = 0.125
+    layer.topk_indices_buffer = torch.zeros((2, 4), dtype=torch.int32)
+    layer._global_topk = lambda n, m: (
+        torch.zeros((n, 1, 4), dtype=torch.int32),
+        torch.ones((n,), dtype=torch.int32),
+    )
+
+    q_nope = torch.zeros((2, 2, 512), dtype=q_dtype)
+    q_pe = torch.zeros((2, 2, 64), dtype=q_dtype)
+    kv_cache = torch.zeros((4, 576), dtype=q_dtype)
+    layer._dcp_sparse_attention(q_nope, q_pe, kv_cache, metadata=None)
+
+    assert len(seen_lse_kwargs) == 1
+    if expect_fused:
+        assert seen_lse_kwargs[0] == {"raw_lse_ht": True}
+        assert fused_calls == [True]
+        assert fallback_calls == []
+    else:
+        assert seen_lse_kwargs[0] in ({}, {"raw_lse_ht": False})
+        assert fused_calls == []
+        assert fallback_calls == [True]

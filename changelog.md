@@ -38,6 +38,7 @@
   - 新增纯 PD `kv_producer` 批次级跳过无效草稿步优化（`VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS`，默认 `1`）：调度器通过 `kv_connector_metadata` 下发 `all_remote_decode`（兼容 `MultiConnector` 与跨 DP 一致性协商），仅在整批确认均为 `do_remote_decode=True` 时保留 Step-0 MTP KV Cache 预填充并跳过无用草稿采样与 `1..K-1` 步，纯本地/混合/未确认批次自动回落完整草稿路径。
   - 全部开关语义、优先级、回退方式与 ModelZoo 部署配置见[支持模型说明](docs/models/supported_models.md#glm-53-flash-压缩-kv-与-pd-优化bi-v150s)。
 
+- `ivcore11` 原生 BF16/FP16 专家权重在线 W4A8 路径（`ixinfer_w4a8_nn_v2` / `ixinfer_w4a8_tn_v2`）开放 `ilu_compute.moe.quant_method` 支持 `humming`（带符号峰值映射至 `-8`）与 `mse`（24 点对数网格 + 8 步交替最小二乘 L2-MSE，设备侧加速搜索、推理零额外开销），保留 `legacy` 为默认行为，显式拒绝 `mse_rescaled` 及 `mode="original"` 下的非 `legacy` 组合；省略该项或设为 `legacy` 并重启即可回退。
 - Qwen4Exp（`Qwen4-35B-A3B`）在 `ivcore11` 上支持 Mooncake PD（`IluNixlPushConnector` + `IluMooncakeStoreConnector`，保留原有 `IluNixlConnector` / `IluNixlPullConnector` Pull 路径）与 `PP>1` 流水线并行：
   - 打通多态 Mamba/GDN 与 QSA Indexer 状态的 NIXL Push 路由与恢复、PP 切分下 PLE 跨阶段状态传递与 QSA carry 宿主校验、多组末尾 MTP 草稿层 `_annotate_eagle_groups` 全组标注及 PP 调度配置 `is_eagle_group` 合并（消除多轮/语义前缀缓存回退），并修正 `ixmm_ll` 融合路由门控遵循 `use_fp32_router_gate`（不绕过 `VLLM_ILU_FP32_ROUTER_GATE=1`）。
   - `ivcore11` 专属加速路径（GDN `ixformer` gating / `RMSNormGated` 及 MTP 图内 local argmax，后者支持 `VLLM_ILU_DRAFT_LOCAL_ARGMAX=0` 回退）严格限制在 `ivcore11` 生效；MTP `fc_embedding`/`fc_hidden` 在各架构保持原有 `ColumnParallelLinear(gather_output=True)`，`ivcore30` 保留原有回退路径。

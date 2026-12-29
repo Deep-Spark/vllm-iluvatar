@@ -239,7 +239,7 @@ def test_runtime_compute_conflict(monkeypatch, source, options):
 
 
 @pytest.mark.parametrize("method", ["humming", "mse", "mse_rescaled"])
-@pytest.mark.parametrize("source", ["native BF16/FP16", "NVFP4"])
+@pytest.mark.parametrize("source", ["NVFP4"])
 def test_quant_method_rejects_other_sources(monkeypatch, method, source):
     from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
         MoEComputeBindingMixin,
@@ -253,12 +253,59 @@ def test_quant_method_rejects_other_sources(monkeypatch, method, source):
         ),
     )
     with pytest.raises(ValueError, match="is not supported"):
-        if source == "native BF16/FP16":
-            ilu_compute.native_moe_compute()
+        MoEComputeBindingMixin._select_compute(
+            SimpleNamespace(selection=None, compute_source=source)
+        )
+
+
+@pytest.mark.parametrize(
+    "mode,method,allowed,expected_layout",
+    [
+        ("auto", "legacy", True, "NN"),
+        ("auto", "humming", True, "NN"),
+        ("auto", "mse", True, "NN"),
+        ("auto", "mse_rescaled", False, None),
+        ("ixinfer_w4a8_nn_v2", "legacy", True, "NN"),
+        ("ixinfer_w4a8_nn_v2", "humming", True, "NN"),
+        ("ixinfer_w4a8_nn_v2", "mse", True, "NN"),
+        ("ixinfer_w4a8_nn_v2", "mse_rescaled", False, None),
+        ("ixinfer_w4a8_tn_v2", "legacy", True, "TN"),
+        ("ixinfer_w4a8_tn_v2", "humming", True, "TN"),
+        ("ixinfer_w4a8_tn_v2", "mse", True, "TN"),
+        ("ixinfer_w4a8_tn_v2", "mse_rescaled", False, None),
+        ("original", "legacy", True, None),
+        ("original", "humming", False, None),
+        ("original", "mse", False, None),
+        ("original", "mse_rescaled", False, None),
+    ],
+)
+def test_native_quant_method_matrix(
+    monkeypatch, mode, method, allowed, expected_layout
+):
+    monkeypatch.setattr(
+        ilu_compute,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(
+            additional_config={
+                "ilu_compute": {"moe": {"mode": mode, "quant_method": method}}
+            }
+        ),
+    )
+    if allowed:
+        selection = ilu_compute.native_moe_compute()
+        if expected_layout is None:
+            assert selection is None
         else:
-            MoEComputeBindingMixin._select_compute(
-                SimpleNamespace(selection=None, compute_source=source)
+            assert (selection.name, selection.layout) == (
+                "ixinfer_w4a8",
+                expected_layout,
             )
+        assert ilu_compute.native_moe_quant_method() == method
+    else:
+        with pytest.raises(ValueError, match="is not supported"):
+            ilu_compute.native_moe_compute()
+        with pytest.raises(ValueError, match="is not supported"):
+            ilu_compute.native_moe_quant_method()
 
 
 @pytest.mark.parametrize("source", ["block-FP8", "MXFP8"])

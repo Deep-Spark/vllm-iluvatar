@@ -15,6 +15,11 @@ _W4A8_FORMAT_IDS = (
     "ixinfer_w4a8_tn_v2",
     "ixinfer_w4a8_nn_v1",
 )
+_NATIVE_BF16_SOURCE = "native BF16/FP16"
+_NATIVE_W4A8_FORMAT_IDS = (
+    "ixinfer_w4a8_nn_v2",
+    "ixinfer_w4a8_tn_v2",
+)
 # Declarative capability matrix: (checkpoint source, target weight format_id)
 # -> supported ilu_compute.moe.quant_method values. Any pair absent from this
 # table permits only "legacy".
@@ -27,6 +32,10 @@ _MOE_QUANT_METHOD_SUPPORT: dict[tuple[str, str], tuple[str, ...]] = {
         (source, fmt): ("legacy", "humming", "mse")
         for source in ("block-FP8", "MXFP8")
         for fmt in _W4A8_FORMAT_IDS
+    },
+    **{
+        (_NATIVE_BF16_SOURCE, fmt): ("legacy", "humming", "mse")
+        for fmt in _NATIVE_W4A8_FORMAT_IDS
     },
 }
 _MOE_QUANT_METHOD_SOURCES = frozenset(source for source, _ in _MOE_QUANT_METHOD_SUPPORT)
@@ -181,14 +190,44 @@ def native_ple_backend() -> str:
     raise ValueError(f"Unsupported ilu_compute.ple.backend: {backend!r}")
 
 
+def _native_moe_mode_and_quant_method() -> tuple[str, str]:
+    options = moe_compute_options(source=_NATIVE_BF16_SOURCE)
+    mode = options.get("mode", "auto")
+    quant_method = options.get("quant_method", "legacy")
+    return mode, quant_method
+
+
 def native_moe_compute():
     """The expert compute for a native checkpoint, or ``None`` to stay W16A16."""
-    mode = reject_non_legacy_moe_quant_method(source="native BF16/FP16").get(
-        "mode", "auto"
-    )
+    mode, quant_method = _native_moe_mode_and_quant_method()
     if mode == NATIVE_PRECISION_MODE:
+        reject_non_legacy_moe_quant_method(
+            source=_NATIVE_BF16_SOURCE, reason="original precision"
+        )
         return None
-    return select_four_bit_expert_compute("ivcore11", mode, source="native BF16/FP16")
+    resolved_mode = _EXPERT_DEFAULTS["ivcore11"] if mode == "auto" else mode
+    selection = select_four_bit_expert_compute(
+        "ivcore11", mode, source=_NATIVE_BF16_SOURCE
+    )
+    validate_moe_quant_method(
+        _NATIVE_BF16_SOURCE, resolved_mode, quant_method, arch="ivcore11"
+    )
+    return selection
+
+
+def native_moe_quant_method() -> str:
+    """Validated ``ilu_compute.moe.quant_method`` for native BF16/FP16 experts."""
+    mode, quant_method = _native_moe_mode_and_quant_method()
+    if mode == NATIVE_PRECISION_MODE:
+        reject_non_legacy_moe_quant_method(
+            source=_NATIVE_BF16_SOURCE, reason="original precision"
+        )
+        return "legacy"
+    resolved_mode = _EXPERT_DEFAULTS["ivcore11"] if mode == "auto" else mode
+    select_four_bit_expert_compute("ivcore11", mode, source=_NATIVE_BF16_SOURCE)
+    return validate_moe_quant_method(
+        _NATIVE_BF16_SOURCE, resolved_mode, quant_method, arch="ivcore11"
+    )
 
 
 # Public four-bit expert execution modes. Backend/layout mechanics remain internal; source

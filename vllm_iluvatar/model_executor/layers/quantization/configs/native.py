@@ -10,6 +10,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm_iluvatar.config.ilu_compute import (
     native_linear_backend,
     native_moe_compute,
+    native_moe_quant_method,
 )
 from vllm_iluvatar.model_executor.layers.quantization.backends.native.linear import (
     IluNativeW8A8Int8LinearMethod,
@@ -66,12 +67,16 @@ class IluNativeQuantConfig(QuantizationConfig):
             if selection is None:
                 layer._ilu_require_native_expert_weights = True
                 return None
+            quant_method = native_moe_quant_method()
             logger.info_once(
-                "ivcore11 native MoE compute: %s_%s",
+                "ivcore11 native MoE compute: %s_%s (quant_method=%s)",
                 selection.name,
                 selection.layout.lower(),
+                quant_method,
             )
-            return IluNativeToW4A8MoEMethod(layer.moe_config, selection)
+            return IluNativeToW4A8MoEMethod(
+                layer.moe_config, selection, quant_method=quant_method
+            )
 
         return None
 

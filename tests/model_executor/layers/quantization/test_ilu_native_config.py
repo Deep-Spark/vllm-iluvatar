@@ -121,6 +121,7 @@ def test_expert_dispatch_converts_by_default_and_opts_out(monkeypatch):
     method = mod.IluNativeQuantConfig().get_quant_method(layer, "experts")
     assert isinstance(method, IluNativeToW4A8MoEMethod)
     assert (method.selection.name, method.selection.layout) == ("ixinfer_w4a8", "NN")
+    assert method.quant_method == "legacy"
 
     _with_compute(monkeypatch, moe={"mode": "original"})
     layer = _layer(mod.RoutedExperts, torch.bfloat16, moe_config=object())
@@ -128,6 +129,38 @@ def test_expert_dispatch_converts_by_default_and_opts_out(monkeypatch):
     # has to reject a checkpoint that is not actually native.
     assert mod.IluNativeQuantConfig().get_quant_method(layer, "experts") is None
     assert layer._ilu_require_native_expert_weights is True
+
+
+@pytest.mark.parametrize("mode", ["auto", "ixinfer_w4a8_nn_v2", "ixinfer_w4a8_tn_v2"])
+@pytest.mark.parametrize("quant_method", ["legacy", "humming", "mse"])
+def test_expert_dispatch_passes_quant_method(monkeypatch, mode, quant_method):
+    _with_compute(monkeypatch, moe={"mode": mode, "quant_method": quant_method})
+    layer = _layer(mod.RoutedExperts, torch.bfloat16, moe_config=object())
+    method = mod.IluNativeQuantConfig().get_quant_method(layer, "experts")
+    assert isinstance(method, IluNativeToW4A8MoEMethod)
+    assert method.quant_method == quant_method
+    expected_layout = "TN" if mode == "ixinfer_w4a8_tn_v2" else "NN"
+    assert (method.selection.name, method.selection.layout) == (
+        "ixinfer_w4a8",
+        expected_layout,
+    )
+
+
+@pytest.mark.parametrize(
+    "moe",
+    [
+        {"quant_method": "mse_rescaled"},
+        {"mode": "ixinfer_w4a8_tn_v2", "quant_method": "mse_rescaled"},
+        {"mode": "original", "quant_method": "humming"},
+        {"mode": "original", "quant_method": "mse"},
+        {"mode": "original", "quant_method": "mse_rescaled"},
+    ],
+)
+def test_expert_dispatch_rejects_unsupported_quant_method(monkeypatch, moe):
+    _with_compute(monkeypatch, moe=moe)
+    layer = _layer(mod.RoutedExperts, torch.bfloat16, moe_config=object())
+    with pytest.raises(ValueError, match="is not supported"):
+        mod.IluNativeQuantConfig().get_quant_method(layer, "experts")
 
 
 def test_expert_dispatch_rejects_non_native_weights(monkeypatch):

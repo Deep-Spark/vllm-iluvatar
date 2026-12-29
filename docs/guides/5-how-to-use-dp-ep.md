@@ -318,25 +318,43 @@ A/B 定位。
 #### `VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE`
 
 - 默认值：`0`；独立于 DSV4.1 开关，设置为 `1` 并重启模型进程后生效。
-  该模型专属开关不会自动开启 `VLLM_ILU_MALLOC_TAIL_PAD`；`ivcore11` 上需要
-  tail-pad 保护时请显式设置 `VLLM_ILU_MALLOC_TAIL_PAD=1`。
-- 生效条件：MiniMax-M3（MXFP8/W4A8）、DP>1 + EP、配置的 all2all 为
-  AG-RS 且 decode override 为 `deepep_low_latency`（或配置 backend 本身为
-  `deepep_low_latency`）、`VLLM_ILU_DISABLE_DEEPEP=1`、EP size 为 2/4/8/16、
-  PCP=1、linear 专家布局、未开启 ubatching/EPLB、目标 backbone MoE
-  带 shared experts、BF16 输入和 W4A8 NN 专家布局。TP 不限于 1：TP=1 可用；
-  TP>1 时 fused TP join 要求 TP 为 2/4/8 且整除 EP size。
+- 生效条件：仅 MiniMax-M3（MXFP8/W4A8）且架构必须为 `ivcore11`；DP>1 + EP、
+  配置的 all2all 为 AG-RS 且 decode override 为 `deepep_low_latency`（或配置
+  backend 本身为 `deepep_low_latency`）、`VLLM_ILU_DISABLE_DEEPEP=1`、EP size
+  为 2/4/8/16、PCP=1、linear 专家布局、未开启 ubatching/EPLB、目标 backbone
+  MoE 带 shared experts、BF16 输入和 W4A8 NN 专家布局。TP 不限于 1：TP=1 可用；
+  TP>1 时 fused TP join 要求 TP 为 2/4/8 且整除 EP size。非 `ivcore11` 架构
+  不会 opt-in 该路径，保持原 NVSM 回退。
+- `ivcore11` 的 tail-pad 前提：tail-pad guard 已生效是该路径的必要条件，不是
+  “需要时”的可选项。单独设置本开关不会自动开启 `VLLM_ILU_MALLOC_TAIL_PAD`
+  （其进程级默认值只跟随 `VLLM_ILU_V41_IXMM_LL_DECODE`），必须显式设置
+  `VLLM_ILU_MALLOC_TAIL_PAD=1`，并确认 worker 进程实际预加载了
+  `libilu_malloc_tail_pad.so`（启动早期为 spawn worker 准备 `LD_PRELOAD`）；
+  若 guard 被关闭或 worker preload 未生效，所有 EP rank 会一致回退到 NVSM。
 - 作用：在纯 Decode CUDA Graph 中为目标 backbone MoE 使用 IXMM 低延迟通信与
   group GEMM（SwiGLU-OAI 走 `activation_swigluoai_dynamic_scaled_int8`）；
-  DSpark draft、未命中上述条件的层以及开关为 `0` 时继续走 NVSM + NN GEMV
-  回退路径。非 `ivcore11` 架构不启用该路径，保持原 NVSM 回退。设为 `0`
-  并重启可完全回退。packed/grouped SwiGLU-OAI 路径要求 ixformer 提供带
+  DSpark draft、未命中上述条件的层、guard 未生效以及开关为 `0` 时继续走
+  NVSM + NN GEMV 回退路径。
+- 命中与回退判定：命中时启动日志（rank 0）出现
+  `Initialized IXMM LL decode runtime (ep=..., tp=..., fused_tp_join=..., capacities=...)`，
+  worker 日志出现 `ILU: SmallPool malloc tail-pad preload active in worker pid=...`，
+  且没有 IXMM 回退警告。未满足条件或初始化失败时，rank 0 会打印
+  `IXMM LL decode unavailable (<原因>); all <N> EP ranks are using NVSM`，所有
+  EP rank 统一使用 NVSM；开关为 `0`、非 `ivcore11` 或模型层条件不满足时不会
+  打印初始化日志，路径未生效。
+- 关闭与版本回退：设置 `VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE=0` 并重启只关闭
+  IXMM LL 通信/执行优化，不会回退到旧 ixformer 算子；关闭后仍会进入当前
+  W4A8 的新 dense/grouped API（如 `activation_swigluoai_dynamic_scaled_int8`、
+  `moe_group_gemv_swigluoai_quant` 等），它们同样要求配套的新 ixformer。只有
+  将 ixformer 与 vllm-iluvatar 两仓（以及对应 Dockerfile pin/镜像）一起回退
+  到配套旧版本，才恢复旧算子兼容；仅关闭该开关或 M3 路径不能恢复旧算子兼容。
+- packed/grouped SwiGLU-OAI 路径要求 ixformer 提供带
   `uninterleave/alpha/beta/limit/output_format` 的
   `moe_group_gemv_swigluoai_quant` 及带 `uninterleave/alpha/beta/limit` 的
   `activation_swigluoai_dynamic_scaled_int8`（当前 `Dockerfile` 的
   `IXFORMER_COMMIT` pin 已满足）；旧版 ixformer 缺少这些算子或参数时首次调用
   会报 `AttributeError`/`TypeError`，当前无 Python 侧 legacy fallback，回退需
-  回退到配套的旧版 ixformer 与 vllm-iluvatar，或关闭开关/相关模型路径。
+  同时回退到配套的旧版 ixformer 与 vllm-iluvatar。
 
 #### `VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP`
 

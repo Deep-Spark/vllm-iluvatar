@@ -207,7 +207,7 @@ fatal `RuntimeError`，保留请求与 KV 页，停止在该组上继续通信�
 HMA 要求返回字节数与目标长度相等。同步 HMA 在 forward 前汇总 TP 读取状态，
 任一 rank 出错时整组抛出异常。
 
-#### CoreX GDS 合并读间隙
+#### CoreX GDS 合并读间隙与同机 Peer-RO 直读
 
 `gds_read_coalesce_gap_bytes` 的配置优先级为环境变量
 `MOONCAKE_GDS_READ_COALESCE_GAP_BYTES`、connector 顶层字段、内联
@@ -215,6 +215,15 @@ HMA 要求返回字节数与目标长度相等。同步 HMA 在 forward 前汇�
 （256 KiB，受 `max_io_bytes` 限制）。显式设置 `0` 时仅合并相邻读，
 正值须为 4096 字节的倍数，例如 `65536` 允许跨越最多 64 KiB 的间隙。
 connector 在 `store.setup()` 期间下发配置，随后恢复进程原有的环境变量。
+
+`gds_peer_direct_read`（对应环境变量 `MOONCAKE_GDS_PEER_DIRECT_READ`）沿用
+相同配置优先级，用于在同机多进程 GDS 部署中控制跨进程 Peer-RO 直读。
+未显式配置时不覆盖 Mooncake 默认行为；在 host-only offload（M3）模式下
+强制下发 `0` 并在 `store.setup()` 后恢复进程环境变量。
+Worker 通过 `getattr` 向后兼容探测可选统计接口
+`get_peer_gds_direct_read_{batches,keys,bytes,fallbacks}`，旧版 Mooncake 缺失
+这些接口时静默跳过，存在时上报对应 `gds_peer_direct_read` /
+`gds_peer_direct_read_fallback` 统计与调试日志。
 
 #### 请求重入与异步写入
 

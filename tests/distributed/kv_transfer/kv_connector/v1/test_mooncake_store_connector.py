@@ -20,6 +20,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -4773,6 +4774,7 @@ _MOONCAKE_OFFLOAD_ENV_KEYS = (
     "MOONCAKE_GDS_FSYNC_POLICY",
     "MOONCAKE_GDS_BANDWIDTH_LIMIT_MIBPS",
     "MOONCAKE_GDS_POOL_BYTES",
+    "MOONCAKE_GDS_PEER_DIRECT_READ",
 )
 _OFFLOAD_ENV_SNAPSHOT_KEYS = (
     "MOONCAKE_GDS_ENABLE",
@@ -6398,3 +6400,430 @@ def test_mla_tp_load_owned_keys_and_rebuild(monkeypatch, tp_size, hit_blocks, fa
     if not failure:
         assert len(all_reads) == sum(len(reads) for reads, _ in ranks) == 2 * hit_blocks
     assert len(all_writes) == sum(len(writes) for _, writes in ranks) == 2 * len(bids)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2B Peer-RO GDS Direct Read Config, Env Isolation, and Metrics Tests
+# ---------------------------------------------------------------------------
+
+
+def test_gds_peer_direct_read_config_precedence_and_validation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    peer_key = "MOONCAKE_GDS_PEER_DIRECT_READ"
+    for key in ("MOONCAKE_GDS_ENABLE", "MOONCAKE_CONFIG_PATH", peer_key):
+        monkeypatch.delenv(key, raising=False)
+
+    base_cfg: dict[str, Any] = {
+        "enable_gds": True,
+        "ssd_offload_path": str(tmp_path),
+    }
+    defaults = IluMooncakeStoreConfig.load(base_cfg)
+    assert defaults.gds_peer_direct_read is None
+    assert peer_key not in build_gds_env(defaults)
+
+    # Layer precedence: JSON file < inline mooncake_config < extra_config < env var
+    cfg_file = tmp_path / "mooncake_peer.json"
+    cfg_file.write_text('{"gds_peer_direct_read": true}', encoding="utf-8")
+    base_cfg["mooncake_config_path"] = str(cfg_file)
+    loaded = IluMooncakeStoreConfig.load(base_cfg)
+    assert loaded.gds_peer_direct_read is True
+    assert build_gds_env(loaded)[peer_key] == "1"
+
+    base_cfg["mooncake_config"] = {"gds_peer_direct_read": False}
+    loaded = IluMooncakeStoreConfig.load(base_cfg)
+    assert loaded.gds_peer_direct_read is False
+    assert build_gds_env(loaded)[peer_key] == "0"
+
+    base_cfg["gds_peer_direct_read"] = True
+    loaded = IluMooncakeStoreConfig.load(base_cfg)
+    assert loaded.gds_peer_direct_read is True
+    assert build_gds_env(loaded)[peer_key] == "1"
+
+    monkeypatch.setenv(peer_key, "0")
+    loaded = IluMooncakeStoreConfig.load(base_cfg)
+    assert loaded.gds_peer_direct_read is False
+    assert build_gds_env(loaded)[peer_key] == "0"
+
+    monkeypatch.setenv(peer_key, "1")
+    base_cfg["gds_peer_direct_read"] = False
+    loaded = IluMooncakeStoreConfig.load(base_cfg)
+    assert loaded.gds_peer_direct_read is True
+    assert build_gds_env(loaded)[peer_key] == "1"
+
+    # Whitespace env var is ignored (falls back to extra_config / default)
+    monkeypatch.setenv(peer_key, "   ")
+    assert IluMooncakeStoreConfig.load(base_cfg).gds_peer_direct_read is False
+
+    # Invalid values are rejected
+    monkeypatch.setenv(peer_key, "maybe")
+    with pytest.raises(ValueError, match="Invalid boolean value"):
+        IluMooncakeStoreConfig.load(base_cfg)
+
+    monkeypatch.delenv(peer_key, raising=False)
+    with pytest.raises(ValueError, match="gds_peer_direct_read"):
+        IluMooncakeStoreConfig.from_dict(
+            {
+                "enable_gds": True,
+                "ssd_offload_path": str(tmp_path),
+                "gds_peer_direct_read": "",
+            }
+        )
+    with pytest.raises(ValueError, match="gds_peer_direct_read"):
+        IluMooncakeStoreConfig(
+            enable_gds=True,
+            enable_offload=True,
+            gds_peer_direct_read="yes",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("external", [None, "0", "1"])
+@pytest.mark.parametrize("first_peer", [None, False, True])
+def test_gds_peer_direct_read_m1_m2_m3_env_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    external: str | None,
+    first_peer: bool | None,
+) -> None:
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.config import (
+        build_offload_env,
+    )
+
+    peer_key = "MOONCAKE_GDS_PEER_DIRECT_READ"
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    _clear_offload_env()
+    if external is not None:
+        monkeypatch.setenv(peer_key, external)
+
+    captured: list[tuple[str, str | None]] = []
+
+    class _Store:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def setup(self, *args: Any, enable_ssd_offload: bool = False, **kwargs: Any):
+            captured.append((self.mode, os.getenv(peer_key)))
+            return 0
+
+    # M1/M2: explicit override is scoped to setup() and never leaks to later setups.
+    cfg_gds = IluMooncakeStoreConfig(
+        enable_gds=True,
+        enable_offload=True,
+        gds_write_through=True,
+        ssd_offload_path=str(tmp_path),
+        global_segment_size=64 * 1024**2,
+        gds_peer_direct_read=first_peer,
+    )
+    setup_ilu_mooncake_store(_Store("m1"), cfg_gds, "localhost")
+    assert os.getenv(peer_key) == external
+
+    # Subsequent M2 with unconfigured gds_peer_direct_read=None preserves default/external.
+    cfg_m2_default = IluMooncakeStoreConfig(
+        enable_gds=True,
+        enable_offload=True,
+        gds_write_through=False,
+        ssd_offload_path=str(tmp_path),
+        global_segment_size=64 * 1024**2,
+        gds_peer_direct_read=None,
+    )
+    setup_ilu_mooncake_store(_Store("m2"), cfg_m2_default, "localhost")
+    assert os.getenv(peer_key) == external
+
+    # M3 (host-only offload) forces MOONCAKE_GDS_PEER_DIRECT_READ=0 during setup(),
+    # sanitizing stale host env without mutating process env after setup().
+    cfg_m3 = IluMooncakeStoreConfig(
+        enable_gds=False,
+        enable_offload=True,
+        offload_storage_backend_descriptor="gds_arena_storage_backend",
+        ssd_offload_path=str(tmp_path),
+        global_segment_size=64 * 1024**2,
+    )
+    assert build_offload_env(cfg_m3)[peer_key] == "0"
+    setup_ilu_mooncake_store(_Store("m3"), cfg_m3, "localhost")
+    assert os.getenv(peer_key) == external
+
+    # M4 (no offload) leaves process env untouched.
+    cfg_m4 = IluMooncakeStoreConfig(
+        enable_gds=False,
+        enable_offload=False,
+        global_segment_size=64 * 1024**2,
+    )
+    setup_ilu_mooncake_store(_Store("m4"), cfg_m4, "localhost")
+    assert os.getenv(peer_key) == external
+
+    expected_m1 = external if first_peer is None else ("1" if first_peer else "0")
+    assert captured == [
+        ("m1", expected_m1),
+        ("m2", external),
+        ("m3", "0"),
+        ("m4", external),
+    ]
+
+
+@pytest.mark.parametrize(
+    "store_mode",
+    ["legacy-no-getters", "partial-getters", "raising-getter", "full-stage2b"],
+)
+def test_gds_peer_direct_read_metrics_and_prometheus(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    store_mode: str,
+) -> None:
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    _install_fake_mooncake(monkeypatch, SharedDRAMCluster(), tmp_path)
+    cfg, kv_cfg, _ = _build_standard_setup("gds-peer-metrics")
+    cfg.kv_transfer_config.kv_connector_extra_config.update(
+        enable_gds=True, ssd_offload_path=str(tmp_path)
+    )
+    connector = IluMooncakeStoreConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    try:
+        worker = connector.connector_worker
+        assert worker is not None and worker._gds_enabled
+        counters = {
+            "batches": 3,
+            "keys": 12,
+            "bytes": 65536,
+            "fallbacks": 2,
+        }
+        if store_mode == "partial-getters":
+            monkeypatch.setattr(
+                worker.store,
+                "get_peer_gds_direct_read_batches",
+                lambda: counters["batches"],
+                raising=False,
+            )
+            monkeypatch.setattr(
+                worker.store,
+                "get_peer_gds_direct_read_bytes",
+                lambda: counters["bytes"],
+                raising=False,
+            )
+        elif store_mode == "raising-getter":
+            monkeypatch.setattr(
+                worker.store,
+                "get_peer_gds_direct_read_batches",
+                lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+                raising=False,
+            )
+            monkeypatch.setattr(
+                worker.store,
+                "get_peer_gds_direct_read_fallbacks",
+                lambda: counters["fallbacks"],
+                raising=False,
+            )
+        elif store_mode == "full-stage2b":
+            for suffix in ("batches", "keys", "bytes", "fallbacks"):
+                monkeypatch.setattr(
+                    worker.store,
+                    f"get_peer_gds_direct_read_{suffix}",
+                    lambda s=suffix: counters[s],
+                    raising=False,
+                )
+
+        with caplog.at_level(logging.DEBUG):
+            stats = connector.get_kv_connector_stats()
+
+        if store_mode == "legacy-no-getters":
+            assert stats is None
+            return
+
+        assert stats is not None
+        reduced = stats.reduce()
+        if store_mode == "partial-getters":
+            assert reduced == {
+                "gds_peer_direct_read_total_calls": 3,
+                "gds_peer_direct_read_total_bytes": 65536,
+            }
+            assert "gds_peer_direct_read_total_keys" not in reduced
+            assert "gds_peer_direct_read_avg_ms" not in reduced
+        elif store_mode == "raising-getter":
+            assert reduced == {"gds_peer_direct_read_fallback_total_calls": 2}
+        else:
+            assert reduced == {
+                "gds_peer_direct_read_total_calls": 3,
+                "gds_peer_direct_read_total_keys": 12,
+                "gds_peer_direct_read_total_bytes": 65536,
+                "gds_peer_direct_read_fallback_total_calls": 2,
+            }
+            assert "gds_peer_direct_read_avg_ms" not in reduced
+            assert any(
+                "Mooncake GDS peer direct read delta" in rec.getMessage()
+                for rec in caplog.records
+            )
+
+            # Prometheus observation increments calls/keys/bytes without latency samples.
+            registry = CollectorRegistry()
+            prom = IluMooncakeStoreConnector.build_prom_metrics(
+                _make_vllm_cfg("gds-peer-prom"),
+                {
+                    metric: partial(metric, registry=registry)
+                    for metric in (Counter, Gauge, Histogram)
+                },
+                [],
+                {0: []},
+            )
+            prom.observe(stats.data)
+            read_labels = {"operation": "gds_peer_direct_read", "status": "ok"}
+            fb_labels = {"operation": "gds_peer_direct_read_fallback", "status": "ok"}
+            assert (
+                registry.get_sample_value(
+                    "vllm:mooncake_store_operation_total", read_labels
+                )
+                == 3
+            )
+            assert (
+                registry.get_sample_value(
+                    "vllm:mooncake_store_operation_keys_total", read_labels
+                )
+                == 12
+            )
+            assert (
+                registry.get_sample_value(
+                    "vllm:mooncake_store_operation_bytes_total", read_labels
+                )
+                == 65536
+            )
+            assert (
+                registry.get_sample_value(
+                    "vllm:mooncake_store_operation_time_seconds_count", read_labels
+                )
+                is None
+            )
+            assert (
+                registry.get_sample_value(
+                    "vllm:mooncake_store_operation_total", fb_labels
+                )
+                == 2
+            )
+
+            # No delta -> None; monotonic increment + non-monotonic regression ignored.
+            assert connector.get_kv_connector_stats() is None
+            counters.update(batches=5, keys=10, bytes=131072, fallbacks=2)
+            stats2 = connector.get_kv_connector_stats()
+            assert stats2 is not None
+            assert stats2.reduce() == {
+                "gds_peer_direct_read_total_calls": 2,
+                "gds_peer_direct_read_total_bytes": 65536,
+            }
+            assert connector.get_kv_connector_stats() is None
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("setup_outcome", ["ok", "nonzero", "exception"])
+def test_setup_ilu_mooncake_store_isolates_all_offload_env_across_sequential_loads(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    setup_outcome: str,
+) -> None:
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    _clear_offload_env()
+
+    captured: list[dict[str, str | None]] = []
+
+    class _Store:
+        def __init__(self, outcome: str) -> None:
+            self.outcome = outcome
+
+        def setup(
+            self,
+            *args: Any,
+            enable_ssd_offload: bool = False,
+            ssd_offload_path: str = "",
+            **kwargs: Any,
+        ) -> int:
+            assert enable_ssd_offload is True
+            assert ssd_offload_path == str(tmp_path)
+            captured.append(
+                {
+                    key: os.getenv(key)
+                    for key in (
+                        "MOONCAKE_GDS_ENABLE",
+                        "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                        "MOONCAKE_GDS_WRITE_THROUGH",
+                        "MOONCAKE_GDS_ARENA_BYTES",
+                        "MOONCAKE_GDS_FSYNC_POLICY",
+                        "MOONCAKE_GDS_STRICT_DIRECT",
+                        "MOONCAKE_GDS_REQUIRE_AVAILABLE",
+                    )
+                }
+            )
+            if self.outcome == "exception":
+                raise RuntimeError("injected setup failure")
+            return -1 if self.outcome == "nonzero" else 0
+
+    first_cfg = IluMooncakeStoreConfig.load(
+        {
+            "master_server_address": "127.0.0.1:50051",
+            "enable_gds": True,
+            "gds_write_through": True,
+            "gds_arena_bytes": "128MiB",
+            "gds_fsync_policy": "batch",
+            "ssd_offload_path": str(tmp_path),
+            "global_segment_size": "64MiB",
+        },
+        ignore_env_path=True,
+    )
+    assert first_cfg.enable_gds is True
+    assert first_cfg.gds_write_through is True
+    assert first_cfg.gds_arena_bytes == 128 * 1024 * 1024
+    # Pre-set a conflicting host env var after load() to verify setup() both
+    # overrides it for Mooncake and restores the prior value in finally.
+    monkeypatch.setenv("MOONCAKE_GDS_FSYNC_POLICY", "periodic")
+
+    if setup_outcome == "ok":
+        setup_ilu_mooncake_store(_Store("ok"), first_cfg, "localhost")
+    else:
+        with pytest.raises(RuntimeError):
+            setup_ilu_mooncake_store(_Store(setup_outcome), first_cfg, "localhost")
+
+    assert captured == [
+        {
+            "MOONCAKE_GDS_ENABLE": "1",
+            "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "gds_arena_storage_backend",
+            "MOONCAKE_GDS_WRITE_THROUGH": "1",
+            "MOONCAKE_GDS_ARENA_BYTES": str(128 * 1024 * 1024),
+            "MOONCAKE_GDS_FSYNC_POLICY": "batch",
+            "MOONCAKE_GDS_STRICT_DIRECT": "1",
+            "MOONCAKE_GDS_REQUIRE_AVAILABLE": "0",
+        }
+    ]
+    # Every offload/GDS key written during setup must be restored to prior state.
+    for key in build_gds_env(first_cfg):
+        expected = "periodic" if key == "MOONCAKE_GDS_FSYNC_POLICY" else None
+        assert os.getenv(key) == expected
+
+    # Second load() in the same process with explicit disable must not inherit
+    # first_cfg's GDS/write-through/arena settings or fail validation.
+    second_cfg = IluMooncakeStoreConfig.load(
+        {
+            "master_server_address": "127.0.0.1:50051",
+            "enable_gds": False,
+            "enable_offload": False,
+            "global_segment_size": "64MiB",
+        },
+        ignore_env_path=True,
+    )
+    assert second_cfg.enable_gds is False
+    assert second_cfg.enable_offload is False
+    assert second_cfg.gds_write_through is False
+    assert second_cfg.gds_arena_bytes == 0
+
+    # Host-only offload load() + setup() must also leave process env clean.
+    third_cfg = IluMooncakeStoreConfig.load(
+        {
+            "master_server_address": "127.0.0.1:50051",
+            "enable_gds": False,
+            "enable_offload": True,
+            "ssd_offload_path": str(tmp_path),
+            "global_segment_size": "64MiB",
+        },
+        ignore_env_path=True,
+    )
+    assert third_cfg.enable_gds is False
+    assert third_cfg.enable_offload is True
+    setup_ilu_mooncake_store(_Store("ok"), third_cfg, "localhost")
+    for key in build_gds_env(first_cfg):
+        expected = "periodic" if key == "MOONCAKE_GDS_FSYNC_POLICY" else None
+        assert os.getenv(key) == expected

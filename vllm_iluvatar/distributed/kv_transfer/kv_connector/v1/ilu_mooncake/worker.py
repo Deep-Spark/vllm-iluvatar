@@ -94,7 +94,12 @@ from .layout import (
     resolve_store_tp_size,
 )
 from .lookup_rpc import LookupKeyClient, LookupKeyServer
-from .metrics import GDS_OFFLOAD_RPC_FALLBACK, MooncakeStoreConnectorStats
+from .metrics import (
+    GDS_OFFLOAD_RPC_FALLBACK,
+    GDS_PEER_DIRECT_READ,
+    GDS_PEER_DIRECT_READ_FALLBACK,
+    MooncakeStoreConnectorStats,
+)
 from .mla_tp_load import (
     FAILED,
     FATAL,
@@ -1707,6 +1712,20 @@ class IluMooncakeStoreWorker:
             self.kv_connector_stats = MooncakeStoreConnectorStats()
             return stats
 
+    def _read_monotonic_store_counter(self, getter: str, state_key: str) -> int:
+        read_count = getattr(self.store, getter, None)
+        if not callable(read_count):
+            return 0
+        try:
+            count = int(read_count())
+        except Exception:
+            return 0
+        delta = count - self._last_offload_read_counts.get(state_key, 0)
+        if delta <= 0:
+            return 0
+        self._last_offload_read_counts[state_key] = count
+        return delta
+
     def _record_offload_read_call_counts(self) -> None:
         for getter, operation in (
             ("get_offload_rpc_read_count", GDS_OFFLOAD_RPC_FALLBACK),
@@ -1716,14 +1735,7 @@ class IluMooncakeStoreWorker:
                 "gds_offload_local_default_restore",
             ),
         ):
-            read_count = getattr(self.store, getter, None)
-            if not callable(read_count):
-                continue
-            try:
-                count = int(read_count())
-            except Exception:
-                continue
-            delta = count - self._last_offload_read_counts.get(operation, 0)
+            delta = self._read_monotonic_store_counter(getter, operation)
             if delta <= 0:
                 continue
             if operation == GDS_OFFLOAD_RPC_FALLBACK:
@@ -1731,7 +1743,46 @@ class IluMooncakeStoreWorker:
                 self.kv_connector_stats.record_operation(operation, 0.0, delta)
             else:
                 self.kv_connector_stats.record_call_count(operation, delta)
-            self._last_offload_read_counts[operation] = count
+        self._record_gds_peer_direct_read_counts()
+
+    def _record_gds_peer_direct_read_counts(self) -> None:
+        batches = self._read_monotonic_store_counter(
+            "get_peer_gds_direct_read_batches",
+            f"{GDS_PEER_DIRECT_READ}.batches",
+        )
+        keys = self._read_monotonic_store_counter(
+            "get_peer_gds_direct_read_keys",
+            f"{GDS_PEER_DIRECT_READ}.keys",
+        )
+        nbytes = self._read_monotonic_store_counter(
+            "get_peer_gds_direct_read_bytes",
+            f"{GDS_PEER_DIRECT_READ}.bytes",
+        )
+        fallbacks = self._read_monotonic_store_counter(
+            "get_peer_gds_direct_read_fallbacks",
+            GDS_PEER_DIRECT_READ_FALLBACK,
+        )
+        if batches or keys or nbytes:
+            self.kv_connector_stats.record_transfer_counters(
+                GDS_PEER_DIRECT_READ,
+                num_calls=batches,
+                num_keys=keys,
+                num_bytes=nbytes,
+            )
+        if fallbacks:
+            self.kv_connector_stats.record_call_count(
+                GDS_PEER_DIRECT_READ_FALLBACK, fallbacks
+            )
+        if batches or keys or nbytes or fallbacks:
+            logger.debug(
+                "Mooncake GDS peer direct read delta (rank=%d): "
+                "batches=%d keys=%d bytes=%d fallbacks=%d",
+                self.rank,
+                batches,
+                keys,
+                nbytes,
+                fallbacks,
+            )
 
     def handle_preemptions(self, meta: MooncakeStoreConnectorMetadata) -> None:
         if self._capacity_only or not self.can_put or self.kv_send_thread is None:

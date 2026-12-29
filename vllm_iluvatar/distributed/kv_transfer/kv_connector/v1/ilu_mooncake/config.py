@@ -28,6 +28,7 @@ DEFAULT_TENANT_ID = "default"
 MOONCAKE_SLAB_SIZE_BYTES = 16 * 1024 * 1024  # 16 MiB (facebook::cachelib::Slab::kSize)
 GDS_PAGE_SIZE_BYTES = 4096
 GDS_READ_COALESCE_GAP_ENV = "MOONCAKE_GDS_READ_COALESCE_GAP_BYTES"
+GDS_PEER_DIRECT_READ_ENV = "MOONCAKE_GDS_PEER_DIRECT_READ"
 GDS_ARENA_STORAGE_BACKEND = "gds_arena_storage_backend"
 GDS_MIN_EXPLICIT_ARENA_BYTES = 4 * 1024 * 1024  # 4 MiB
 GDS_LARGE_ARENA_THRESHOLD_BYTES = 64 * 1024 * 1024  # 64 MiB
@@ -296,8 +297,8 @@ class IluMooncakeStoreConfig:
     ``MOONCAKE_GDS_REQUIRE_AVAILABLE``, ``MOONCAKE_GDS_WRITE_THROUGH``,
     ``MOONCAKE_GDS_READ_WORKERS``, ``MOONCAKE_GDS_WRITE_WORKERS``,
     ``MOONCAKE_GDS_FSYNC_POLICY``, ``MOONCAKE_GDS_BANDWIDTH_LIMIT_MIBPS``,
-    ``MOONCAKE_GDS_READ_COALESCE_GAP_BYTES``, and
-    ``MOONCAKE_MLA_TP_ALLGATHER_LOAD``.
+    ``MOONCAKE_GDS_READ_COALESCE_GAP_BYTES``, ``MOONCAKE_GDS_PEER_DIRECT_READ``,
+    and ``MOONCAKE_MLA_TP_ALLGATHER_LOAD``.
     ``enable_gds=True`` requires ``enable_offload=True`` and an embedded rank
     segment; for host-only offload on the GDS arena backend set
     ``enable_offload=True``, ``enable_gds=False``, and
@@ -341,6 +342,7 @@ class IluMooncakeStoreConfig:
     gds_fsync_policy: str = ""
     gds_bandwidth_limit_mibps: int = 0
     gds_read_coalesce_gap_bytes: int | None = None
+    gds_peer_direct_read: bool | None = None
     mla_tp_allgather_load: bool = False
 
     def __post_init__(self) -> None:
@@ -422,6 +424,13 @@ class IluMooncakeStoreConfig:
             raise ValueError(
                 f"gds_read_coalesce_gap_bytes must be a non-negative multiple "
                 f"of {GDS_PAGE_SIZE_BYTES}, got {self.gds_read_coalesce_gap_bytes}"
+            )
+        if self.gds_peer_direct_read is not None and not isinstance(
+            self.gds_peer_direct_read, bool
+        ):
+            raise ValueError(
+                "gds_peer_direct_read must be a boolean or None, "
+                f"got {self.gds_peer_direct_read!r}"
             )
         if self.gds_write_workers != 0 and not (
             1 <= self.gds_write_workers <= GDS_MAX_WRITE_WORKERS
@@ -566,7 +575,7 @@ class IluMooncakeStoreConfig:
                         // GDS_PAGE_SIZE_BYTES
                         * GDS_PAGE_SIZE_BYTES
                     )
-                    if min_weighted >= GDS_PAGE_SIZE_BYTES:
+                    if min_weighted >= GDS_MIN_EXPLICIT_ARENA_BYTES:
                         resolved = (
                             int(pool_gds_bytes * (rank_weight / total_weight))
                             // GDS_PAGE_SIZE_BYTES
@@ -641,6 +650,13 @@ class IluMooncakeStoreConfig:
         ):
             raise ValueError("gds_read_coalesce_gap_bytes must be an integer byte size")
 
+        peer_direct_raw = raw.get("gds_peer_direct_read")
+        if isinstance(peer_direct_raw, str) and not peer_direct_raw.strip():
+            raise ValueError("gds_peer_direct_read cannot be an empty string")
+        peer_direct_read = (
+            None if peer_direct_raw is None else parse_bool(peer_direct_raw)
+        )
+
         return cls(
             metadata_server=str(
                 raw.get("metadata_server") or DEFAULT_METADATA_SERVER
@@ -693,6 +709,7 @@ class IluMooncakeStoreConfig:
                     coalesce_gap, field_name="gds_read_coalesce_gap_bytes"
                 )
             ),
+            gds_peer_direct_read=peer_direct_read,
             mla_tp_allgather_load=parse_bool(
                 raw.get("mla_tp_allgather_load", False), default=False
             ),
@@ -770,6 +787,7 @@ class IluMooncakeStoreConfig:
             "gds_fsync_policy",
             "gds_bandwidth_limit_mibps",
             "gds_read_coalesce_gap_bytes",
+            "gds_peer_direct_read",
             "mla_tp_allgather_load",
         ):
             if key in extra and extra[key] is not None:
@@ -815,6 +833,7 @@ class IluMooncakeStoreConfig:
             ("MOONCAKE_GDS_STRICT_DIRECT", "gds_strict_direct"),
             ("MOONCAKE_GDS_REQUIRE_AVAILABLE", "gds_require_available"),
             ("MOONCAKE_GDS_WRITE_THROUGH", "gds_write_through"),
+            (GDS_PEER_DIRECT_READ_ENV, "gds_peer_direct_read"),
             ("MOONCAKE_MLA_TP_ALLGATHER_LOAD", "mla_tp_allgather_load"),
         ):
             env_val = os.getenv(env_key)
@@ -904,6 +923,8 @@ def build_gds_env(
         )
     if config.gds_read_coalesce_gap_bytes is not None:
         env_map[GDS_READ_COALESCE_GAP_ENV] = str(config.gds_read_coalesce_gap_bytes)
+    if config.gds_peer_direct_read is not None:
+        env_map[GDS_PEER_DIRECT_READ_ENV] = "1" if config.gds_peer_direct_read else "0"
     return env_map
 
 
@@ -916,6 +937,7 @@ def build_offload_env(
     env_map: dict[str, str] = {
         "MOONCAKE_GDS_ENABLE": "0",
         "MOONCAKE_GDS_WRITE_THROUGH": "0",
+        GDS_PEER_DIRECT_READ_ENV: "0",
     }
     descriptor = config.offload_storage_backend_descriptor
     if descriptor:
@@ -977,7 +999,7 @@ def setup_ilu_mooncake_store(
     )
 
     setup_kwargs: dict[str, Any] = {}
-    gap_override = None
+    scoped_overrides: dict[str, str] = {}
     if config.tenant_id != DEFAULT_TENANT_ID and _store_setup_accepts_kwarg(
         store, "tenant_id"
     ):
@@ -998,14 +1020,13 @@ def setup_ilu_mooncake_store(
             if config.enable_gds
             else build_offload_env(config, rank_arena_bytes=rank_gds_arena_bytes)
         )
-        gap_override = offload_env.pop(GDS_READ_COALESCE_GAP_ENV, None)
-        os.environ.update(offload_env)
+        scoped_overrides.update(offload_env)
 
-    # Mooncake snapshots the gap during setup. Keep a connector override from
-    # becoming a process environment override for the next connector.
-    previous_gap = os.getenv(GDS_READ_COALESCE_GAP_ENV)
-    if gap_override is not None:
-        os.environ[GDS_READ_COALESCE_GAP_ENV] = gap_override
+    # Mooncake snapshots offload/GDS env vars during setup. Snapshot every
+    # override before mutating os.environ and restore it in finally so one
+    # connector cannot leak process env into subsequent load() or setup() calls.
+    previous_scoped = {key: os.getenv(key) for key in scoped_overrides}
+    os.environ.update(scoped_overrides)
     try:
         ret = store.setup(
             local_hostname,
@@ -1018,11 +1039,11 @@ def setup_ilu_mooncake_store(
             **setup_kwargs,
         )
     finally:
-        if gap_override is not None:
-            if previous_gap is None:
-                os.environ.pop(GDS_READ_COALESCE_GAP_ENV, None)
+        for key, prev in previous_scoped.items():
+            if prev is None:
+                os.environ.pop(key, None)
             else:
-                os.environ[GDS_READ_COALESCE_GAP_ENV] = previous_gap
+                os.environ[key] = prev
     if ret != 0:
         raise RuntimeError(
             f"Initialize MooncakeDistributedStore failed (ret={ret}, "

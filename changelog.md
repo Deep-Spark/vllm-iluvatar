@@ -14,6 +14,10 @@
 
 ### Added
 
+- `IluMooncakeStoreConnector` 新增可选 `gds_peer_direct_read` 配置（透传
+  `MOONCAKE_GDS_PEER_DIRECT_READ`，未显式配置时不覆盖默认行为，并在 M1–M3
+  环境隔离中自动清理恢复），并在 Worker 侧通过 `getattr` 向后兼容探测
+  `get_peer_gds_direct_read_{batches,keys,bytes,fallbacks}` 上报统计指标与调试日志。
 - Mooncake Store 的 `lookup_exists` 和 `load_get` 日志增加 nearest-rank P50 和累计耗时。
   GDS 指标按 Mooncake 后端计数拆分远端 RPC、本地 pinned restore 和默认 host restore，
   `*_total_calls` 表示调用或批次数。远端 RPC 历史字段沿用原口径。

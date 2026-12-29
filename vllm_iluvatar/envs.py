@@ -608,6 +608,7 @@ if TYPE_CHECKING:
     VLLM_ILU_DETERMINISTIC_AR: bool = False
     VLLM_ILU_FP32_ROUTER_GATE: bool = False
     VLLM_ILU_GLM_DECODE_MOE_MODE1: bool = True
+    VLLM_ILU_MOE_SPLIT_GEMV_TILES: bool = False
     VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN: bool = True
     VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND: bool = True
     # GLM-Loop & spec-decode fusion knobs.
@@ -1369,6 +1370,8 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_DETERMINISTIC_AR": _bool_reader("VLLM_ILU_DETERMINISTIC_AR", "0"),
     "VLLM_ILU_FP32_ROUTER_GATE": _bool_reader("VLLM_ILU_FP32_ROUTER_GATE", "0"),
     "VLLM_ILU_GLM_DECODE_MOE_MODE1": _bool_reader("VLLM_ILU_GLM_DECODE_MOE_MODE1", "1"),
+    # Opt-in until locked ixformer caps split_gemv_tiles slot expansion.
+    "VLLM_ILU_MOE_SPLIT_GEMV_TILES": _bool_reader("VLLM_ILU_MOE_SPLIT_GEMV_TILES", "0"),
     "VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN": _bool_reader(
         "VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN", "1"
     ),

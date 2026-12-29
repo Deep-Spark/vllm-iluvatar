@@ -299,12 +299,17 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         routed_packed = tag == ROUTED_PACKED_TAG or isinstance(
             tag, PackedSharedResidual
         )
+        from vllm_iluvatar import envs
+
         mode = self._decode_mode(topk_ids.numel(), self.hidden, topk_ids.shape[-1])
         # Both projections consume the same layout. Only paired GEMV can
         # handle multiple independent row ranges for the same expert.
+        # Keep split_gemv_tiles opt-in until locked ixformer bounds expanded
+        # slot counts in group_layout.cuh without adding a host sync.
         layout_options = {}
         if (
-            mode == 1
+            envs.VLLM_ILU_MOE_SPLIT_GEMV_TILES
+            and mode == 1
             and w13_gemm_mode in (None, 1)
             and layout is not None
             and layout.shape[1] == 3

@@ -181,8 +181,10 @@
 - `VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2` 默认开启；`opt_nixl` 与 push/pull 共用
   `is_dsv41_config` + 同一套 gate：显式 `0` 可关掉。P/D 两侧需同时升级或同时设置。
 - **(迁移)** Mooncake 和运行时索引缓存通过 `indexer_kv_dtype_for_config()`
-  按模型架构选择精度。GLM DSA 仅支持 `bf16`（默认）和 `fp8`，可通过
-  `VLLM_ILU_INDEXER_KV_DTYPE` 设置，与 `--kv-cache-dtype` 独立。
+  按模型与目标架构选择精度。GLM DSA 通过 `VLLM_ILU_INDEXER_KV_DTYPE`
+  解析索引精度，与 `--kv-cache-dtype` 独立，未设置默认 `bf16`：`ivcore30`
+  支持 `bf16`/`fp8`（拒绝 `int8`）；`ivcore11` 支持 `bf16`/`int8`（显式
+  传入 `fp8` 自动回退为 `bf16`），详细支持范围与算子条件见[支持模型](docs/models/supported_models.md)。
   Mooncake 缓存键现在使用 GLM DSA 的实际索引精度。即使沿用默认配置，
   升级后也可能无法命中旧缓存，需要重新预热。预填充和解码端须使用相同的索引精度。
   GLM5Next 沿用专用解析规则。V4.1/DS4 仍优先使用专用设置，

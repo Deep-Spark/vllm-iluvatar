@@ -822,19 +822,22 @@ def test_routed_fp8_inverse_matches_gather(rows):
 
 @pytest.mark.parametrize("packed", [True, False])
 @pytest.mark.parametrize(
-    "mode,first,columns,supported,expect",
+    "enabled,mode,first,columns,supported,expect",
     [
-        (1, None, 3, True, True),
-        (1, 1, 3, True, True),
-        (1, None, 3, False, False),
-        (1, 0, 3, True, False),
-        (None, 1, 3, True, False),
-        (1, None, 2, True, False),
+        (False, 1, None, 3, True, False),
+        (False, 1, 1, 3, True, False),
+        (True, 1, None, 3, True, True),
+        (True, 1, 1, 3, True, True),
+        (True, 1, None, 3, False, False),
+        (True, 1, 0, 3, True, False),
+        (True, None, 1, 3, True, False),
+        (True, 1, None, 2, True, False),
     ],
 )
 def test_split_requires_paired_gemv_and_layout_support(
     monkeypatch,
     packed,
+    enabled,
     mode,
     first,
     columns,
@@ -845,9 +848,12 @@ def test_split_requires_paired_gemv_and_layout_support(
 
     import torch
 
+    from vllm_iluvatar import envs as ilu_envs
     from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
         ilu_ixmm_fp4fp8 as mod,
     )
+
+    monkeypatch.setattr(ilu_envs, "VLLM_ILU_MOE_SPLIT_GEMV_TILES", enabled)
 
     class Routed(Exception):
         pass
@@ -893,3 +899,10 @@ def test_split_requires_paired_gemv_and_layout_support(
             if packed
             else None,
         )
+
+
+def test_split_gemv_tiles_defaults_off(monkeypatch):
+    from vllm_iluvatar import envs as ilu_envs
+
+    monkeypatch.delenv("VLLM_ILU_MOE_SPLIT_GEMV_TILES", raising=False)
+    assert ilu_envs.VLLM_ILU_MOE_SPLIT_GEMV_TILES is False

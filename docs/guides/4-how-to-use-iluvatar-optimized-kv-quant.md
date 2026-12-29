@@ -117,17 +117,29 @@ Full Attention 的 INT8 KV Cache 量化在使用时有以下约束，将在后�
 
 ### 3.2 GLM DSA 的索引缓存
 
-`GlmMoeDsaForCausalLM` 和 `IluGlmMoeDsaForCausalLM` 的索引缓存通过
-`VLLM_ILU_INDEXER_KV_DTYPE` 选择精度，只支持 `bf16`（默认）和 `fp8`，
-独立于 `--kv-cache-dtype`。该环境变量也会影响其他模型，请按服务设置。
+`GlmMoeDsaForCausalLM`、`IluGlmMoeDsaForCausalLM` 和
+`IluGlmMoeDsaFp8ForCausalLM` 的索引缓存通过 `VLLM_ILU_INDEXER_KV_DTYPE`
+按目标架构解析精度，独立于 `--kv-cache-dtype`。该环境变量也会影响其他模型，
+请按服务设置。
 
-FP8 索引要求 ivcore30、32 或 64 个索引头、每头 128 维，并且 ixformer
-提供原生 `hy4_indexer_k_fp8_insert`。每个 token 占 132 字节，页内先存
-每行 128 字节的 K，再集中存放每行的 FP32 缩放值。FP8 模式会自动跳过
-只写 BF16 的索引准备融合。条件不满足时初始化会报错。
+- **精度解析与回退**：未设置时两端默认 `bf16`。`ivcore30` 支持 `bf16`
+  和 `fp8`，传入 `int8` 时报错；`ivcore11` 支持 `bf16` 和 `int8`，传入
+  `fp8` 时自动回退为 `bf16`（避免共享 `ivcore30` 配置破坏 `ivcore11`
+  初始化）；其他非法取值在解析阶段报错。
+- **算子与形状校验**：
+  - `ivcore30` 解析为 `fp8` 且满足 `head_dim=128`、`rope_dim=64` 时，
+    初始化会进一步校验索引头数为 32 或 64 以及 `ixformer` 原生算子
+    （`fused_indexer_q_rope_quant`、`hy4_indexer_k_norm_rope_fp8_insert`、
+    `hy4_indexer_k_fp8_insert`），不满足时初始化报错。每个 token 占 132
+    字节，页内先存每行 128 字节的 K，再集中存放每行的 FP32 缩放值。
+  - `ivcore11` 解析为 `int8` 时，启用 132 字节页分组 INT8 索引并校验
+    `PCP=1`、`DCP=1`、`head_dim=128`、`rope_dim=64` 及对应 `ixformer`
+    算子，不满足时初始化报错。
+  - `fp8` 与 `int8` 模式均会自动跳过仅写 `bf16` 的索引准备融合。详细
+    架构支持、异构 PD 配置与回退说明见[支持模型](../models/supported_models.md)。
 
 切换精度时，预填充和解码服务须使用相同设置并重启。若使用 Mooncake，
-两种布局对应不同的缓存命名空间。回退时设置 `VLLM_ILU_INDEXER_KV_DTYPE=bf16`。
+不同索引精度对应不同的缓存命名空间。回退时设置 `VLLM_ILU_INDEXER_KV_DTYPE=bf16`。
 
 ### 3.3 GLM DSA 的预填充 Q 打包
 

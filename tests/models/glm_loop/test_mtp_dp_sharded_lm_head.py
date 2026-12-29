@@ -989,3 +989,114 @@ def test_multimodal_post_weight_reload_forwards_and_deduplicates_checkpoint_refr
 
     assert seen_vals == [4.0, 7.0, 9.0, 11.0]
     assert proxy.weight.data_ptr() == orig_ptr
+
+
+def test_independent_draft_weight_update_refreshes_fp8_proxy_inplace_and_invalidates_on_layout_change(
+    monkeypatch,
+):
+    """Independent draft reload (checkpoint or kernel copy_ + finish_weight_update) refreshes
+    same-layout FP8 proxies in place (preserving data_ptr for CUDA graphs) and invalidates on
+    shape/layout change."""
+    from vllm_iluvatar.models.glm_loop import mtp as mtp_mod
+
+    class _FakeHead(torch.nn.Module):
+        def __init__(self, vocab: int, hidden: int, init_val: float):
+            super().__init__()
+            self.tp_size = 1
+            self.weight = torch.nn.Parameter(
+                torch.full((vocab, hidden), init_val, dtype=torch.bfloat16),
+                requires_grad=False,
+            )
+
+    seen_vals: list[float] = []
+
+    class _RecordingShardedProxy:
+        def __init__(self, head: _FakeHead):
+            self.is_dp_sharded = True
+            self.dp_size = 2
+            self.dp_rank = 0
+            self.tp_size = 1
+            self.vocab_start = 0
+            self.vocab_end = head.weight.shape[0] // 2
+            self.output_size_per_partition = head.weight.shape[0] // 2
+            self.input_size_per_partition = head.weight.shape[1]
+            self.weight = head.weight.detach()[: self.vocab_end].clone()
+            self.weight_scale = torch.ones(self.vocab_end, dtype=torch.float32)
+
+        is_compatible_with_head = mtp_mod._Fp8DraftLMHeadProxy.is_compatible_with_head
+
+        def refresh_from_head(self, head: _FakeHead) -> None:
+            with torch.no_grad():
+                self.weight.copy_(
+                    head.weight.detach()[self.vocab_start : self.vocab_end]
+                )
+                self.weight_scale.fill_(float(head.weight[0, 0]))
+            seen_vals.append(float(self.weight[0, 0]))
+
+    def _fake_load_decoder_weights(model, weights, _num_experts):
+        loaded = set()
+        for name, tensor in weights:
+            if name.endswith(".shared_head.head.weight"):
+                layer_key = name.split(".")[2]
+                with torch.no_grad():
+                    model.model.layers[layer_key].shared_head.head.weight.copy_(tensor)
+                loaded.add(name)
+        return loaded
+
+    monkeypatch.setattr(mtp_mod, "load_decoder_weights", _fake_load_decoder_weights)
+
+    head = _FakeHead(256, 64, init_val=11.0)
+    layer = torch.nn.Module()
+    layer.shared_head = SimpleNamespace(head=head)
+    proxy = _RecordingShardedProxy(head)
+    orig_w_ptr = proxy.weight.data_ptr()
+    orig_s_ptr = proxy.weight_scale.data_ptr()
+    layer._fp8_head_proxy = proxy
+
+    draft = object.__new__(GlmLoopMTPModel)
+    torch.nn.Module.__init__(draft)
+    draft.model = SimpleNamespace(layers={"0": layer})
+    draft.config = SimpleNamespace(n_routed_experts=1)
+    draft.supports_dp_sharded_top_tokens = True
+
+    # 1) Independent draft checkpoint update via lm_head.weight + finish_weight_update hook.
+    draft.load_weights(
+        [("lm_head.weight", torch.full((256, 64), 13.0, dtype=torch.bfloat16))]
+    )
+    draft._ilu_post_weight_reload()
+    assert layer._fp8_head_proxy is proxy
+    assert proxy.weight.data_ptr() == orig_w_ptr
+    assert proxy.weight_scale.data_ptr() == orig_s_ptr
+    assert float(proxy.weight[0, 0]) == 13.0
+    assert float(proxy.weight_scale[0]) == 13.0
+
+    # 2) Independent draft checkpoint update via per-layer shared_head.head.weight + hook.
+    draft.load_weights(
+        [
+            (
+                "model.layers.0.shared_head.head.weight",
+                torch.full((256, 64), 17.0, dtype=torch.bfloat16),
+            )
+        ]
+    )
+    draft._ilu_post_weight_reload()
+    assert layer._fp8_head_proxy is proxy
+    assert proxy.weight.data_ptr() == orig_w_ptr
+    assert float(proxy.weight[0, 0]) == 17.0
+
+    # 3) Independent draft kernel-format copy_() in inference_mode + finish_weight_update hook.
+    with torch.inference_mode():
+        head.weight.copy_(torch.full((256, 64), 19.0, dtype=torch.bfloat16))
+    draft._ilu_post_weight_reload()
+    assert layer._fp8_head_proxy is proxy
+    assert proxy.weight.data_ptr() == orig_w_ptr
+    assert float(proxy.weight[0, 0]) == 19.0
+    assert seen_vals == [13.0, 17.0, 19.0]
+
+    # 4) Layout change invalidates the cached proxy and disables sharded top-token flag.
+    head.weight = torch.nn.Parameter(
+        torch.full((512, 64), 23.0, dtype=torch.bfloat16), requires_grad=False
+    )
+    draft._ilu_post_weight_reload()
+    assert layer._fp8_head_proxy is None
+    assert draft.supports_dp_sharded_top_tokens is False

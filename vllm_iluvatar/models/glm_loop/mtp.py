@@ -191,6 +191,25 @@ class _Fp8DraftLMHeadProxy:
                 dummy_keys.unsqueeze(0).expand(self.dp_size, -1).contiguous()
             )
 
+    def is_compatible_with_head(self, head) -> bool:
+        """True when ``head.weight`` matches this proxy's sharded/replicated layout."""
+        weight = getattr(head, "weight", None)
+        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+            return False
+        full_vocab, hidden = weight.shape
+        if (
+            hidden != self.input_size_per_partition
+            or weight.device != self.weight.device
+            or getattr(head, "tp_size", 1) != self.tp_size
+        ):
+            return False
+        if self.is_dp_sharded:
+            bounds = _compute_aligned_vocab_shard(
+                full_vocab, self.dp_size, self.dp_rank
+            )
+            return bounds == (self.vocab_start, self.vocab_end)
+        return full_vocab == self.output_size_per_partition
+
     def refresh_from_head(self, head) -> None:
         """Re-quantize ``head.weight`` into existing FP8 buffers in place."""
         weight_src = (
@@ -974,10 +993,86 @@ class GlmLoopMTPModel(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEModel):
         for layer_key in loaded_heads:
             if layer_key in self.model.layers:
                 layer = self.model.layers[layer_key]
-                if hasattr(layer, "_fp8_head_proxy"):
-                    layer._fp8_head_proxy = None
+                if self._refresh_or_invalidate_layer_fp8_proxy(layer):
+                    head = layer.shared_head.head
+                    weight = getattr(head, "weight", None)
+                    head._ilu_skip_next_post_reload = (
+                        id(weight),
+                        _weight_version(weight)
+                        if isinstance(weight, torch.Tensor)
+                        else getattr(weight, "_version", None),
+                    )
         self._loaded_lm_head_layers = loaded_heads
         return loaded
+
+    def _refresh_or_invalidate_layer_fp8_proxy(self, layer: object) -> bool:
+        """Refresh a compatible draft FP8 proxy in place, or invalidate if layout changed."""
+        proxy = getattr(layer, "_fp8_head_proxy", None)
+        if proxy is None:
+            return False
+        shared_head = getattr(layer, "shared_head", None)
+        head = getattr(shared_head, "head", None)
+        refresh_fn = getattr(proxy, "refresh_from_head", None)
+        if head is None or not callable(refresh_fn):
+            layer._fp8_head_proxy = None
+            self.supports_dp_sharded_top_tokens = False
+            return False
+        compat_fn = getattr(proxy, "is_compatible_with_head", None)
+        if callable(compat_fn):
+            compatible = bool(compat_fn(head))
+        else:
+            weight = getattr(head, "weight", None)
+            if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+                compatible = False
+            elif getattr(proxy, "is_dp_sharded", False):
+                expected_in = getattr(proxy, "input_size_per_partition", None)
+                compatible = expected_in is None or weight.shape[1] == expected_in
+            else:
+                expected_out = getattr(proxy, "output_size_per_partition", None)
+                expected_in = getattr(proxy, "input_size_per_partition", None)
+                compatible = (
+                    expected_out is None or weight.shape[0] == expected_out
+                ) and (expected_in is None or weight.shape[1] == expected_in)
+        if not compatible:
+            layer._fp8_head_proxy = None
+            self.supports_dp_sharded_top_tokens = False
+            return False
+        weight = getattr(head, "weight", None)
+        head._ilu_load_generation = getattr(head, "_ilu_load_generation", 0) + 1
+        refresh_fn(head)
+        proxy._source_weight_id = id(weight)
+        proxy._source_weight_version = (
+            _weight_version(weight)
+            if isinstance(weight, torch.Tensor)
+            else getattr(weight, "_version", None)
+        )
+        proxy._source_load_generation = head._ilu_load_generation
+        _register_fp8_head_proxy(head, proxy)
+        return True
+
+    def _ilu_post_weight_reload(self) -> None:
+        """Refresh bound draft FP8 proxies after independent draft reload / finish_weight_update."""
+        for layer in self.model.layers.values():
+            if getattr(layer, "_fp8_head_proxy", None) is None:
+                continue
+            shared_head = getattr(layer, "shared_head", None)
+            head = getattr(shared_head, "head", None)
+            if head is None:
+                layer._fp8_head_proxy = None
+                self.supports_dp_sharded_top_tokens = False
+                continue
+            skip_token = getattr(head, "_ilu_skip_next_post_reload", None)
+            head._ilu_skip_next_post_reload = None
+            weight = getattr(head, "weight", None)
+            cur_token = (
+                id(weight),
+                _weight_version(weight)
+                if isinstance(weight, torch.Tensor)
+                else getattr(weight, "_version", None),
+            )
+            if skip_token is not None and skip_token == cur_token:
+                continue
+            self._refresh_or_invalidate_layer_fp8_proxy(layer)
 
 
 def register_model():

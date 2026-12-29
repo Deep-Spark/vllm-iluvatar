@@ -185,7 +185,7 @@ class DPVocabProjection:
         elif (
             use_ixf_linear
             and gathered.is_cuda
-            and not self.fp8_mtp
+            and not getattr(self, "fp8_mtp", False)
             and gathered.dtype in (torch.float16, torch.bfloat16)
         ):
             ixfops.linear(gathered, shard, output=partial)
@@ -213,7 +213,8 @@ class DPVocabController:
         per_request_bound: int = 1,
         dynamic_capacity_supported: bool = False,
     ) -> None:
-        if (dynamic_capacity_supported or projector.fp8_mtp) and (
+        fp8_mtp = getattr(projector, "fp8_mtp", False)
+        if (dynamic_capacity_supported or fp8_mtp) and (
             type(per_request_bound) is not int
             or per_request_bound < 2
             or projector.capacity % per_request_bound
@@ -222,7 +223,7 @@ class DPVocabController:
         self.projector = projector
         self.heads = (target_head,) if draft_head is None else (target_head, draft_head)
         self.expected_projections = (
-            1 if draft_head is None else (per_request_bound if projector.fp8_mtp else 2)
+            1 if draft_head is None else (per_request_bound if fp8_mtp else 2)
         )
         self.pending_target = False
         self.per_request_bound = per_request_bound
@@ -276,14 +277,16 @@ class DPVocabController:
     def project(self, hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         capacity = self._pair_capacity or self.projector.capacity
         is_draft = (
-            self.projector.fp8_mtp
+            getattr(self.projector, "fp8_mtp", False)
             and len(self.heads) > 1
             and weight is self.heads[1].weight
         )
         if self._pair_projections is not None:
             if self._pair_projections >= self.expected_projections:
                 raise RuntimeError("Unexpected extra vocabulary projection in one pair")
-            if self.projector.fp8_mtp and is_draft != (self._pair_projections > 0):
+            if getattr(self.projector, "fp8_mtp", False) and is_draft != (
+                self._pair_projections > 0
+            ):
                 raise RuntimeError("Expected target followed by MTP draft projections")
             self._pair_projections += 1
         if is_draft:
@@ -468,7 +471,9 @@ def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
     )
     fp8_mtp = (
         is_ar
-        and bool(draft.speculative_config.enforce_eager)
+        and bool(
+            getattr(getattr(draft, "speculative_config", None), "enforce_eager", False)
+        )
         and not getattr(draft, "use_local_argmax_reduction", False)
         and get_head is not None
     )
@@ -512,14 +517,14 @@ def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
         # Target-only projection: draft manages its own head (e.g. DP-sharded
         # FP8 MTP inside FULL CUDA graphs or local argmax reduction).
         if tp_size != 1:
-            raise ValueError(
-                "Target-only DP vocabulary projection requires TP1"
-            )
+            raise ValueError("Target-only DP vocabulary projection requires TP1")
         draft_head = None
     elif (
         tp_size == 1
         and draft.__class__.__name__ == "DSparkSpeculator"
-        and draft.speculative_config.enforce_eager
+        and bool(
+            getattr(getattr(draft, "speculative_config", None), "enforce_eager", False)
+        )
         and draft._draft_topk is None
     ):
         draft_head = draft.model.lm_head

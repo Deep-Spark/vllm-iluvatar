@@ -675,12 +675,15 @@ def test_install_accepts_autoregressive_speculator_subclass(monkeypatch):
             parallel_config=SimpleNamespace(distributed_executor_backend="mp"),
             model_state=SimpleNamespace(num_new_sampled_tokens_per_step=1),
             sample=lambda *a, **kw: "sampled",
+            sample_tokens=lambda *a, **kw: None,
+            execute_model_state=None,
         )
 
     runner = _make_runner()
 
     class FakeProjector:
-        def __init__(self, weight, capacity, ranks, group_size):
+        def __init__(self, weight, capacity, ranks, group_size, *, fp8_mtp=False):
+            self.fp8_mtp = fp8_mtp
             self.capacity = capacity
             self.dtype = weight.dtype
             self.shard_rows = weight.shape[0] // group_size
@@ -702,7 +705,7 @@ def test_install_accepts_autoregressive_speculator_subclass(monkeypatch):
     controller = impl.install_dp_vocab_projection(runner, group_size=4)
     assert controller.heads == (target_head,)
     assert controller.projector.use_ixf_linear_for_small_m is True
-    assert controller._expected_projections == 1
+    assert controller.expected_projections == 1
     assert controller.dynamic_capacity_supported is True
     assert not hasattr(runner.speculator, "_sample_sequential")
 

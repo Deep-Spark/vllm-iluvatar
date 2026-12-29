@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
 import time
 from collections import Counter
 from collections.abc import Sequence
@@ -25,6 +27,35 @@ from .xfer_trace import trace
 TIMED = PROF or TRACE
 
 logger = init_logger(__name__)
+
+_DRAIN_UNCONFIRMED_ATTR = "_ilu_staging_drain_unconfirmed"
+_DRAIN_UNCONFIRMED_TLS = threading.local()
+
+
+def clear_tls_staging_drain_unconfirmed() -> None:
+    """Clear any thread-local staging drain-unconfirmed marker before a task."""
+    _DRAIN_UNCONFIRMED_TLS.reason = None
+
+
+def record_tls_staging_drain_unconfirmed(reason: str) -> None:
+    """Record a thread-local drain-unconfirmed reason (preserving the first)."""
+    if getattr(_DRAIN_UNCONFIRMED_TLS, "reason", None) is None:
+        _DRAIN_UNCONFIRMED_TLS.reason = str(reason or "staging_drain_unconfirmed")
+
+
+def take_tls_staging_drain_unconfirmed() -> str | None:
+    """Return and clear any thread-local drain-unconfirmed reason."""
+    reason = getattr(_DRAIN_UNCONFIRMED_TLS, "reason", None)
+    _DRAIN_UNCONFIRMED_TLS.reason = None
+    return str(reason) if reason else None
+
+
+def _tag_drain_unconfirmed(exc: BaseException, reason: str) -> None:
+    """Attach a drain-unconfirmed marker on both ``exc`` (best-effort) and TLS."""
+    record_tls_staging_drain_unconfirmed(reason)
+    with contextlib.suppress(Exception):
+        if not getattr(exc, _DRAIN_UNCONFIRMED_ATTR, None):
+            setattr(exc, _DRAIN_UNCONFIRMED_ATTR, reason)
 
 
 @dataclass(frozen=True)
@@ -215,16 +246,40 @@ class StagingPipeline:
         layout = self.layout_for(layer_names)
         rows = self.rows[layout.group_idx]
         futures: list[Future] = []
-        for offset in range(0, len(block_ids), rows):
-            futures.append(
-                self._stage_chunk(
-                    layout,
-                    block_ids[offset : offset + rows],
-                    first_page + offset,
-                    num_valid_tokens,
-                    ready_event if offset == 0 else None,
+        try:
+            for offset in range(0, len(block_ids), rows):
+                futures.append(
+                    self._stage_chunk(
+                        layout,
+                        block_ids[offset : offset + rows],
+                        first_page + offset,
+                        num_valid_tokens,
+                        ready_event if offset == 0 else None,
+                    )
                 )
+        except BaseException as exc:
+            # Drain every already-submitted chunk Future before propagating
+            # the triggering exception so no in-flight GPU quant/D2H task
+            # outlives submit() failure or allows callers to decrement
+            # stage_active / free source KV blocks prematurely.
+            drain_reason = (
+                getattr(exc, _DRAIN_UNCONFIRMED_ATTR, None)
+                or take_tls_staging_drain_unconfirmed()
             )
+            for future in futures:
+                try:
+                    future.result()
+                except BaseException as fut_exc:
+                    if drain_reason is None:
+                        drain_reason = f"future_wait_failed:{type(fut_exc).__name__}"
+                    logger.warning(
+                        "Secondary host wire staging chunk failed while "
+                        "draining after submit error: %s",
+                        fut_exc,
+                    )
+            if drain_reason is not None:
+                _tag_drain_unconfirmed(exc, str(drain_reason))
+            raise
         return futures
 
     def _stage_chunk(
@@ -261,97 +316,138 @@ class StagingPipeline:
             self.ev_ids[g][i].synchronize()
         ids_np = self.ids_np[g][i][:num_rows]
         ids_np[:] = block_ids
-        with torch.cuda.stream(self.quant_stream):
-            source_ids = torch.empty(num_rows, dtype=torch.int64, device=device)
-            source_ids.copy_(self.ids_host[g][i][:num_rows], non_blocking=True)
-            self.ev_ids[g][i].record(self.quant_stream)
-            if TIMED:
-                elapsed = time.perf_counter() - t0
-                if PROF:
-                    prof.record("cpu.02.blockids_h2d", elapsed)
-                tr_blockids = elapsed * 1000.0
-            if counter >= SCRATCH_BUFFER_COUNT:
-                self.quant_stream.wait_event(self.ev_copy[g][i])
-            if ready_event is not None:
-                self.quant_stream.wait_event(ready_event)
-            if PROF:
-                self.prof_events["quant_start"][g][i].record(self.quant_stream)
-            if TIMED:
-                t0 = time.perf_counter()
-            scratch_rows.zero_()
-            if TIMED:
-                elapsed = time.perf_counter() - t0
-                if PROF:
-                    prof.record("cpu.04.zero_scratch", elapsed)
-                tr_zero = elapsed * 1000.0
-            for layer_name, layer_offset in zip(layout.layers, layout.layer_offsets):
-                if TIMED:
-                    t0 = time.perf_counter()
-                quantize_layer(
-                    self.plan,
-                    layer_name,
-                    self.compute_caches[layer_name],
-                    torch.as_strided(
-                        scratch,
-                        (num_rows, self.plan.page_bytes[layer_name]),
-                        (layout.unit_stride, 1),
-                        storage_offset=layer_offset,
-                    ),
-                    source_ids,
-                    first_page,
-                    num_valid_tokens,
-                    source_scales=self.compute_scales.get(layer_name),
-                )
+        quant_started = False
+        copy_started = False
+        try:
+            with torch.cuda.stream(self.quant_stream):
+                quant_started = True
+                source_ids = torch.empty(num_rows, dtype=torch.int64, device=device)
+                source_ids.copy_(self.ids_host[g][i][:num_rows], non_blocking=True)
+                self.ev_ids[g][i].record(self.quant_stream)
                 if TIMED:
                     elapsed = time.perf_counter() - t0
-                    kind = self.plan.quant_kind[layer_name]
                     if PROF:
-                        prof.record(f"cpu.05.quant.{kind}", elapsed)
-                    if TRACE:
-                        trace.emit(
-                            ("Q", seq, layer_name, kind, round(elapsed * 1000.0, 3))
-                        )
-            self.ev_quant[g][i].record(self.quant_stream)
-            if PROF:
-                self.prof_events["quant_end"][g][i].record(self.quant_stream)
+                        prof.record("cpu.02.blockids_h2d", elapsed)
+                    tr_blockids = elapsed * 1000.0
+                if counter >= SCRATCH_BUFFER_COUNT:
+                    self.quant_stream.wait_event(self.ev_copy[g][i])
+                if ready_event is not None:
+                    self.quant_stream.wait_event(ready_event)
+                if PROF:
+                    self.prof_events["quant_start"][g][i].record(self.quant_stream)
+                if TIMED:
+                    t0 = time.perf_counter()
+                scratch_rows.zero_()
+                if TIMED:
+                    elapsed = time.perf_counter() - t0
+                    if PROF:
+                        prof.record("cpu.04.zero_scratch", elapsed)
+                    tr_zero = elapsed * 1000.0
+                for layer_name, layer_offset in zip(
+                    layout.layers, layout.layer_offsets
+                ):
+                    if TIMED:
+                        t0 = time.perf_counter()
+                    quantize_layer(
+                        self.plan,
+                        layer_name,
+                        self.compute_caches[layer_name],
+                        torch.as_strided(
+                            scratch,
+                            (num_rows, self.plan.page_bytes[layer_name]),
+                            (layout.unit_stride, 1),
+                            storage_offset=layer_offset,
+                        ),
+                        source_ids,
+                        first_page,
+                        num_valid_tokens,
+                        source_scales=self.compute_scales.get(layer_name),
+                    )
+                    if TIMED:
+                        elapsed = time.perf_counter() - t0
+                        kind = self.plan.quant_kind[layer_name]
+                        if PROF:
+                            prof.record(f"cpu.05.quant.{kind}", elapsed)
+                        if TRACE:
+                            trace.emit(
+                                (
+                                    "Q",
+                                    seq,
+                                    layer_name,
+                                    kind,
+                                    round(elapsed * 1000.0, 3),
+                                )
+                            )
+                self.ev_quant[g][i].record(self.quant_stream)
+                if PROF:
+                    self.prof_events["quant_end"][g][i].record(self.quant_stream)
 
-        if TIMED:
-            t0 = time.perf_counter()
-        with torch.cuda.stream(self.copy_stream):
-            self.copy_stream.wait_event(self.ev_quant[g][i])
-            if PROF:
-                self.prof_events["copy_start"][g][i].record(self.copy_stream)
-            self._scatter_to_pool(scratch_rows, layout, block_ids)
-            self.ev_copy[g][i].record(self.copy_stream)
-            if PROF:
-                self.prof_events["copy_end"][g][i].record(self.copy_stream)
-        if TIMED:
-            elapsed = time.perf_counter() - t0
-            if PROF:
-                prof.record("cpu.06.d2h_submit", elapsed)
-            tr_d2h_submit = elapsed * 1000.0
-        if TRACE:
-            req, chunk = trace.task()
-            trace.emit(
-                (
-                    "S",
-                    seq,
-                    req,
-                    chunk,
-                    g,
-                    "requant" if num_valid_tokens is None else "fresh",
-                    len(layout.layers),
-                    num_rows,
-                    first_page,
-                    d2h_bytes,
-                    round(trace_begin, 3),
-                    round(tr_blockids, 3),
-                    round(tr_zero, 3),
-                    round(tr_d2h_submit, 3),
+            if TIMED:
+                t0 = time.perf_counter()
+            with torch.cuda.stream(self.copy_stream):
+                copy_started = True
+                self.copy_stream.wait_event(self.ev_quant[g][i])
+                if PROF:
+                    self.prof_events["copy_start"][g][i].record(self.copy_stream)
+                self._scatter_to_pool(scratch_rows, layout, block_ids)
+                self.ev_copy[g][i].record(self.copy_stream)
+                if PROF:
+                    self.prof_events["copy_end"][g][i].record(self.copy_stream)
+            if TIMED:
+                elapsed = time.perf_counter() - t0
+                if PROF:
+                    prof.record("cpu.06.d2h_submit", elapsed)
+                tr_d2h_submit = elapsed * 1000.0
+            if TRACE:
+                req, chunk = trace.task()
+                trace.emit(
+                    (
+                        "S",
+                        seq,
+                        req,
+                        chunk,
+                        g,
+                        "requant" if num_valid_tokens is None else "fresh",
+                        len(layout.layers),
+                        num_rows,
+                        first_page,
+                        d2h_bytes,
+                        round(trace_begin, 3),
+                        round(tr_blockids, 3),
+                        round(tr_zero, 3),
+                        round(tr_d2h_submit, 3),
+                    )
                 )
-            )
 
-        return self._completion_pool.submit(self._finish_direct, g, i, seq)
+            return self._completion_pool.submit(self._finish_direct, g, i, seq)
+        except BaseException as exc:
+            copy_sync_failed = False
+            quant_sync_failed = False
+            if copy_started:
+                try:
+                    self.copy_stream.synchronize()
+                except BaseException:
+                    copy_sync_failed = True
+                    logger.warning(
+                        "Failed to synchronize copy_stream after staging chunk error",
+                        exc_info=True,
+                    )
+            if quant_started:
+                try:
+                    self.quant_stream.synchronize()
+                except BaseException:
+                    quant_sync_failed = True
+                    logger.warning(
+                        "Failed to synchronize quant_stream after staging chunk error",
+                        exc_info=True,
+                    )
+            if copy_sync_failed and quant_sync_failed:
+                _tag_drain_unconfirmed(exc, "copy_and_quant_stream_sync_failed")
+            elif copy_sync_failed:
+                _tag_drain_unconfirmed(exc, "copy_stream_sync_failed")
+            elif quant_sync_failed:
+                _tag_drain_unconfirmed(exc, "quant_stream_sync_failed")
+            raise
 
     def _record_device_times(self, group_idx: int, slot: int) -> tuple[float, float]:
         events = self.prof_events

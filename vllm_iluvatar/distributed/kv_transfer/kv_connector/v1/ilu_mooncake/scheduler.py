@@ -18,7 +18,11 @@ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 
-from .config import ConnectorRolePolicy, resolve_package_identity
+from .config import (
+    ConnectorRolePolicy,
+    resolve_kv_load_failure_policy,
+    resolve_package_identity,
+)
 from .coordinator import (
     compute_hit_alignment,
     partial_hash_hits_enabled,
@@ -191,10 +195,7 @@ class IluMooncakeStoreScheduler:
         self._seen_lookup_requests: dict[str, object] = {}
 
         identity, package_file = resolve_package_identity()
-        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-        failure_policy = (
-            getattr(kv_transfer_config, "kv_load_failure_policy", "fail") or "fail"
-        )
+        failure_policy = resolve_kv_load_failure_policy(vllm_config)
         logger.info(
             "IluMooncakeStoreScheduler startup: version=%s path=%s kv_role=%s "
             "load_async=%s lookup_async=%s enable_preoutput_recovery=%s "
@@ -221,6 +222,15 @@ class IluMooncakeStoreScheduler:
 
     def is_async_load_pending(self, req_id: str) -> bool:
         return self.pending_async_load(req_id) is not None
+
+    def mark_async_load_recovery_pending(self, req_id: str) -> None:
+        entry = self.pending_async_load(req_id)
+        if entry is not None:
+            entry["recovery_pending"] = True
+
+    def clear_store_recovery_state(self, req_id: str) -> None:
+        self._pending_async_loads.pop(req_id, None)
+        self.load_specs.pop(req_id, None)
 
     def is_failed_external_hit(
         self, req_id: str, *, request: Request | None = None

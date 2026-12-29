@@ -701,6 +701,7 @@ if TYPE_CHECKING:
     VLLM_ILU_KV_OFFLOAD_SHARED: str = ""
     VLLM_ILU_NIXL_DEVICE_MAPPING: str = ""
     VLLM_ILU_MOONCAKE_DEVICE_MAPPING: str = ""
+    VLLM_ILU_RECOVERY_ROUTER_URL: str = ""
     # FP8 host-wire staging / xfer debug; legacy OS names are VLLM_FP8_*.
     VLLM_ILU_FP8_STAGE_PROF: bool = False
     VLLM_ILU_FP8_STAGE_PROF_INTERVAL: float = 10.0
@@ -1503,6 +1504,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_MOONCAKE_DEVICE_MAPPING": _str_reader(
         "VLLM_ILU_MOONCAKE_DEVICE_MAPPING", ""
     ),
+    "VLLM_ILU_RECOVERY_ROUTER_URL": _str_reader("VLLM_ILU_RECOVERY_ROUTER_URL", ""),
 }
 
 

@@ -118,6 +118,19 @@ def parse_bool(value: Any, *, default: bool = False) -> bool:
     raise ValueError(f"Invalid boolean value: {value!r}")
 
 
+def resolve_kv_load_failure_policy(vllm_config: Any) -> str:
+    """Resolve effective kv_load_failure_policy, inheriting MultiConnector parent."""
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    policy = getattr(kv_transfer_config, "kv_load_failure_policy", None)
+    if isinstance(policy, str) and policy and policy != "fail":
+        return policy
+    parent_cfg = getattr(vllm_config, "_ilu_parent_kv_transfer_config", None)
+    parent_policy = getattr(parent_cfg, "kv_load_failure_policy", None)
+    if isinstance(parent_policy, str) and parent_policy:
+        return parent_policy
+    return policy if isinstance(policy, str) and policy else "fail"
+
+
 def resolve_package_identity() -> tuple[str, str]:
     """Return ``(format_identity(), vllm_iluvatar.__file__)`` for startup logs."""
     identity = "unknown"

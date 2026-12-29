@@ -63,6 +63,7 @@ from .config import (
     get_requester_local_hostname,
     parse_bool,
     parse_byte_size,
+    resolve_kv_load_failure_policy,
     resolve_package_identity,
     resolve_pool_dram_bytes,
     setup_ilu_mooncake_store,
@@ -181,8 +182,7 @@ def _detect_current_cuda_device(parallel_config: Any) -> int | None:
 
 
 def _kv_load_failure_policy(vllm_config: Any) -> str:
-    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-    return getattr(kv_transfer_config, "kv_load_failure_policy", "fail") or "fail"
+    return resolve_kv_load_failure_policy(vllm_config)
 
 
 def _load_mooncake_store_classes() -> tuple[Callable[[], Any], Callable[[], Any]]:
@@ -327,10 +327,7 @@ class IluMooncakeStoreWorker:
             0,
             int(extra_config.get("max_load_retries", DEFAULT_MAX_LOAD_RETRIES)),
         )
-        load_failure_policy = (
-            getattr(vllm_config.kv_transfer_config, "kv_load_failure_policy", "fail")
-            or "fail"
-        )
+        load_failure_policy = _kv_load_failure_policy(vllm_config)
         explicit_probe = extra_config.get("probe_without_lease")
         explicit_lookup_probe = extra_config.get("lookup_probe_without_lease")
         self.probe_without_lease = parse_bool(explicit_probe, default=True)
@@ -1134,18 +1131,21 @@ class IluMooncakeStoreWorker:
         if self.preoutput_recovery and not self.load_async:
             # Gated sync hits must not queue behind or block legacy sync loads.
             self.gated_recv_request_queue = queue.Queue()
-            t, ev = _make_recv_thread(
-                self.gated_recv_request_queue,
-                "KVCacheStoreRecvingThread-gated",
-            )
-            t.start()
-            self.kv_recv_threads.append(t)
-            ready_recvs.append(ev)
+            for idx in range(self.num_recv_threads):
+                t, ev = _make_recv_thread(
+                    self.gated_recv_request_queue,
+                    f"KVCacheStoreRecvingThread-gated-{idx}",
+                )
+                t.start()
+                self.kv_recv_threads.append(t)
+                ready_recvs.append(ev)
             identity, package_file = resolve_package_identity()
             logger.info(
-                "Created KVCacheStoreRecvingThread-gated: version=%s path=%s "
-                "preoutput_recovery=%s load_async=%s connector_kv_load_failure_policy=%s "
-                "is_hma_required=%s gated_recv_thread_enabled=True rank=%d",
+                "Created KVCacheStoreRecvingThread-gated pool: count=%d "
+                "version=%s path=%s preoutput_recovery=%s load_async=%s "
+                "connector_kv_load_failure_policy=%s is_hma_required=%s "
+                "gated_recv_thread_enabled=True rank=%d",
+                self.num_recv_threads,
                 identity,
                 package_file,
                 self.preoutput_recovery,
@@ -1187,6 +1187,7 @@ class IluMooncakeStoreWorker:
         wait_lock = getattr(self, "_recv_wait_lock", None)
         wait_events = getattr(self, "_recv_wait_events", None)
         blocking_waits: list[tuple[str, threading.Event]] = []
+        fallback_queue_join = False
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:
@@ -1200,11 +1201,13 @@ class IluMooncakeStoreWorker:
             else:
                 target_queue = self.recv_request_queue
                 if not self.load_async:
-                    event = threading.Event()
                     if wait_lock is not None and isinstance(wait_events, dict):
+                        event = threading.Event()
                         with wait_lock:
                             wait_events.setdefault(request.req_id, []).append(event)
-                    blocking_waits.append((request.req_id, event))
+                        blocking_waits.append((request.req_id, event))
+                    else:
+                        fallback_queue_join = True
             target_queue.put(request)
         # Gated sync hits complete asynchronously and are reported through the
         # preserved completion events; legacy sync requests wait only for their
@@ -1212,6 +1215,8 @@ class IluMooncakeStoreWorker:
         for req_id, event in blocking_waits:
             event.wait()
             self._discard_recv_wait_event(req_id, event)
+        if fallback_queue_join:
+            self.recv_request_queue.join()
 
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata) -> None:
         if self._capacity_only or not self.can_put:
@@ -1296,6 +1301,7 @@ class IluMooncakeStoreWorker:
             failed_recving |= failed
         if not self.load_async:
             done_recving = self._take_preload_gate_completions(done_recving)
+            failed_recving &= done_recving
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,

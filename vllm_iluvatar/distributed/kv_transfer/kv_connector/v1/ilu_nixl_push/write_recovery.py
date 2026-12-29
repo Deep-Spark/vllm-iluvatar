@@ -9,6 +9,7 @@ budget; NIXL only asks on failure paths and reports a typed failure signal.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -128,6 +129,9 @@ def _http_error_code_detail(error: urllib.error.HTTPError) -> tuple[str, str]:
         raw = error.read(2048)
     except Exception:
         raw = b""
+    finally:
+        with contextlib.suppress(Exception):
+            error.close()
     if not raw:
         return "", ""
     try:
@@ -485,7 +489,10 @@ class RouterRecoveryAuthorizer:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("invalid write recovery authorizer timeout")
         self.timeout_s = float(timeout_s)
-        self._opener = urllib.request.build_opener(_NoRedirectHandler)
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler,
+        )
 
     def _endpoint_url(self, scope: RecoveryScope, path: str) -> str | None:
         if path not in (RECOVERY_AUTHORIZE_PATH, RECOVERY_FAILURE_PATH):
@@ -528,13 +535,12 @@ class RouterRecoveryAuthorizer:
             method="POST",
         )
         with self._opener.open(req, timeout=self.timeout_s) as resp:
-            raw = resp.read()
+            raw = resp.read(65537)
         if not raw:
             return None
-        try:
-            return json.loads(raw)
-        except ValueError:
-            return None
+        if len(raw) > 65536:
+            raise ValueError("recovery response body exceeded 64 KiB limit")
+        return json.loads(raw)
 
     def _log_result(
         self,

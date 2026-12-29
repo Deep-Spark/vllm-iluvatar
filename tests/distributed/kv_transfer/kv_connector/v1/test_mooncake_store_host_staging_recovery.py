@@ -71,6 +71,12 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.connect
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
     PUSH_REG_NOTIF_PREFIX,
 )
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.write_recovery_worker_controller import (
+    WriteRecoveryWorkerController,
+)
+from vllm_iluvatar.v1.core.sched.kv_load_recovery import (
+    pending_preoutput_recovery_ids,
+)
 
 _LOCAL_PREFIX_BLOCKS = _LOCAL_PREFIX_TOKENS // BLOCK_SIZE
 
@@ -162,6 +168,12 @@ def _make_staging_worker(nixl_sched: Any, *, rank: int = 0) -> Any:
     p_worker._ordered_local_layers = lambda: ["layer0", "layer1"]
     p_worker._record_chunk_event = lambda: None
     p_worker._write_recovery_enabled = True
+    p_worker._wr = WriteRecoveryWorkerController(p_worker, enabled=True)
+    p_worker._stage_active = {}
+    p_worker._chunk_queued = {}
+    p_worker._staging_counts_lock = threading.Lock()
+    p_worker._draining_d_cancels = {}
+    p_worker._source_retirement_requested = set()
     p_worker._physical_blocks_per_logical_kv_block = 1
     p_worker._remote_agents = {"eng-d0": {0: "agent-d0-r0", 1: "agent-d0-r1"}}
     p_worker._ensure_handshake = lambda *args, **kwargs: None
@@ -318,7 +330,7 @@ def test_host_staging_injected_gate_terminal_state_policy(
             assert req.num_computed_tokens == HIT_TOKENS
             assert req_id not in harness.scheduler.failed_recving_kv_req_ids
             assert req_id not in harness.scheduler.finished_recving_kv_req_ids
-            assert req_id not in nixl_sched._store_recovered_reqs
+            assert not nixl_sched.is_store_recovered_request(req_id)
             assert blocked_hook == [req_id]
             _assert_error_output(result, req_id)
             assert not harness.mooncake_scheduler._pinned_saves
@@ -337,7 +349,7 @@ def test_host_staging_injected_gate_terminal_state_policy(
         assert req.num_computed_tokens == 0
         assert req_id in harness.scheduler.failed_recving_kv_req_ids
         assert req_id in harness.scheduler.finished_recving_kv_req_ids
-        assert req_id in nixl_sched._store_recovered_reqs
+        assert nixl_sched.is_store_recovered_request(req_id)
         assert blocked_hook == []
         assert req_id not in nixl_sched._hit_prefix
         assert req_id not in nixl_sched._requantize_pending
@@ -443,7 +455,7 @@ def test_host_staging_injected_gate_pending_holds_blocks_until_drained(
             assert req.num_computed_tokens == HIT_TOKENS
             assert req_id not in harness.scheduler.failed_recving_kv_req_ids
             assert req_id not in harness.scheduler.finished_recving_kv_req_ids
-            assert req_id not in nixl_sched._store_recovered_reqs
+            assert not nixl_sched.is_store_recovered_request(req_id)
             assert blocked_hook == [req_id]
             _assert_error_output(result, req_id)
             block_pool = harness.scheduler.kv_cache_manager.block_pool
@@ -457,7 +469,7 @@ def test_host_staging_injected_gate_pending_holds_blocks_until_drained(
         assert req.num_computed_tokens == 0
         assert req_id in harness.scheduler.failed_recving_kv_req_ids
         assert req_id in harness.scheduler.finished_recving_kv_req_ids
-        assert req_id in nixl_sched._store_recovered_reqs
+        assert nixl_sched.is_store_recovered_request(req_id)
         assert blocked_hook == []
 
         lookup_before = len(lookup_calls)
@@ -741,7 +753,7 @@ def test_host_staging_injected_gate_blocked_fails_closed(
         assert req_id not in harness.scheduler.requests
         assert not harness.scheduler.failed_recving_kv_req_ids
         assert not harness.scheduler.finished_recving_kv_req_ids
-        assert req_id not in nixl_sched._store_recovered_reqs
+        assert not nixl_sched.is_store_recovered_request(req_id)
         assert blocked_hook == [req_id]
         _assert_error_output(result, req_id)
         assert not nixl_sched.has_pending_push_work()
@@ -1039,9 +1051,9 @@ def test_host_staging_recovery_logs_cancel_hold_and_release(
 
 def _require_real_nixl_gate(harness: _PrefillHarness) -> Any:
     nixl_sched = harness.nixl_scheduler
-    if not callable(getattr(nixl_sched, "store_load_recovery_gate", None)):
-        harness.shutdown()
-        pytest.skip("requires integrated NIXL store_load_recovery_gate implementation")
+    assert callable(getattr(nixl_sched, "store_load_recovery_gate", None)), (
+        "integrated NIXL store_load_recovery_gate must be present"
+    )
     return nixl_sched
 
 
@@ -1289,7 +1301,7 @@ def test_host_staging_production_gate_started_d2h_and_frozen_submission(
         assert req_id in harness.scheduler.requests
         held_blocks = harness.scheduler.kv_cache_manager.get_block_ids(req_id)
         _assert_blocks_held(harness, held_blocks)
-        assert req_id in getattr(nixl_sched, "_store_recovery_fenced", set())
+        assert nixl_sched._store_recovery_gate.is_fenced(req_id)
 
         # A frozen request refuses new chunk submission while recovery runs.
         frozen_meta = _emit_chunk(
@@ -1309,10 +1321,10 @@ def test_host_staging_production_gate_started_d2h_and_frozen_submission(
         assert req.num_computed_tokens == HIT_TOKENS
         assert req_id in harness.scheduler.requests
         _assert_blocks_held(harness, held_blocks)
-        assert nixl_sched._store_recovery_gate_states.get(req_id) == "pending"
+        assert nixl_sched._store_recovery_gate.gate_states.get(req_id) == "pending"
         assert p_worker.request_staging_safe_state(req_id)["safe"] is False
         assert p_workers[1].request_staging_safe_state(req_id)["safe"] is True
-        assert req_id in getattr(p_workers[1], "_wr_fenced_stage_reqs", set())
+        assert req_id in p_workers[1]._wr.fenced_stage_reqs
 
         # D2H finishes; the fenced writer handoff is dropped and probe drains.
         pipeline.release()
@@ -1322,7 +1334,7 @@ def test_host_staging_production_gate_started_d2h_and_frozen_submission(
         # Rank 0 alone reports drained, but the missing second rank keeps the
         # gate pending and the pages held.
         _drive_probe_round_trip(harness, p_workers, req_id, deliver_ranks=(0,))
-        assert nixl_sched._store_recovery_gate_states.get(req_id) == "pending"
+        assert nixl_sched._store_recovery_gate.gate_states.get(req_id) == "pending"
         assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert req.num_computed_tokens == HIT_TOKENS
         assert req_id in harness.scheduler.requests
@@ -1333,8 +1345,8 @@ def test_host_staging_production_gate_started_d2h_and_frozen_submission(
         assert req.num_computed_tokens == 0
         assert req_id in harness.scheduler.failed_recving_kv_req_ids
         assert req_id in harness.scheduler.finished_recving_kv_req_ids
-        assert req_id in nixl_sched._store_recovered_reqs
-        assert req_id not in getattr(nixl_sched, "_store_recovery_fenced", set())
+        assert nixl_sched.is_store_recovered_request(req_id)
+        assert not nixl_sched._store_recovery_gate.is_fenced(req_id)
         _stop_stager(pipeline, stager)
         stager = None
         pipeline = None
@@ -1350,7 +1362,7 @@ def test_host_staging_production_gate_started_d2h_and_frozen_submission(
         assert stage.quant_block_ids == chunk.quant_block_ids
         assert stage.requantize_block_ids == chunk.requantize_block_ids
         assert p_worker._stage_inbox.empty()
-        assert getattr(p_worker, "_wr_stage_generation", {}).get(req_id, 0) >= 1
+        assert p_worker._wr.stage_gen(req_id) >= 1
     finally:
         if stager is not None and pipeline is not None:
             _stop_stager(pipeline, stager)
@@ -1421,17 +1433,17 @@ def test_host_staging_production_gate_queued_write_and_late_generation(
         assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert req_id in harness.scheduler.requests
         _assert_blocks_held(harness, held_blocks)
-        assert nixl_sched._store_recovery_gate_states.get(req_id) == "pending"
+        assert nixl_sched._store_recovery_gate.gate_states.get(req_id) == "pending"
         assert p_worker.request_staging_safe_state(req_id)["safe"] is False
         assert p_workers[1].request_staging_safe_state(req_id)["safe"] is True
-        assert req_id in getattr(p_workers[1], "_wr_fenced_stage_reqs", set())
+        assert req_id in p_workers[1]._wr.fenced_stage_reqs
 
         # The fenced queued task is dropped and the probe reports drained.
         p_worker._drain_chunk_inbox()
         assert getattr(p_worker, "_chunk_queued", {}).get(req_id, 0) == 0
         _drive_probe_round_trip(harness, p_workers, req_id)
         assert req.num_computed_tokens == 0
-        assert req_id in nixl_sched._store_recovered_reqs
+        assert nixl_sched.is_store_recovered_request(req_id)
         _stop_stager(pipeline, stager)
         stager = None
         pipeline = None
@@ -1443,7 +1455,7 @@ def test_host_staging_production_gate_queued_write_and_late_generation(
         p_worker.finish_chunked_bulk_forward()
         fresh_stage = p_worker._stage_inbox.get_nowait()
         assert fresh_stage.request_id == req_id
-        assert getattr(p_worker, "_wr_stage_generation", {}).get(req_id, 0) >= 1
+        assert p_worker._wr.stage_gen(req_id) >= 1
         p_worker._stage_inbox.put(fresh_stage)
 
         # Late completion from the old generation cannot submit or release
@@ -1483,7 +1495,7 @@ def test_host_staging_production_gate_inflight_write_holds_until_drained(
         submitted.append((req_id, handle))
         with p_worker._sending_transfers_lock:
             p_worker._sending_transfers.setdefault(req_id, []).append(handle)
-        p_worker._wr_note_submit(req_id, handle)
+        p_worker._wr.note_submit(req_id, handle)
 
     p_worker._xfer_blocks_for_req = _fake_xfer_blocks_for_req
     stager = None
@@ -1508,8 +1520,7 @@ def test_host_staging_production_gate_inflight_write_holds_until_drained(
                 tuple(range(2000, 2300)),
             ),
         )
-        p_worker._wr_ensure()
-        p_worker._wr_generation_info[req_id] = {
+        p_worker._wr.generation_info[req_id] = {
             "epoch": "",
             "reg_seq": None,
             "engine": "eng-d0",
@@ -1558,19 +1569,19 @@ def test_host_staging_production_gate_inflight_write_holds_until_drained(
         assert req.num_computed_tokens == HIT_TOKENS
         assert req_id in harness.scheduler.requests
         _assert_blocks_held(harness, held_blocks)
-        assert nixl_sched._store_recovery_gate_states.get(req_id) == "pending"
+        assert nixl_sched._store_recovery_gate.gate_states.get(req_id) == "pending"
         assert p_worker.request_staging_safe_state(req_id)["safe"] is False
         assert p_workers[1].request_staging_safe_state(req_id)["safe"] is True
-        assert req_id in getattr(p_workers[1], "_wr_fenced_stage_reqs", set())
+        assert req_id in p_workers[1]._wr.fenced_stage_reqs
 
         # Native completion drains the WRITE and the probe reports drained.
         handle = p_worker._sending_transfers[req_id][0]
         with p_worker._sending_transfers_lock:
             p_worker._sending_transfers.pop(req_id, None)
-        p_worker._wr_note_handle_terminal(handle, True)
+        p_worker._wr.note_handle_terminal(handle, True)
         _drive_probe_round_trip(harness, p_workers, req_id)
         assert req.num_computed_tokens == 0
-        assert req_id in nixl_sched._store_recovered_reqs
+        assert nixl_sched.is_store_recovered_request(req_id)
 
         step1 = harness.scheduler.schedule()
         _assert_local_prefix_recovered(harness, req_id, step1, warm_blocks)
@@ -1626,13 +1637,15 @@ def test_host_staging_production_gate_cancel_pending_holds_until_drained(
 
         # Pending cancel holds blocks while D2H is unresolved; the second PP
         # rank answers the probe fence with a safe state.
+        assert req_id in pending_preoutput_recovery_ids(harness.scheduler)
         _drive_probe_round_trip(harness, p_workers, req_id)
+        assert req_id in pending_preoutput_recovery_ids(harness.scheduler)
         assert req_id in harness.scheduler.requests
         _assert_blocks_held(harness, held_blocks)
-        assert nixl_sched._store_recovery_gate_states.get(req_id) == "pending"
+        assert nixl_sched._store_recovery_gate.gate_states.get(req_id) == "pending"
         assert p_worker.request_staging_safe_state(req_id)["safe"] is False
         assert p_workers[1].request_staging_safe_state(req_id)["safe"] is True
-        assert req_id in getattr(p_workers[1], "_wr_fenced_stage_reqs", set())
+        assert req_id in p_workers[1]._wr.fenced_stage_reqs
 
         pipeline.release()
         assert _wait_until(
@@ -1641,22 +1654,30 @@ def test_host_staging_production_gate_cancel_pending_holds_until_drained(
         # Rank 0 alone reports drained, but the missing second rank keeps the
         # gate pending and the aborted request's pages held.
         _drive_probe_round_trip(harness, p_workers, req_id, deliver_ranks=(0,))
-        assert nixl_sched._store_recovery_gate_states.get(req_id) == "pending"
+        assert nixl_sched._store_recovery_gate.gate_states.get(req_id) == "pending"
+        assert req_id in pending_preoutput_recovery_ids(harness.scheduler)
         assert req_id in harness.scheduler.requests
         _assert_blocks_held(harness, held_blocks)
         # Both PP ranks report drained: preoutput recovery clears its pending
         # state and defers _free_blocks to NIXL's delayed-release path so a
         # subsequent worker finished_sending cannot crash with double-free.
-        assert req_id in getattr(nixl_sched, "_aborted_chunk_send_inflight", set())
+        assert nixl_sched.has_delayed_release(req_id)
         _drive_probe_round_trip(harness, p_workers, req_id)
-        assert req_id not in getattr(
-            harness.scheduler, "_preoutput_recovery_pending", {}
-        )
+        assert req_id not in pending_preoutput_recovery_ids(harness.scheduler)
         assert req_id in harness.scheduler.requests
         _assert_blocks_held(harness, held_blocks)
 
         # Workers finish draining aborted chunk send and report finished_sending.
         release_step = harness.scheduler.schedule()
+        # After cancel-drain release + populate_meta (inside schedule()), all
+        # gate tables must be cleaned up with zero leak.
+        gate = nixl_sched._store_recovery_gate
+        assert req_id not in gate.cancel_drain_reqs
+        assert req_id not in gate.fenced
+        assert req_id not in gate.gate_states
+        assert req_id not in gate.had_chunks_reqs
+        assert req_id not in gate.probe_fences
+        assert gate.is_gate_active(req_id) is False
         rank_done = [
             _mr_output_with_kv(KVConnectorOutput(finished_sending={req_id}))
             for _ in range(harness.pp_size)

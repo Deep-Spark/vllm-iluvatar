@@ -286,7 +286,7 @@ def test_sync_preload_gate_single_rank_failure_policy(
             assert req.num_computed_tokens == HIT_TOKENS
             assert req_id not in harness.scheduler.failed_recving_kv_req_ids
             assert req_id not in harness.scheduler.finished_recving_kv_req_ids
-            assert req_id not in harness.nixl_scheduler._store_recovered_reqs
+            assert not harness.nixl_scheduler.is_store_recovered_request(req_id)
             assert blocked_hook == [req_id]
             assert len(lookup_calls) == 1
             assert len(cluster.batch_get_calls) == batch_get_start + 3
@@ -495,7 +495,7 @@ def test_sync_preload_gate_pending_blocks_recompute_until_drained(
         assert step2.num_scheduled_tokens == {req_id: PROMPT_TOKENS}
         assert req.status == RequestStatus.RUNNING
         assert len(lookup_calls) == lookup_before
-        assert req_id in harness.nixl_scheduler._store_recovered_reqs
+        assert harness.nixl_scheduler.is_store_recovered_request(req_id)
     finally:
         harness.shutdown()
 

@@ -8,6 +8,7 @@ import queue
 import threading
 import time
 import urllib.error
+from contextlib import contextmanager
 from threading import Thread
 from types import SimpleNamespace as NS
 from typing import Any
@@ -16,11 +17,6 @@ from unittest.mock import MagicMock, Mock
 import msgspec
 import pytest
 
-from tests.distributed.kv_transfer.kv_connector.v1.test_ilu_nixl_push_cancel import (
-    _make_d_worker,
-    _make_p_worker,
-    _make_push_scheduler,
-)
 from tests.distributed.kv_transfer.kv_connector.v1.test_ilu_nixl_push_recovery import (
     RID,
     WRITERS,
@@ -51,11 +47,17 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadat
     ChunkPushPlan,
     IluNixlPushConnectorMetadata,
 )
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_scheduler import (
+    IluNixlPushConnectorScheduler,
+)
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
     PUSH_REG_NOTIF_PREFIX,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.write_recovery import (
     WRITE_RETRY_STATUS,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.write_recovery_worker_controller import (
+    WriteRecoveryWorkerController,
 )
 
 
@@ -119,17 +121,278 @@ def _last_chunk_plan(rid=RID, registration=None):
     )
 
 
+class _FakeBaseScheduler:
+    """Minimal stub for NixlPushConnectorScheduler so real IluNixlPushConnectorScheduler.__init__ runs."""
+
+    def __init__(self, vllm_config, engine_id, kv_cache_config):
+        self.vllm_config = vllm_config
+        self.engine_id = engine_id
+        self.kv_cache_config = kv_cache_config
+        self.side_channel_host = "127.0.0.1"
+        self.side_channel_port = 6600
+        self.block_size = 64
+        self.transfer_tp_size = 1
+        self._TRANSFER_MODE = "push"
+        self._ilu_group_clips = ()
+        self._has_mamba = False
+        self.use_host_buffer = False
+        self._kv_lease_duration = 480
+        self._reqs_need_recv = {}
+        self._remote_block_starts = {}
+        self._reqs_need_send = {}
+        self._reqs_need_save = {}
+        self._reqs_in_batch = set()
+        self._reqs_not_processed = set()
+        self._heartbeat_by_engine = {}
+        self._heartbeat_req_engine = {}
+        self._last_heartbeat_time = 0.0
+        self._heartbeat_interval = 80
+        self._push_registration_deadlines = {}
+        self._push_pending_registrations = {}
+        self._finished_request_blocks = {}
+        self._newly_finished_push_blocks = {}
+        self._reg_block_pool = Mock()
+
+    def shutdown(self) -> None:
+        pass
+
+    def has_pending_push_work(self) -> bool:
+        return False
+
+    def update_connector_output(self, connector_output) -> None:
+        pass
+
+    def build_connector_meta(self, scheduler_output):
+        return IluNixlPushConnectorMetadata()
+
+    def request_finished(self, request, block_ids):
+        return False, None
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens: int):
+        pass
+
+    def get_exchange_clipped_blocks(self, block_ids, clip_ssm: bool = True):
+        return block_ids
+
+    def compute_remote_block_starts(self, blocks):
+        return [0]
+
+
+class _RealInitPushScheduler(IluNixlPushConnectorScheduler, _FakeBaseScheduler):
+    """Runs real IluNixlPushConnectorScheduler.__init__ without native ZMQ/vLLM engine setup."""
+
+    def __init__(self, vllm_config, engine_id, kv_cache_config):
+        # Invoke _FakeBaseScheduler.__init__ directly as the base, then run
+        # IluNixlPushConnectorScheduler.__init__ with super() patched via MRO.
+        super().__init__(vllm_config, engine_id, kv_cache_config)
+
+
+class _RealInitSchedulerMRO(
+    push_scheduler_mod.ProxyRegistrationMixin,
+    _FakeBaseScheduler,
+):
+    pass
+
+
+def _make_push_scheduler(
+    *, role: str = "kv_consumer", enable_recovery: bool = False
+) -> IluNixlPushConnectorScheduler:
+    """Lightweight factory exercising real IluNixlPushConnectorScheduler.__init__."""
+    extra_cfg = {"enable_preoutput_recovery": enable_recovery}
+    kv_cfg = NS(
+        kv_role=role,
+        kv_connector_extra_config=dict(extra_cfg),
+    )
+    kv_cfg.get_from_extra_config = (
+        lambda k, d=None: kv_cfg.kv_connector_extra_config.get(k, d)
+    )
+    vllm_cfg = NS(
+        parallel_config=NS(
+            pipeline_parallel_size=1,
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_rank=0,
+            data_parallel_index=0,
+        ),
+        scheduler_config=NS(disable_hybrid_kv_cache_manager=True),
+        model_config=NS(hf_config=NS(num_hidden_layers=1)),
+        kv_transfer_config=kv_cfg,
+    )
+    kv_cache_cfg = NS(kv_cache_groups=())
+    engine_id = "eng-d0" if role == "kv_consumer" else "eng-p0"
+
+    orig_base_init = push_scheduler_mod.NixlPushConnectorScheduler.__init__
+    orig_init_proxy = IluNixlPushConnectorScheduler._init_proxy_registration
+    push_scheduler_mod.NixlPushConnectorScheduler.__init__ = _FakeBaseScheduler.__init__
+    try:
+        real = IluNixlPushConnectorScheduler(vllm_cfg, engine_id, kv_cache_cfg)
+    finally:
+        push_scheduler_mod.NixlPushConnectorScheduler.__init__ = orig_base_init
+        IluNixlPushConnectorScheduler._init_proxy_registration = orig_init_proxy
+    real.get_exchange_clipped_blocks = lambda block_ids, clip_ssm=True: block_ids
+    real.compute_remote_block_starts = lambda blocks: [0]
+    real._reg_block_pool = Mock()
+    return real
+
+
+class _FakeBaseWorker:
+    """Minimal base stub so real IluNixlPushConnectorWorkerMixin.__init__ runs on CPU."""
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        self.vllm_config = vllm_config
+        self.kv_transfer_config = vllm_config.kv_transfer_config
+        self.kv_cache_config = kv_cache_config
+        self.engine_id = "eng-d0" if role == "kv_consumer" else "eng-p0"
+        self.world_size = 2 if role == "kv_producer" else 1
+        self.tp_rank = 0
+        self.pcp_rank = 0
+        self.pcp_dcp_sharded = False
+        self.use_host_buffer = False
+        self._is_hma_required = False
+        self._engine_ttl = 3600.0
+        self.transfer_topo = NS(tp_ratio=lambda n: 1)
+        self.xfer_stats = NS(
+            expired_count=0,
+            record_kv_expired_req=lambda: setattr(
+                self.xfer_stats, "expired_count", self.xfer_stats.expired_count + 1
+            ),
+            record_failed_transfer=lambda: None,
+            record_transfer=lambda *_a, **_kw: None,
+            record_failed_notification=lambda: None,
+        )
+        self._remote_agents = (
+            {"eng-d0": {0: "agent-d0-r0", 1: "agent-d0-r1"}}
+            if role == "kv_producer"
+            else {}
+        )
+        self._handshake_lock = threading.Lock()
+        self._reqs_to_send = {}
+        self._reqs_to_process = set()
+        self._recving_metadata = {}
+        self._recving_transfers = {}
+        self._recv_failures = set()
+        self._failed_recv_reqs = queue.Queue()
+        self._pending_recv_notifs = {}
+        self._invalid_block_ids = queue.Queue()
+        self.consumer_notification_counts_by_req = {}
+        self.expected_consumer_notifications_by_req = {}
+        self._sending_transfers = {}
+        self._sending_transfers_lock = threading.Lock()
+        self._send_failures = set()
+        self._reg_send_inbox = queue.Queue()
+        self._deferred_push_inbox = queue.Queue()
+        self._finished_blocks_inbox = queue.Queue()
+        self._evict_finished_inbox = queue.Queue()
+        self._pending_completion_notifs = queue.Queue()
+        self._push_writer_wake = threading.Event()
+        self._push_writer_stop = threading.Event()
+        self._push_finished_blocks = {}
+        self._pending_d_registrations = {}
+        self.nixl_wrapper = Mock()
+        self.pre_recvs = set()
+        self.side_channel_host = "127.0.0.1"
+        self.side_channel_port = 6600
+        self._engine_last_active = {}
+        self._kv_lease_duration = 480
+        self._replaced_remote_engines = {}
+        self._pending_remote_engine_cleanups = set()
+        self._remote_engine_last_seen = {}
+        self._has_mamba = False
+        self._is_deepseek_mla = False
+        self._use_pcp_dcp = False
+        self.pcp_size = 1
+        self.dcp_size = 1
+        self.dcp_rank = 0
+        self._direct_recv_sync_event = None
+        self._direct_recv_sync_stream = None
+        self.device = "cpu"
+        self._kv_role = role
+
+
+def _make_real_worker(*, role: str, enable_recovery: bool = False):
+    """Lightweight factory exercising real IluNixlPushConnectorWorker.__init__."""
+    extra_cfg = {
+        "enable_preoutput_recovery": enable_recovery,
+        "kv_lease_duration": 480,
+        "push_registration_timeout": 480.0,
+    }
+    kv_cfg = NS(
+        kv_role=role,
+        kv_connector_extra_config=dict(extra_cfg),
+    )
+    kv_cfg.get_from_extra_config = (
+        lambda k, d=None: kv_cfg.kv_connector_extra_config.get(k, d)
+    )
+    vllm_cfg = NS(
+        parallel_config=NS(
+            pipeline_parallel_size=1,
+            tensor_parallel_size=2 if role == "kv_producer" else 1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_index=0,
+        ),
+        scheduler_config=NS(disable_hybrid_kv_cache_manager=True),
+        model_config=NS(hf_config=NS(num_hidden_layers=1)),
+        kv_transfer_config=kv_cfg,
+    )
+    kv_cache_cfg = NS(kv_cache_groups=(object(),))
+
+    @contextmanager
+    def _no_ucx(*_a, **_kw):
+        yield False
+
+    orig_base_init = push_worker.NixlPushConnectorWorker.__init__
+    orig_ucx = push_worker.ucx_progress
+    orig_dsv41 = push_worker.resolve_dsv41_layout
+    orig_val_pp = push_worker.validate_decode_pp_split
+    orig_pp = push_worker.get_pp_group
+    orig_split = push_worker.resolve_pp_split
+    push_worker.NixlPushConnectorWorker.__init__ = _FakeBaseWorker.__init__
+    push_worker.ucx_progress = _no_ucx
+    push_worker.resolve_dsv41_layout = lambda *_a, **_kw: None
+    push_worker.validate_decode_pp_split = lambda *_a, **_kw: None
+    push_worker.get_pp_group = lambda: NS(rank_in_group=0, world_size=1)
+    push_worker.resolve_pp_split = lambda *_a, **_kw: "1"
+    try:
+        w = push_worker.IluNixlPushConnectorWorker(vllm_cfg, role, kv_cache_cfg)
+    finally:
+        push_worker.NixlPushConnectorWorker.__init__ = orig_base_init
+        push_worker.ucx_progress = orig_ucx
+        push_worker.resolve_dsv41_layout = orig_dsv41
+        push_worker.validate_decode_pp_split = orig_val_pp
+        push_worker.get_pp_group = orig_pp
+        push_worker.resolve_pp_split = orig_split
+    w.pp_split = ""
+    return w
+
+
+def _make_p_worker(*, enable_recovery: bool = False):
+    return _make_real_worker(role="kv_producer", enable_recovery=enable_recovery)
+
+
+def _make_d_worker(*, enable_recovery: bool = False):
+    return _make_real_worker(role="kv_consumer", enable_recovery=enable_recovery)
+
+
+def _set_recovery_enabled(obj, enabled: bool) -> None:
+    obj._write_recovery_enabled = bool(enabled)
+    if hasattr(obj, "_write_recovery") and obj._write_recovery is not None:
+        obj._write_recovery.enabled = bool(enabled)
+    if hasattr(obj, "_wr") and obj._wr is not None:
+        obj._wr.enabled = bool(enabled)
+
+
 def _make_write_recovery_worker(authorizer, *, epoch="a" * 32):
     from tests.distributed.kv_transfer.kv_connector.v1.test_ilu_nixl_push_cancel import (
         _sample_push_reg,
     )
 
-    worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    worker = _make_p_worker(enable_recovery=True)
     worker._worker_global_rank = 0
-    worker._write_recovery_authorizer = authorizer
-    worker._write_recovery_executor = None
+    worker._wr.authorizer = authorizer
+    worker._wr.executor = None
+    worker._recovery.shutdown()
     worker._recovery = NS(
         peer_supports_write_recovery=lambda engine: True,
         safety=queue.SimpleQueue(),
@@ -138,7 +401,7 @@ def _make_write_recovery_worker(authorizer, *, epoch="a" * 32):
         staging_states=queue.SimpleQueue(),
         limit=2,
     )
-    worker._wr_scopes = {RID: _scope()}
+    worker._wr.scopes = {RID: _scope()}
     reg = dict(
         _sample_push_reg(RID),
         reg_epoch=epoch,
@@ -150,7 +413,7 @@ def _make_write_recovery_worker(authorizer, *, epoch="a" * 32):
         remote_pp_size=1,
         write_generation=0,
     )
-    worker._wr_generation_info[RID] = {
+    worker._wr.generation_info[RID] = {
         "epoch": epoch,
         "reg_seq": 1,
         "engine": "eng-d0",
@@ -160,7 +423,7 @@ def _make_write_recovery_worker(authorizer, *, epoch="a" * 32):
         "submit_ambiguous": False,
         "registration": reg,
     }
-    worker._wr_generation_plans[RID] = [_last_chunk_plan(registration=reg)]
+    worker._wr.generation_plans[RID] = [_last_chunk_plan(registration=reg)]
     emitted = []
     worker._emit_registration_error = lambda *args, **kwargs: emitted.append(
         (args, kwargs)
@@ -202,13 +465,23 @@ def _enable_recovery(b, authorizer=None):
     if authorizer is None:
         authorizer = FakeAuthorizer(lambda scope, failure: "grant_retry")
     for worker in [b.d, *b.ps]:
-        worker._write_recovery_enabled = True
-        worker._write_recovery_executor = None
-        worker._write_recovery_authorizer = authorizer
-        worker._wr_scopes = {b.producer: _scope()}
-        ensure = getattr(worker, "_wr_ensure", None)
-        if callable(ensure):
-            ensure()
+        _set_recovery_enabled(worker, True)
+        if not hasattr(worker, "_stage_active"):
+            worker._stage_active = {}
+        if not hasattr(worker, "_chunk_queued"):
+            worker._chunk_queued = {}
+        if not hasattr(worker, "_staging_counts_lock"):
+            worker._staging_counts_lock = threading.Lock()
+        if not hasattr(worker, "_draining_d_cancels"):
+            worker._draining_d_cancels = {}
+        if not hasattr(worker, "_source_retirement_requested"):
+            worker._source_retirement_requested = set()
+        if not hasattr(worker, "_aborted_stage_inflight_chunk"):
+            worker._aborted_stage_inflight_chunk = {}
+        worker._wr = WriteRecoveryWorkerController(worker, enabled=True)
+        worker._wr.executor = None
+        worker._wr.authorizer = authorizer
+        worker._wr.remember_scopes({b.producer: _scope()})
         worker._log_failure = Mock()
         worker.xfer_stats.record_failed_transfer = Mock()
         worker.xfer_stats.record_transfer = Mock()
@@ -236,7 +509,7 @@ def _start_writer(monkeypatch, worker, check_state):
 
 def _scheduler_for_retry(b, old_epoch, deadline):
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
-    sched._write_recovery_enabled = True
+    _set_recovery_enabled(sched, True)
     sched._reg_retries = 2
     sched._reg_seq = 1
     blocks = (object(),)
@@ -244,7 +517,7 @@ def _scheduler_for_retry(b, old_epoch, deadline):
     sched._reg_isolated = {}
     sched._reg_block_pool = Mock()
     sched._push_registration_deadlines = {RID: deadline}
-    sched._reg_registration_templates = {
+    sched._write_recovery.reg_registration_templates = {
         RID: dict(
             b.data,
             allocation_epoch=old_epoch,
@@ -252,9 +525,9 @@ def _scheduler_for_retry(b, old_epoch, deadline):
             reg_seq=1,
         )
     }
-    sched._write_retry_used = set()
-    sched._write_retry_rejections = []
-    sched._write_recovery_failures = {}
+    sched._write_recovery.retry_used = set()
+    sched._write_recovery.retry_rejections = []
+    sched._write_recovery.failures = {}
     sched._push_pending_registrations = {}
     sched._pending_reg_staged_at = {}
     return sched, blocks
@@ -388,7 +661,7 @@ def test_committed_write_failure_mints_one_bounded_generation(monkeypatch):
         # Old drained context is bounded and expires after the lease window.
         b.tick(960.0)
         assert (RID, old_epoch) not in b.d._recovery.draining
-        assert sched._write_retry_used == {RID}
+        assert sched._write_recovery.retry_used == {RID}
         # No second retry for the same request.
         meta2 = IluNixlPushConnector.build_connector_worker_meta(
             NS(connector_worker=b.d)
@@ -516,7 +789,7 @@ def test_unproven_drain_blocks_retry_and_keeps_isolation(monkeypatch):
     p = b.ps[1]
     # A released/failed handle without a native terminal state is unproven.
     b.start()
-    p._wr_generation_info[RID] = {
+    p._wr.generation_info[RID] = {
         "epoch": b.data["allocation_epoch"],
         "engine": "eng-d0",
         "remote_request_id": RID,
@@ -525,16 +798,16 @@ def test_unproven_drain_blocks_retry_and_keeps_isolation(monkeypatch):
         "submit_ambiguous": True,
         "registration": dict(b.data),
     }
-    p._wr_generation_plans[RID] = [_last_chunk_plan()]
-    p._wr_unproven.add((RID, b.data["allocation_epoch"]))
-    handled = p._wr_handle_write_failure(RID, ("eng-d0", RID, [0]))
+    p._wr.generation_plans[RID] = [_last_chunk_plan()]
+    p._wr.unproven.add((RID, b.data["allocation_epoch"]))
+    handled = p._wr.handle_write_failure(RID, ("eng-d0", RID, [0]))
     assert handled
     # DRAIN_UNPROVEN is locally non-retryable: it must not burn the Router's
     # shared reroute budget by calling /authorize.
     assert authorizer.calls == []
-    assert p._wr_failed_epochs[RID]["reason"] == "drain_unproven"
-    assert RID in p._wr_blocked_reqs
-    assert not p._wr_active
+    assert p._wr.failed_epochs[RID]["reason"] == "drain_unproven"
+    assert RID in p._wr.blocked_reqs
+    assert not p._wr.active
     assert b.retry_generations == []
 
 
@@ -545,7 +818,7 @@ def test_drain_deadline_without_all_writer_acks_never_mints_retry(monkeypatch):
     old_epoch = b.data["allocation_epoch"]
     state = b.d._recovery.pending[RID]
     for rank in (1, 7):
-        b.ps[rank]._wr_unproven.add((RID, old_epoch))
+        b.ps[rank]._wr.unproven.add((RID, old_epoch))
     b.d._recovery.consume(_tagged_result(old_epoch, 1, "RETRY"), 1)
     assert state.retry_requested and state.cancelling
     assert state.cancelled == {3, 5}
@@ -608,7 +881,7 @@ def test_cancel_before_retry_registration_enqueue_fences_new_epoch(monkeypatch):
         )
     )
     assert b.writes == writes_after_cancel
-    assert RID not in p._wr_replay
+    assert RID not in p._wr.replay
     assert old_epoch != new_epoch
 
 
@@ -618,7 +891,7 @@ def test_scheduler_rejects_retry_after_request_finished(monkeypatch):
     old_epoch = b.data["allocation_epoch"]
     deadline = time.perf_counter() + 480.0
     sched, _ = _scheduler_for_retry(b, old_epoch, deadline)
-    sched._reg_registration_templates.clear()
+    sched._write_recovery.reg_registration_templates.clear()
     meta = recovery_safety_meta = NS(
         write_retry_requests={(RID, old_epoch, 0)},
         write_failure_reasons={},
@@ -627,8 +900,8 @@ def test_scheduler_rejects_retry_after_request_finished(monkeypatch):
         NS(finished_recving=set(), kv_connector_worker_meta=meta)
     )
     assert sched._push_pending_registrations == {}
-    assert sched._write_retry_rejections
-    rid, epoch, reason = sched._write_retry_rejections[0]
+    assert sched._write_recovery.retry_rejections
+    rid, epoch, reason = sched._write_recovery.retry_rejections[0]
     assert (rid, epoch, reason) == (
         RID,
         old_epoch,
@@ -650,10 +923,10 @@ def test_old_topology_uses_existing_failure_path(monkeypatch, retries):
     state = b.d._recovery.pending[RID]
     assert not state.write_recovery_enabled
     p = b.ps[1]
-    info = p._wr_generation_info.get(RID)
+    info = p._wr.generation_info.get(RID)
     if info is not None:
-        assert not p._wr_capable(RID, info["registration"])
-        assert not p._wr_handle_write_failure(RID, ("eng-d0", RID, [0]))
+        assert not p._wr.capable(RID, info["registration"])
+        assert not p._wr.handle_write_failure(RID, ("eng-d0", RID, [0]))
     assert authorizer.calls == []
     assert b.retry_generations == []
     assert b.d._recovery.retry_requests.empty()
@@ -688,21 +961,21 @@ def test_permit_denied_fails_original_path_and_second_failure_is_bounded(
     b2.blocks()
     old_epoch = b2.data["allocation_epoch"]
     p = b2.ps[1]
-    info = dict(p._wr_generation_info[RID])
+    info = dict(p._wr.generation_info[RID])
     info.update(
         epoch="b" * 32,
         generation=1,
         registration=dict(info["registration"], reg_epoch="b" * 32),
     )
-    p._wr_generation_info[RID] = info
-    p._wr_retry_used.add(RID)
-    assert p._wr_handle_write_failure(RID, ("eng-d0", RID, [0]))
+    p._wr.generation_info[RID] = info
+    p._wr.retry_used.add(RID)
+    assert p._wr.handle_write_failure(RID, ("eng-d0", RID, [0]))
     assert len(authorizer2.calls) == 0
     # Worker records the failure for scheduler convergence; it does not issue
     # a second permit or a single-rank HTTP failure report on its own.
     assert authorizer2.failures == []
-    assert p._wr_failed_epochs[RID]["reason"] == "write_failed"
-    assert p._wr_failed_epochs[RID]["epoch"] == "b" * 32
+    assert p._wr.failed_epochs[RID]["reason"] == "write_failed"
+    assert p._wr.failed_epochs[RID]["epoch"] == "b" * 32
     assert old_epoch != "b" * 32
 
 
@@ -713,20 +986,20 @@ def test_source_kv_unavailable_signals_failure_without_authorize(monkeypatch):
     b.start()
     b.blocks()
     p = b.ps[1]
-    p._wr_generation_plans.pop(RID, None)
-    assert p._wr_handle_write_failure(RID, ("eng-d0", RID, [0]))
+    p._wr.generation_plans.pop(RID, None)
+    assert p._wr.handle_write_failure(RID, ("eng-d0", RID, [0]))
     # Source unavailability is locally non-retryable and must leave the
     # Router's shared reroute budget untouched.
     assert authorizer.calls == []
     assert authorizer.failures == []
-    assert p._wr_failed_epochs[RID]["reason"] == "source_kv_unavailable"
-    assert p._wr_failed_epochs[RID]["epoch"] == b.data["allocation_epoch"]
-    assert RID in p._wr_blocked_reqs
+    assert p._wr.failed_epochs[RID]["reason"] == "source_kv_unavailable"
+    assert p._wr.failed_epochs[RID]["epoch"] == b.data["allocation_epoch"]
+    assert RID in p._wr.blocked_reqs
     assert b.retry_generations == []
-    assert not p._wr_active
+    assert not p._wr.active
     # Source unavailable on a retry registration is also reported typed.
-    p._wr_remember_scopes({RID: _scope()})
-    p._wr_generation_info[RID] = {
+    p._wr.remember_scopes({RID: _scope()})
+    p._wr.generation_info[RID] = {
         "epoch": b.data["allocation_epoch"],
         "engine": "eng-d0",
         "remote_request_id": RID,
@@ -735,9 +1008,9 @@ def test_source_kv_unavailable_signals_failure_without_authorize(monkeypatch):
         "submit_ambiguous": False,
         "registration": dict(b.data),
     }
-    p._wr_retry_drained.add((RID, b.data["allocation_epoch"]))
+    p._wr.retry_drained.add((RID, b.data["allocation_epoch"]))
     new_epoch = "b" * 32
-    assert p._wr_handle_new_generation(
+    assert p._wr.handle_new_generation(
         RID,
         dict(
             b.data,
@@ -750,8 +1023,8 @@ def test_source_kv_unavailable_signals_failure_without_authorize(monkeypatch):
     )
     assert authorizer.calls == []
     assert authorizer.failures == []
-    assert p._wr_failed_epochs[RID]["epoch"] == new_epoch
-    assert p._wr_failed_epochs[RID]["reason"] == "source_kv_unavailable"
+    assert p._wr.failed_epochs[RID]["epoch"] == new_epoch
+    assert p._wr.failed_epochs[RID]["reason"] == "source_kv_unavailable"
 
 
 def test_scope_and_switch_contract():
@@ -808,50 +1081,49 @@ def test_staging_safe_state_query_tracks_stage_and_writes():
     state = worker.request_staging_safe_state(RID)
     assert not state["safe"] and state["inflight"]
     worker._sending_transfers.clear()
-    worker._wr_generation_info[RID] = {
+    worker._wr.generation_info[RID] = {
         "epoch": "a" * 32,
         "generation": 0,
     }
-    worker._wr_unproven.add((RID, "a" * 32))
+    worker._wr.unproven.add((RID, "a" * 32))
     state = worker.request_staging_safe_state(RID)
     assert not state["safe"] and state["unproven"]
 
 
 def test_store_load_recovery_gate_contract_with_worker_probe():
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
-    sched._write_recovery_enabled = True
-    sched._store_recovery_fenced = set()
-    sched._store_recovery_gate_states = {}
-    sched._store_recovery_probe_reqs = set()
-    sched._store_recovery_blocked_workers = set()
-    sched._store_recovery_reset_reqs = []
-    sched._store_recovery_generation = {}
+    _set_recovery_enabled(sched, True)
+    sched._store_recovery_gate.fenced = set()
+    sched._store_recovery_gate.gate_states = {}
+    sched._store_recovery_gate.probe_reqs = set()
+    sched._store_recovery_gate.blocked_workers = set()
+    sched._store_recovery_gate.reset_reqs = []
+    sched._store_recovery_gate.generation = {}
     sched._chunk_committed = set()
     sched._chunk_candidates = {}
     sched._chunk_blocks = {}
-    sched._store_recovery_blocked_reqs = set()
-    sched._store_recovery_no_write_ranks = {}
+    sched._store_recovery_gate.blocked_reqs = set()
+    sched._store_recovery_gate.no_write_ranks = {}
     rid = "req-gate"
     # No chunk was ever handed to workers: safe without any worker round trip.
     assert sched.store_load_recovery_gate(rid) == "safe"
-    assert rid in sched._store_recovery_fenced
-    assert not sched._store_recovery_probe_reqs
+    assert rid in sched._store_recovery_gate.fenced
+    assert not sched._store_recovery_gate.probe_reqs
 
     sched._chunk_committed = {rid}
     assert sched.store_load_recovery_gate(rid) == "pending"
-    assert rid in sched._store_recovery_probe_reqs
-    fence = sched._store_recovery_probe_fences[rid]
+    assert rid in sched._store_recovery_gate.probe_reqs
+    fence = sched._store_recovery_gate.probe_fences[rid]
     meta = sched.build_connector_meta(NS())
     assert meta.store_recovery_probes == (rid,)
     assert meta.store_recovery_probe_fences == {rid: fence}
 
     worker = _make_p_worker()
     worker._recovery = recovery.RegistrationRecovery(worker)
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
-    worker._wr_started_reqs.add(rid)
+    _set_recovery_enabled(worker, True)
+    worker._wr.started_reqs.add(rid)
     worker._stage_active[rid] = 1
-    worker._wr_probe_store_recovery(rid, fence)
+    worker._wr.probe_store_recovery(rid, fence)
     meta = IluNixlPushConnector.build_connector_worker_meta(NS(connector_worker=worker))
     assert meta.staging_states == {rid: "pending"}
     assert meta.staging_state_entries == {(rid, 0, fence, "pending")}
@@ -861,7 +1133,7 @@ def test_store_load_recovery_gate_contract_with_worker_probe():
     assert sched.store_load_recovery_gate(rid) == "pending"
 
     worker._stage_active.pop(rid)
-    worker._wr_probe_store_recovery(rid, fence)
+    worker._wr.probe_store_recovery(rid, fence)
     meta = IluNixlPushConnector.build_connector_worker_meta(NS(connector_worker=worker))
     assert meta.staging_states == {rid: "drained"}
     assert meta.staging_state_entries == {(rid, 0, fence, "drained")}
@@ -871,15 +1143,15 @@ def test_store_load_recovery_gate_contract_with_worker_probe():
     assert sched.store_load_recovery_gate(rid) == "drained"
 
     sched.on_store_load_recovered(rid)
-    assert rid not in sched._store_recovery_fenced
-    assert rid in sched._store_recovery_reset_reqs
-    assert sched._store_recovery_generation[rid] == 1
-    assert rid not in sched._store_recovery_probe_fences
+    assert rid not in sched._store_recovery_gate.fenced
+    assert rid in sched._store_recovery_gate.reset_reqs
+    assert sched._store_recovery_gate.generation[rid] == 1
+    assert rid not in sched._store_recovery_gate.probe_fences
 
     sched.on_store_load_recovery_blocked(rid)
     assert sched.store_load_recovery_gate(rid) == "blocked"
-    assert rid in sched._store_recovery_blocked_workers
-    assert rid not in sched._store_recovery_probe_fences
+    assert rid in sched._store_recovery_gate.blocked_workers
+    assert rid not in sched._store_recovery_gate.probe_fences
 
 
 def test_status_tokens_roundtrip_and_old_status_compat():
@@ -922,10 +1194,9 @@ def test_status_tokens_roundtrip_and_old_status_compat():
 
 def test_unhashable_handle_is_tracked_by_identity():
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    _set_recovery_enabled(worker, True)
     old_epoch = "a" * 32
-    worker._wr_generation_info[RID] = {
+    worker._wr.generation_info[RID] = {
         "epoch": old_epoch,
         "reg_seq": 1,
         "engine": "eng-d0",
@@ -936,12 +1207,12 @@ def test_unhashable_handle_is_tracked_by_identity():
         "registration": {},
     }
     handle = [1, 2]
-    worker._wr_note_submit(RID, handle)
-    assert not worker._wr_handle_drain_proven(RID, old_epoch)
-    worker._wr_note_handle_terminal(handle, True)
-    assert worker._wr_handle_drain_proven(RID, old_epoch)
-    worker._wr_unproven.add((RID, old_epoch))
-    assert not worker._wr_handle_drain_proven(RID, old_epoch)
+    worker._wr.note_submit(RID, handle)
+    assert not worker._wr.handle_drain_proven(RID, old_epoch)
+    worker._wr.note_handle_terminal(handle, True)
+    assert worker._wr.handle_drain_proven(RID, old_epoch)
+    worker._wr.unproven.add((RID, old_epoch))
+    assert not worker._wr.handle_drain_proven(RID, old_epoch)
 
 
 def test_new_generation_bind_rejection_does_not_deadlock():
@@ -950,8 +1221,7 @@ def test_new_generation_bind_rejection_does_not_deadlock():
     )
 
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    _set_recovery_enabled(worker, True)
     worker._worker_global_rank = 1
     old_epoch = "a" * 32
     new_epoch = "b" * 32
@@ -965,7 +1235,7 @@ def test_new_generation_bind_rejection_does_not_deadlock():
         remote_tp_size=1,
         remote_pp_size=1,
     )
-    worker._wr_generation_info[RID] = {
+    worker._wr.generation_info[RID] = {
         "epoch": old_epoch,
         "reg_seq": 1,
         "engine": "eng-d0",
@@ -975,9 +1245,9 @@ def test_new_generation_bind_rejection_does_not_deadlock():
         "submit_ambiguous": False,
         "registration": reg,
     }
-    worker._wr_generation_plans[RID] = [_last_chunk_plan(registration=reg)]
-    worker._wr_retry_drained.add((RID, old_epoch))
-    worker._wr_scopes = {RID: _scope()}
+    worker._wr.generation_plans[RID] = [_last_chunk_plan(registration=reg)]
+    worker._wr.retry_drained.add((RID, old_epoch))
+    worker._wr.scopes = {RID: _scope()}
     worker._bind_producer_locked = lambda *a, **k: False
     new_reg = dict(
         reg,
@@ -989,14 +1259,14 @@ def test_new_generation_bind_rejection_does_not_deadlock():
     result = {}
 
     def call():
-        result["value"] = worker._wr_handle_new_generation(RID, new_reg, None)
+        result["value"] = worker._wr.handle_new_generation(RID, new_reg, None)
 
     thread = Thread(target=call, daemon=True)
     thread.start()
     thread.join(2)
     assert not thread.is_alive()
     assert result.get("value") is True
-    assert RID in worker._wr_blocked_reqs
+    assert RID in worker._wr.blocked_reqs
 
 
 def test_retry_mint_waits_for_all_d_ranks(monkeypatch):
@@ -1006,7 +1276,7 @@ def test_retry_mint_waits_for_all_d_ranks(monkeypatch):
     deadline = time.perf_counter() + 480.0
     sched, _ = _scheduler_for_retry(b, old_epoch, deadline)
     sched.vllm_config.parallel_config.tensor_parallel_size = 2
-    sched._write_retry_pending = {}
+    sched._write_recovery.retry_pending = {}
     meta0 = NS(
         write_retry_requests={(RID, old_epoch, 0)},
         write_failure_reasons={},
@@ -1015,7 +1285,7 @@ def test_retry_mint_waits_for_all_d_ranks(monkeypatch):
         NS(finished_recving=set(), kv_connector_worker_meta=meta0)
     )
     assert sched._push_pending_registrations == {}
-    assert not sched._write_retry_rejections
+    assert not sched._write_recovery.retry_rejections
     meta1 = NS(
         write_retry_requests={(RID, old_epoch, 1)},
         write_failure_reasons={},
@@ -1029,12 +1299,12 @@ def test_retry_mint_waits_for_all_d_ranks(monkeypatch):
     expired = time.perf_counter() - 1.0
     sched2, _ = _scheduler_for_retry(b, old_epoch, expired)
     sched2.vllm_config.parallel_config.tensor_parallel_size = 2
-    sched2._write_retry_pending = {}
+    sched2._write_recovery.retry_pending = {}
     sched2._apply_registration_safety(
         NS(finished_recving=set(), kv_connector_worker_meta=meta0)
     )
     assert sched2._push_pending_registrations == {}
-    assert sched2._write_retry_rejections
+    assert sched2._write_recovery.retry_rejections
 
 
 def test_finished_sending_merges_two_generations_via_kv_output_aggregator():
@@ -1048,11 +1318,10 @@ def test_finished_sending_merges_two_generations_via_kv_output_aggregator():
     workers = []
     for rank in (0, 1):
         worker = _make_p_worker()
-        worker._write_recovery_enabled = True
-        worker._wr_ensure()
+        _set_recovery_enabled(worker, True)
         worker._worker_global_rank = rank
-        worker._wr_latest_reg[RID] = ("a" * 32, 1)
-        worker._wr_generation_info[RID] = {
+        worker._wr.latest_reg[RID] = ("a" * 32, 1)
+        worker._wr.generation_info[RID] = {
             "epoch": "a" * 32,
             "reg_seq": 1,
             "engine": "eng-d0",
@@ -1065,10 +1334,10 @@ def test_finished_sending_merges_two_generations_via_kv_output_aggregator():
         workers.append(worker)
     sched = _make_push_scheduler()
     sched.vllm_config.parallel_config.tensor_parallel_size = 2
-    sched._write_recovery_enabled = True
-    sched._write_generation_results = {}
-    sched._write_generation_released = {}
-    sched._write_recovery_release_pending = []
+    _set_recovery_enabled(sched, True)
+    sched._write_recovery.generation_results = {}
+    sched._write_recovery.generation_released = {}
+    sched._write_recovery.release_pending = []
     # Old generation: only writer 0 reports success; writer 1 is failed/retrying.
     workers[0]._report_source_write(RID, False)
     meta0 = IluNixlPushConnector.build_connector_worker_meta(
@@ -1082,11 +1351,11 @@ def test_finished_sending_merges_two_generations_via_kv_output_aggregator():
     merged = KVOutputAggregator(expected_finished_count=2).aggregate([out0, out1])
     sched._apply_registration_safety(merged.kv_connector_output)
     assert not merged.kv_connector_output.finished_sending
-    assert RID not in sched._write_generation_released
+    assert RID not in sched._write_recovery.generation_released
 
     # New generation: both writer ranks report success for the same final epoch.
     for worker in workers:
-        worker._wr_generation_info[RID].update(epoch="b" * 32, reg_seq=2)
+        worker._wr.generation_info[RID].update(epoch="b" * 32, reg_seq=2)
         worker._report_source_write(RID, False)
     metas = [
         IluNixlPushConnector.build_connector_worker_meta(NS(connector_worker=w))
@@ -1099,14 +1368,14 @@ def test_finished_sending_merges_two_generations_via_kv_output_aggregator():
     merged2 = KVOutputAggregator(expected_finished_count=2).aggregate(outputs)
     sched._apply_registration_safety(merged2.kv_connector_output)
     assert not merged2.kv_connector_output.finished_sending
-    assert sched._write_generation_released[RID] == ("b" * 32, 2)
-    assert sched._write_recovery_release_pending == [RID]
-    assert RID not in sched._write_generation_results
+    assert sched._write_recovery.generation_released[RID] == ("b" * 32, 2)
+    assert sched._write_recovery.release_pending == [RID]
+    assert RID not in sched._write_recovery.generation_results
 
     # Workers complete release through their normal get_transfer_results path.
     rel_meta = IluNixlPushConnectorMetadata()
-    rel_meta.write_recovery_release_reqs = tuple(sched._write_recovery_release_pending)
-    sched._write_recovery_release_pending.clear()
+    rel_meta.write_recovery_release_reqs = tuple(sched._write_recovery.release_pending)
+    sched._write_recovery.release_pending.clear()
     for worker in workers:
         worker._reqs_to_send[RID] = time.perf_counter() + 30.0
         worker.start_load_kv(rel_meta)
@@ -1131,9 +1400,9 @@ def test_finished_sending_merges_two_generations_via_kv_output_aggregator():
     )
     sched._apply_registration_safety(late)
     assert not late.finished_sending
-    assert not sched._write_recovery_release_pending
-    assert RID not in sched._write_generation_results
-    assert sched._write_generation_released[RID] == ("b" * 32, 2)
+    assert not sched._write_recovery.release_pending
+    assert RID not in sched._write_recovery.generation_results
+    assert sched._write_recovery.generation_released[RID] == ("b" * 32, 2)
 
 
 def test_retry_drain_native_poll_exception_never_acks_or_mints(monkeypatch):
@@ -1156,12 +1425,12 @@ def test_retry_drain_native_poll_exception_never_acks_or_mints(monkeypatch):
         cancel_reg, 0.0, retry_generation=True, producer=RID
     )
     p._draining_d_cancels = {RID: record}
-    p._wr_retry_drain = {RID: record}
+    p._wr.retry_drain = {RID: record}
     p._cancel_ack_inflight_sends = {RID}
     handle = (0, 1, b"write")
     p._sending_transfers[RID] = [handle]
     p._inflight_send_targets[RID] = ("eng-d0", RID, [0])
-    p._wr_handle_owner[id(handle)] = (handle, RID, old_epoch)
+    p._wr.handle_owner[id(handle)] = (handle, RID, old_epoch)
     p.nixl_wrapper.check_xfer_state = Mock(side_effect=RuntimeError("native poll"))
     p.nixl_wrapper.release_xfer_handle = Mock()
     p._cuda_device_id = 0
@@ -1171,49 +1440,21 @@ def test_retry_drain_native_poll_exception_never_acks_or_mints(monkeypatch):
     p._push_writer_thread.start()
     try:
         wait_for(lambda: RID not in p._sending_transfers)
-        wait_for(lambda: bool(p._wr_unproven))
+        wait_for(lambda: bool(p._wr.unproven))
         assert p.nixl_wrapper.release_xfer_handle.called
-        assert (RID, old_epoch) not in p._wr_retry_drained
+        assert (RID, old_epoch) not in p._wr.retry_drained
         assert b.results[1, "CANCEL"] == 0
         assert b.retry_generations == []
-        assert RID in p._draining_d_cancels
+        # Unproven drain must pop _draining_d_cancels (no leak) while retaining
+        # the TTL-bounded _cancelled_d_regs fence.
+        assert RID not in p._draining_d_cancels
+        assert registration_key(cancel_reg) in p._cancelled_d_regs
     finally:
         stop_reaping(p)
 
 
 def _init_gate_scheduler(sched):
-    sched._write_recovery_enabled = True
-    sched._store_recovery_fenced = set()
-    sched._store_recovery_gate_states = {}
-    sched._store_recovery_probe_reqs = set()
-    sched._store_recovery_blocked_workers = set()
-    sched._store_recovery_reset_reqs = []
-    sched._store_recovery_generation = {}
-    sched._store_recovery_probe_fences = {}
-    sched._store_recovery_probe_fence_seq = 0
-    sched._reg_isolated = {}
-    sched._recovery_report_scopes = {}
-    sched._recovery_report_reasons = {}
-    sched._recovery_report_evidence = {}
-    sched._recovery_evidence_reported = {}
-    sched._recovery_evidence_deadlines = {}
-    sched._recovery_evidence_epochs = {}
-    sched._write_recovery_failure_epochs = {}
-    sched._store_recovery_had_chunks_reqs = set()
-    sched._store_recovery_finished_reqs = set()
-    sched._store_recovery_pending_cleanup = set()
-    sched._store_recovery_blocked_reqs = set()
-    sched._store_recovery_no_write_ranks = {}
-    sched._store_recovered_reqs = set()
-    sched._producer_admitted_at = {}
-    sched._pool_recorded_blocks = {}
-    sched._write_retry_used = set()
-    sched._write_retry_rejections = []
-    sched._write_recovery_failures = {}
-    sched._write_retry_pending = {}
-    sched._write_generation_results = {}
-    sched._write_generation_released = {}
-    sched._write_recovery_release_pending = []
+    _set_recovery_enabled(sched, True)
     sched._kv_lease_duration = 30
     return sched
 
@@ -1226,9 +1467,9 @@ def test_gate_probe_and_fence_survive_aborted_request_finished():
     sched._chunk_committed.add(rid)
     sched._producer_admitted_at[rid] = time.perf_counter()
     assert sched.store_load_recovery_gate(rid) == "pending"
-    assert rid in sched._store_recovery_probe_reqs
-    assert rid in sched._store_recovery_fenced
-    fence = sched._store_recovery_probe_fences[rid]
+    assert rid in sched._store_recovery_gate.probe_reqs
+    assert rid in sched._store_recovery_gate.fenced
+    fence = sched._store_recovery_gate.probe_fences[rid]
 
     req = NS(
         request_id=rid,
@@ -1237,9 +1478,9 @@ def test_gate_probe_and_fence_survive_aborted_request_finished():
         kv_transfer_params={"do_remote_decode": True},
     )
     sched.request_finished(req, ((1, 2),))
-    assert rid in sched._store_recovery_probe_reqs
-    assert rid in sched._store_recovery_fenced
-    assert rid in sched._store_recovery_finished_reqs
+    assert rid in sched._store_recovery_gate.probe_reqs
+    assert rid in sched._store_recovery_gate.fenced
+    assert rid in sched._store_recovery_gate.finished_reqs
     assert sched.store_load_recovery_gate(rid) == "pending"
 
     from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadata import (
@@ -1258,7 +1499,7 @@ def test_gate_probe_and_fence_survive_aborted_request_finished():
 
     sched.on_store_load_recovery_blocked(rid)
     assert sched.store_load_recovery_gate(rid) == "blocked"
-    assert rid in sched._store_recovery_pending_cleanup
+    assert rid in sched._store_recovery_gate.pending_cleanup
 
 
 def test_started_host_staging_probe_is_pending_without_prior_wr_init():
@@ -1269,7 +1510,7 @@ def test_started_host_staging_probe_is_pending_without_prior_wr_init():
     )
 
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
+    _set_recovery_enabled(worker, True)
     worker._host_staging_producer = True
     worker._stage_inbox = queue.Queue()
     worker._record_chunk_event = lambda: None
@@ -1285,12 +1526,12 @@ def test_started_host_staging_probe_is_pending_without_prior_wr_init():
     )
     assert not hasattr(worker, "_wr_started_reqs")
     worker.finish_chunked_bulk_forward()
-    assert RID in worker._wr_started_reqs
+    assert RID in worker._wr.started_reqs
     assert worker._stage_active[RID] == 1
 
     worker._stage_active[RID] = 1
-    worker._wr_started_reqs.discard(RID)
-    assert worker._store_recovery_gate_state(RID) == "pending"
+    worker._wr.started_reqs.discard(RID)
+    assert worker._wr.store_recovery_gate_state(RID) == "pending"
 
 
 def test_write_recovery_topology_and_expected_ranks():
@@ -1310,9 +1551,9 @@ def test_write_recovery_topology_and_expected_ranks():
     sched = _make_push_scheduler()
     sched.vllm_config.parallel_config.tensor_parallel_size = 2
     sched.vllm_config.parallel_config.pipeline_parallel_size = 2
-    assert sched._write_recovery_expected_ranks() == 4
+    assert sched._write_recovery.expected_ranks() == 4
     sched.vllm_config.parallel_config.prefill_context_parallel_size = 2
-    assert sched._write_recovery_expected_ranks() == 0
+    assert sched._write_recovery.expected_ranks() == 0
 
 
 def test_finished_sending_waits_for_all_p_ranks_including_empty_pp():
@@ -1322,12 +1563,11 @@ def test_finished_sending_waits_for_all_p_ranks_including_empty_pp():
     workers = []
     for rank in range(3):
         worker = _make_p_worker()
-        worker._write_recovery_enabled = True
-        worker._wr_ensure()
+        _set_recovery_enabled(worker, True)
         worker._worker_global_rank = rank
-        worker._wr_latest_reg[RID] = ("a" * 32, 1)
+        worker._wr.latest_reg[RID] = ("a" * 32, 1)
         if rank < 2:
-            worker._wr_generation_info[RID] = {
+            worker._wr.generation_info[RID] = {
                 "epoch": "a" * 32,
                 "reg_seq": 1,
                 "engine": "eng-d0",
@@ -1365,11 +1605,11 @@ def test_finished_sending_waits_for_all_p_ranks_including_empty_pp():
     )
     sched._apply_registration_safety(merged2.kv_connector_output)
     assert not merged2.kv_connector_output.finished_sending
-    assert sched._write_generation_released[RID] == ("a" * 32, 1)
-    assert sched._write_recovery_release_pending == [RID]
+    assert sched._write_recovery.generation_released[RID] == ("a" * 32, 1)
+    assert sched._write_recovery.release_pending == [RID]
     rel_meta = IluNixlPushConnectorMetadata()
-    rel_meta.write_recovery_release_reqs = tuple(sched._write_recovery_release_pending)
-    sched._write_recovery_release_pending.clear()
+    rel_meta.write_recovery_release_reqs = tuple(sched._write_recovery.release_pending)
+    sched._write_recovery.release_pending.clear()
     for worker in workers:
         worker._reqs_to_send[RID] = time.perf_counter() + 30.0
         worker.start_load_kv(rel_meta)
@@ -1392,7 +1632,7 @@ def test_legacy_registration_keeps_no_write_rank_on_old_path():
 
     for blocks_first in (False, True):
         worker = _make_p_worker()
-        worker._write_recovery_enabled = True
+        _set_recovery_enabled(worker, True)
         worker._empty_producer_rank = True
         worker._is_predictable_empty_producer = lambda: True
         worker._recovery = NS(limit=2)
@@ -1429,7 +1669,7 @@ def test_staging_probe_requires_current_fence_and_all_p_ranks():
     sched._chunk_committed.add(RID)
     sched._producer_admitted_at[RID] = time.perf_counter()
     assert sched.store_load_recovery_gate(RID) == "pending"
-    fence = sched._store_recovery_probe_fences[RID]
+    fence = sched._store_recovery_gate.probe_fences[RID]
     assert fence > 0
     # With no healthy requests the engine still has to step the scheduler so
     # the probe reaches workers; the probe carries the active fence token.
@@ -1458,7 +1698,7 @@ def test_staging_probe_requires_current_fence_and_all_p_ranks():
         )
     )
     assert sched.store_load_recovery_gate(RID) == "pending"
-    assert RID in sched._store_recovery_probe_reqs
+    assert RID in sched._store_recovery_gate.probe_reqs
     sched._apply_registration_safety(
         NS(
             finished_recving=set(),
@@ -1475,7 +1715,7 @@ def test_staging_probe_requires_current_fence_and_all_p_ranks():
         )
     )
     assert sched.store_load_recovery_gate(RID) == "drained"
-    assert RID not in sched._store_recovery_probe_reqs
+    assert RID not in sched._store_recovery_gate.probe_reqs
     assert sched.has_pending_push_work() is False
 
     # A new generation gets a fresh fence; stale reports from the old fence
@@ -1484,7 +1724,7 @@ def test_staging_probe_requires_current_fence_and_all_p_ranks():
     sched._chunk_committed.add(RID)
     sched._producer_admitted_at[RID] = time.perf_counter()
     assert sched.store_load_recovery_gate(RID) == "pending"
-    new_fence = sched._store_recovery_probe_fences[RID]
+    new_fence = sched._store_recovery_gate.probe_fences[RID]
     assert new_fence != fence
     stale = RegistrationSafety(
         staging_states={RID: "drained"},
@@ -1519,13 +1759,12 @@ def test_staging_probe_requires_current_fence_and_all_p_ranks():
 def test_worker_probe_rejects_stale_fence():
     worker = _make_p_worker()
     worker._recovery = recovery.RegistrationRecovery(worker)
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
-    worker._wr_started_reqs.add(RID)
+    _set_recovery_enabled(worker, True)
+    worker._wr.started_reqs.add(RID)
     worker._stage_active[RID] = 1
-    worker._wr_probe_store_recovery(RID, 5)
-    worker._wr_probe_store_recovery(RID, 3)
-    assert worker._wr_probe_fence[RID] == 5
+    worker._wr.probe_store_recovery(RID, 5)
+    worker._wr.probe_store_recovery(RID, 3)
+    assert worker._wr.probe_fence[RID] == 5
     queue_obj = worker._recovery.staging_states
     assert queue_obj.get_nowait() == (RID, "pending", 5)
     assert queue_obj.empty()
@@ -1537,16 +1776,16 @@ def test_write_recovery_expected_ranks_modelzoo_topologies():
     # P: PP8/TP1 -> 8 participating writer ranks.
     parallel.pipeline_parallel_size = 8
     parallel.tensor_parallel_size = 1
-    assert sched._write_recovery_expected_ranks() == 8
+    assert sched._write_recovery.expected_ranks() == 8
     # D: DP16/TP1 -> one replica's ranks only; a request belongs to one replica.
     parallel.pipeline_parallel_size = 1
     parallel.tensor_parallel_size = 1
     parallel.data_parallel_size = 16
     parallel.data_parallel_rank = 7
-    assert sched._write_recovery_expected_ranks() == 1
+    assert sched._write_recovery.expected_ranks() == 1
     # Unsupported PCP/DCP topologies never advertise rank counts.
     parallel.prefill_context_parallel_size = 2
-    assert sched._write_recovery_expected_ranks() == 0
+    assert sched._write_recovery.expected_ranks() == 0
 
 
 def test_prefill_leg_evidence_requires_all_rank_drain_proof():
@@ -1563,10 +1802,9 @@ def test_prefill_leg_evidence_requires_all_rank_drain_proof():
     workers = []
     for rank in (0, 1):
         worker = _make_p_worker()
-        worker._write_recovery_enabled = True
-        worker._wr_ensure()
+        _set_recovery_enabled(worker, True)
         worker._worker_global_rank = rank
-        worker._wr_generation_info[RID] = {
+        worker._wr.generation_info[RID] = {
             "epoch": epoch,
             "reg_seq": 1,
             "engine": "eng-d0",
@@ -1577,14 +1815,14 @@ def test_prefill_leg_evidence_requires_all_rank_drain_proof():
             "registration": {},
         }
         workers.append(worker)
-    workers[0]._wr_note_failed_epoch(RID, epoch, "source_kv_unavailable")
+    workers[0]._wr.note_failed_epoch(RID, epoch, "source_kv_unavailable")
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
     sched.vllm_config.parallel_config.tensor_parallel_size = 2
-    sched._write_recovery_enabled = True
+    _set_recovery_enabled(sched, True)
     reporter = FakeAuthorizer(lambda _scope, _failure: "deny")
-    sched._write_recovery_authorizer = reporter
-    sched._write_recovery_executor = None
-    sched._recovery_report_scopes[RID] = _scope()
+    sched._write_recovery.authorizer = reporter
+    sched._write_recovery.executor = None
+    sched._write_recovery.report_scopes[RID] = _scope()
 
     def deliver():
         metas = [
@@ -1615,16 +1853,16 @@ def test_prefill_leg_evidence_requires_all_rank_drain_proof():
     assert scope.route_attempt_id != failure.epoch
     probe_meta = sched.build_connector_meta(NS())
     assert (RID, epoch) in probe_meta.write_recovery_evidence_probes
-    workers[1]._wr_probe_failed_epoch(RID, epoch)
+    workers[1]._wr.probe_failed_epoch(RID, epoch)
 
     # A released handle without native drain proof keeps the leg unproven; a
     # single rank's proof cannot satisfy a two-rank leg.
-    workers[1]._wr_unproven.add((RID, epoch))
+    workers[1]._wr.unproven.add((RID, epoch))
     deliver()
     assert len(reporter.failures) == 1
 
     # All participating writer ranks report native drain -> terminated proof.
-    workers[1]._wr_unproven.discard((RID, epoch))
+    workers[1]._wr.unproven.discard((RID, epoch))
     deliver()
     assert len(reporter.failures) == 2
     _scope2, failure2, leg2, evidence2 = reporter.failures[1]
@@ -1665,11 +1903,11 @@ def test_decode_leg_evidence_from_real_drain_lifecycle(monkeypatch):
         _stop_writers(b)
 
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_consumer"))
-    sched._write_recovery_enabled = True
+    _set_recovery_enabled(sched, True)
     reporter = FakeAuthorizer(lambda _scope, _failure: "deny")
-    sched._write_recovery_authorizer = reporter
-    sched._write_recovery_executor = None
-    sched._recovery_report_scopes[RID] = _scope()
+    sched._write_recovery.authorizer = reporter
+    sched._write_recovery.executor = None
+    sched._write_recovery.report_scopes[RID] = _scope()
     sched._apply_registration_safety(
         NS(finished_recving=set(), kv_connector_worker_meta=meta)
     )
@@ -1697,20 +1935,19 @@ def test_decode_leg_isolation_requires_scheduler_held_blocks_and_all_ranks():
     workers = []
     for rank in (0, 1):
         worker = _make_d_worker()
-        worker._write_recovery_enabled = True
-        worker._wr_ensure()
+        _set_recovery_enabled(worker, True)
         worker._worker_global_rank = rank
         worker._recovery = recovery.RegistrationRecovery(worker)
         worker._recovery._isolated_epochs[(RID, epoch)] = time.perf_counter() + 100
-        worker._wr_note_failed_epoch(RID, epoch, "drain_unproven")
+        worker._wr.note_failed_epoch(RID, epoch, "drain_unproven")
         workers.append(worker)
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_consumer"))
     sched.vllm_config.parallel_config.tensor_parallel_size = 2
-    sched._write_recovery_enabled = True
+    _set_recovery_enabled(sched, True)
     reporter = FakeAuthorizer(lambda _scope, _failure: "deny")
-    sched._write_recovery_authorizer = reporter
-    sched._write_recovery_executor = None
-    sched._recovery_report_scopes[RID] = _scope()
+    sched._write_recovery.authorizer = reporter
+    sched._write_recovery.executor = None
+    sched._write_recovery.report_scopes[RID] = _scope()
 
     def deliver(ranks=(0, 1)):
         metas = [
@@ -1763,8 +2000,7 @@ def test_failed_epoch_probe_fences_unsent_downstream_pp_rank():
     )
 
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    _set_recovery_enabled(worker, True)
     worker._worker_global_rank = 2
     worker.pp_rank = 2
     epoch = "a" * 32
@@ -1790,15 +2026,15 @@ def test_failed_epoch_probe_fences_unsent_downstream_pp_rank():
         is_last_chunk=True,
     )
     worker._chunk_inc_pending_locked(RID)
-    assert worker._wr_failed_epoch_state(RID, epoch) == "unproven"
+    assert worker._wr.failed_epoch_state(RID, epoch) == "unproven"
     assert not worker.request_staging_safe_state(RID)["safe"]
 
-    worker._wr_probe_failed_epoch(RID, epoch)
+    worker._wr.probe_failed_epoch(RID, epoch)
     assert RID in worker._stopped_producers
-    assert RID in worker._wr_blocked_reqs
+    assert RID in worker._wr.blocked_reqs
     assert RID not in worker._pending_d_registrations
     assert (RID, 0) not in worker._chunk_pending
-    assert worker._wr_failed_epoch_state(RID, epoch) == "terminated"
+    assert worker._wr.failed_epoch_state(RID, epoch) == "terminated"
 
     # Later arming/submission for this downstream rank stays fenced.
     worker._ordered_local_layers = lambda: ("layer0",)
@@ -1819,17 +2055,16 @@ def test_failed_epoch_probe_fences_unsent_downstream_pp_rank():
     assert worker._do_start_push_kv(RID, ((12, 13),), reg) is None
     worker.nixl_wrapper.make_prepped_xfer.assert_not_called()
     worker.nixl_wrapper.transfer.assert_not_called()
-    assert RID not in worker._wr_started_reqs
+    assert RID not in worker._wr.started_reqs
 
 
 def test_unproven_epoch_probe_stays_unproven_after_eviction_and_finalize():
     epoch = "a" * 32
     for finalize in (False, True):
         worker = _make_p_worker()
-        worker._write_recovery_enabled = True
-        worker._wr_ensure()
+        _set_recovery_enabled(worker, True)
         worker._worker_global_rank = 0
-        worker._wr_generation_info[RID] = {
+        worker._wr.generation_info[RID] = {
             "epoch": epoch,
             "reg_seq": 1,
             "engine": "eng-d0",
@@ -1840,16 +2075,16 @@ def test_unproven_epoch_probe_stays_unproven_after_eviction_and_finalize():
             "registration": {},
         }
         handle = (0, 1, b"write")
-        worker._wr_note_submit(RID, handle)
+        worker._wr.note_submit(RID, handle)
         # check_xfer_state exception path marks the handle/epoch unproven.
-        worker._wr_note_handle_terminal(handle, False)
-        assert (RID, epoch) in worker._wr_unproven
+        worker._wr.note_handle_terminal(handle, False)
+        assert (RID, epoch) in worker._wr.unproven
         if finalize:
-            worker._wr_finalize_local_failure(RID)
+            worker._wr.finalize_local_failure(RID)
         else:
             worker._evict_finished_request(RID)
-        worker._wr_probe_failed_epoch(RID, epoch)
-        assert worker._wr_failed_epoch_state(RID, epoch) == "unproven"
+        worker._wr.probe_failed_epoch(RID, epoch)
+        assert worker._wr.failed_epoch_state(RID, epoch) == "unproven"
 
 
 def test_local_nonretryable_failures_skip_authorize_and_report_p_leg():
@@ -1864,11 +2099,11 @@ def test_local_nonretryable_failures_skip_authorize_and_report_p_leg():
         sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
         sched.vllm_config.parallel_config.tensor_parallel_size = 1
         sched.vllm_config.parallel_config.pipeline_parallel_size = 1
-        sched._write_recovery_enabled = True
+        _set_recovery_enabled(sched, True)
         reporter = StrictRouterAuthorizer(PermitDecision.DENY)
-        sched._write_recovery_authorizer = reporter
-        sched._write_recovery_executor = None
-        sched._recovery_report_scopes[RID] = _scope()
+        sched._write_recovery.authorizer = reporter
+        sched._write_recovery.executor = None
+        sched._write_recovery.report_scopes[RID] = _scope()
         meta = IluNixlPushConnector.build_connector_worker_meta(
             NS(connector_worker=worker)
         )
@@ -1881,10 +2116,10 @@ def test_local_nonretryable_failures_skip_authorize_and_report_p_leg():
     # SOURCE_KV_UNAVAILABLE: never calls authorize, reports via Scheduler.
     authorizer = StrictRouterAuthorizer(PermitDecision.DENY)
     worker, emitted, _reg = _make_write_recovery_worker(authorizer)
-    worker._wr_generation_plans[RID] = []
-    assert worker._wr_handle_write_failure(RID, ("eng-d0", RID, [0]))
+    worker._wr.generation_plans[RID] = []
+    assert worker._wr.handle_write_failure(RID, ("eng-d0", RID, [0]))
     assert authorizer.calls == []
-    assert worker._wr_failed_epochs[RID]["reason"] == "source_kv_unavailable"
+    assert worker._wr.failed_epochs[RID]["reason"] == "source_kv_unavailable"
     assert any(
         kwargs.get("reason") is WriteFailureReason.SOURCE_KV_UNAVAILABLE
         for _args, kwargs in emitted
@@ -1901,11 +2136,11 @@ def test_local_nonretryable_failures_skip_authorize_and_report_p_leg():
     # DRAIN_UNPROVEN: never calls authorize, reports via Scheduler.
     authorizer2 = StrictRouterAuthorizer(PermitDecision.DENY)
     worker2, emitted2, _reg2 = _make_write_recovery_worker(authorizer2)
-    epoch = worker2._wr_generation_info[RID]["epoch"]
-    worker2._wr_mark_unproven(RID, epoch)
-    assert worker2._wr_handle_write_failure(RID, ("eng-d0", RID, [0]))
+    epoch = worker2._wr.generation_info[RID]["epoch"]
+    worker2._wr.mark_unproven(RID, epoch)
+    assert worker2._wr.handle_write_failure(RID, ("eng-d0", RID, [0]))
     assert authorizer2.calls == []
-    assert worker2._wr_failed_epochs[RID]["reason"] == "drain_unproven"
+    assert worker2._wr.failed_epochs[RID]["reason"] == "drain_unproven"
     assert any(
         kwargs.get("reason") is WriteFailureReason.DRAIN_UNPROVEN
         for _args, kwargs in emitted2
@@ -1921,10 +2156,10 @@ def test_local_nonretryable_failures_skip_authorize_and_report_p_leg():
     # _wr_report_failure and reaches Scheduler reporting.
     authorizer3 = StrictRouterAuthorizer(PermitDecision.DENY)
     worker3, emitted3, _reg3 = _make_write_recovery_worker(authorizer3)
-    assert worker3._wr_handle_write_failure(RID, ("eng-d0", RID, [0]))
+    assert worker3._wr.handle_write_failure(RID, ("eng-d0", RID, [0]))
     assert len(authorizer3.calls) == 1
     assert authorizer3.calls[0][1].reason is WriteFailureReason.WRITE_FAILED
-    assert worker3._wr_failed_epochs[RID]["reason"] == "budget_denied"
+    assert worker3._wr.failed_epochs[RID]["reason"] == "budget_denied"
     assert any(
         kwargs.get("reason") is WriteFailureReason.BUDGET_DENIED
         for _args, kwargs in emitted3
@@ -1961,7 +2196,7 @@ def test_multichunk_first_chunk_failure_reports_source_unavailable():
         is_last_chunk=False,
         registration=dict(reg, request_id=f"{_CHUNK_PROGRESS_PREFIX}0:{RID}"),
     )
-    worker._wr_generation_plans[RID] = [first]
+    worker._wr.generation_plans[RID] = [first]
     worker._chunk_expected_layers[(RID, 1)] = ("layer1",)
     worker._chunk_pending[(RID, 1)] = ChunkPushReqMeta(
         local_block_ids=((12, 13),),
@@ -1973,26 +2208,26 @@ def test_multichunk_first_chunk_failure_reports_source_unavailable():
     )
     worker._chunk_inc_pending_locked(RID)
     retry_drain_calls = []
-    worker._wr_begin_retry_drain = lambda *a, **k: retry_drain_calls.append((a, k))
-    assert worker._wr_handle_write_failure(RID, ("eng-d0", RID, [0]))
+    worker._wr.begin_retry_drain = lambda *a, **k: retry_drain_calls.append((a, k))
+    assert worker._wr.handle_write_failure(RID, ("eng-d0", RID, [0]))
     assert authorizer.calls == []
     assert retry_drain_calls == []
-    assert worker._wr_failed_epochs[RID]["reason"] == "source_kv_unavailable"
+    assert worker._wr.failed_epochs[RID]["reason"] == "source_kv_unavailable"
     assert any(
         kwargs.get("reason") is WriteFailureReason.SOURCE_KV_UNAVAILABLE
         for _args, kwargs in emitted
     )
-    assert RID not in worker._wr_replay
-    assert RID in worker._wr_blocked_reqs
+    assert RID not in worker._wr.replay
+    assert RID in worker._wr.blocked_reqs
 
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
     sched.vllm_config.parallel_config.tensor_parallel_size = 1
     sched.vllm_config.parallel_config.pipeline_parallel_size = 1
-    sched._write_recovery_enabled = True
+    _set_recovery_enabled(sched, True)
     reporter = StrictRouterAuthorizer(PermitDecision.DENY)
-    sched._write_recovery_authorizer = reporter
-    sched._write_recovery_executor = None
-    sched._recovery_report_scopes[RID] = _scope()
+    sched._write_recovery.authorizer = reporter
+    sched._write_recovery.executor = None
+    sched._write_recovery.report_scopes[RID] = _scope()
     meta = IluNixlPushConnector.build_connector_worker_meta(NS(connector_worker=worker))
     assert meta is not None
     sched._apply_registration_safety(
@@ -2010,51 +2245,56 @@ def test_store_recovery_gate_4096_pressure_keeps_active_probe():
     sched._chunk_committed.add(rid)
     sched._producer_admitted_at[rid] = time.perf_counter()
     assert sched.store_load_recovery_gate(rid) == "pending"
-    assert rid in sched._store_recovery_probe_reqs
-    assert sched._store_recovery_probe_fences[rid] > 0
-    sched._cleanup_write_recovery_request(rid, preserve_gate=True)
-    assert rid in sched._store_recovery_finished_reqs
+    assert rid in sched._store_recovery_gate.probe_reqs
+    assert sched._store_recovery_gate.probe_fences[rid] > 0
+    sched._write_recovery.clear_request(rid)
+    sched._store_recovery_gate.clear_on_request_finished(rid, preserve_gate=True)
+    assert rid in sched._store_recovery_gate.finished_reqs
 
-    sched._store_recovery_had_chunks_reqs.update(f"old-{i}" for i in range(4096))
-    sched._store_recovery_finished_reqs.update(f"old-f-{i}" for i in range(4096))
+    sched._store_recovery_gate.had_chunks_reqs.update(f"old-{i}" for i in range(4096))
+    sched._store_recovery_gate.finished_reqs.update(f"old-f-{i}" for i in range(4096))
     for i in range(32):
         new_rid = f"pressure-{i}"
         sched._chunk_committed.add(new_rid)
         sched._producer_admitted_at[new_rid] = time.perf_counter()
         assert sched.store_load_recovery_gate(new_rid) == "pending"
-        sched._cleanup_write_recovery_request(new_rid, preserve_gate=True)
+        sched._write_recovery.clear_request(new_rid)
+        sched._store_recovery_gate.clear_on_request_finished(
+            new_rid, preserve_gate=True
+        )
 
-    assert rid in sched._store_recovery_had_chunks_reqs
-    assert rid in sched._store_recovery_finished_reqs
-    assert rid in sched._store_recovery_probe_reqs
-    assert rid in sched._store_recovery_fenced
+    assert rid in sched._store_recovery_gate.had_chunks_reqs
+    assert rid in sched._store_recovery_gate.finished_reqs
+    assert rid in sched._store_recovery_gate.probe_reqs
+    assert rid in sched._store_recovery_gate.fenced
     assert sched.store_load_recovery_gate(rid) == "pending"
     assert any(
-        f"old-{i}" not in sched._store_recovery_had_chunks_reqs for i in range(4096)
+        f"old-{i}" not in sched._store_recovery_gate.had_chunks_reqs
+        for i in range(4096)
     )
     assert any(
-        f"old-f-{i}" not in sched._store_recovery_finished_reqs for i in range(4096)
+        f"old-f-{i}" not in sched._store_recovery_gate.finished_reqs
+        for i in range(4096)
     )
     # Active probe/fenced state alone keeps had_chunks true even if the
     # bookkeeping set entry was lost.
-    sched._store_recovery_had_chunks_reqs.discard(rid)
-    assert sched._store_recovery_had_chunks(rid) is True
+    sched._store_recovery_gate.had_chunks_reqs.discard(rid)
+    assert sched._store_recovery_gate._had_chunks(rid) is True
     assert sched.store_load_recovery_gate(rid) == "pending"
-    sched._cleanup_store_recovery_gate(rid)
-    assert rid not in sched._store_recovery_finished_reqs
-    assert rid not in sched._store_recovery_had_chunks_reqs
+    sched._store_recovery_gate.clear(rid)
+    assert rid not in sched._store_recovery_gate.finished_reqs
+    assert rid not in sched._store_recovery_gate.had_chunks_reqs
 
 
 def test_wr_state_lock_survives_concurrent_handle_and_transfer_churn():
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    _set_recovery_enabled(worker, True)
     worker._worker_global_rank = 0
     epoch = "a" * 32
-    worker._wr_record_fenced_epoch(RID, epoch)
+    worker._wr.record_fenced_epoch(RID, epoch)
 
     def seed_generation():
-        worker._wr_record_plan(
+        worker._wr.record_plan(
             RID,
             [[1]],
             {
@@ -2074,10 +2314,10 @@ def test_wr_state_lock_survives_concurrent_handle_and_transfer_churn():
             for i in range(300):
                 for j in range(16):
                     handle = (i, j)
-                    worker._wr_note_submit(RID, handle)
+                    worker._wr.note_submit(RID, handle)
                     with worker._sending_transfers_lock:
                         worker._sending_transfers[RID] = [handle]
-                worker._wr_clear_request(RID)
+                worker._wr.clear_request(RID)
                 with worker._sending_transfers_lock:
                     worker._sending_transfers.pop(RID, None)
                 seed_generation()
@@ -2089,7 +2329,7 @@ def test_wr_state_lock_survives_concurrent_handle_and_transfer_churn():
     def query():
         try:
             while not done.is_set():
-                worker._wr_failed_epoch_state(RID, epoch)
+                worker._wr.failed_epoch_state(RID, epoch)
                 worker.request_staging_safe_state(RID)
                 IluNixlPushConnector.build_connector_worker_meta(
                     NS(connector_worker=worker)
@@ -2158,8 +2398,7 @@ def test_chunk_deferred_concurrent_cleanup_keeps_other_requests(mode):
     )
 
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    _set_recovery_enabled(worker, True)
     victim = "req-deferred-victim"
     keep = "req-deferred-keep"
     entered = threading.Event()
@@ -2185,11 +2424,11 @@ def test_chunk_deferred_concurrent_cleanup_keeps_other_requests(mode):
     writer.start()
     assert entered.wait(timeout=5.0)
     if mode == "fence":
-        worker._wr_fence_failed_request(victim, "a" * 32)
+        worker._wr.fence_failed_request(victim, "a" * 32)
     elif mode == "reset":
-        worker._wr_reset_store_recovery(victim)
+        worker._wr.reset_store_recovery(victim)
     else:
-        worker._wr_mark_store_recovery_blocked(victim)
+        worker._wr.mark_store_recovery_blocked(victim)
     release.set()
     writer.join(timeout=5.0)
     assert not writer.is_alive()
@@ -2207,24 +2446,23 @@ def test_p_terminated_marks_converged_and_probe_resets_it():
     authorizer = StrictRouterAuthorizer(PermitDecision.DENY)
     worker, _emitted, _reg = _make_write_recovery_worker(authorizer)
     epoch = "a" * 32
-    worker._wr_note_failed_epoch(RID, epoch, "write_failed")
-    assert worker._wr_failed_epoch_state(RID, epoch) == "terminated"
-    entry = worker._wr_failed_epochs[RID]
+    worker._wr.note_failed_epoch(RID, epoch, "write_failed")
+    assert worker._wr.failed_epoch_state(RID, epoch) == "terminated"
+    entry = worker._wr.failed_epochs[RID]
     assert entry.get("converged_at") is not None
     assert all(
-        rid != RID for rid, _epoch, _reason in worker._wr_failed_epochs_snapshot()
+        rid != RID for rid, _epoch, _reason in worker._wr.failed_epochs_snapshot()
     )
-    assert RID not in worker._wr_failed_epochs
+    assert RID not in worker._wr.failed_epochs
 
-    worker._wr_probe_failed_epoch(RID, epoch)
-    assert worker._wr_failed_epochs[RID].get("converged_at") is None
-    assert worker._wr_failed_epoch_state(RID, epoch) == "terminated"
-    assert worker._wr_failed_epochs[RID].get("converged_at") is not None
+    worker._wr.probe_failed_epoch(RID, epoch)
+    assert worker._wr.failed_epochs[RID].get("converged_at") is None
+    assert worker._wr.failed_epoch_state(RID, epoch) == "terminated"
+    assert worker._wr.failed_epochs[RID].get("converged_at") is not None
 
 
 def test_request_staging_safe_state_counts_chunk_draining():
     draining_worker = _make_p_worker()
-    draining_worker._wr_ensure()
     draining_worker._chunk_draining_reqs = {"req-drain-only"}
     draining_state = draining_worker.request_staging_safe_state("req-drain-only")
     assert not draining_state["safe"] and draining_state["staging_busy"]
@@ -2242,8 +2480,7 @@ def test_chunk_draining_blocks_probe_drained_and_late_write():
     )
 
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    _set_recovery_enabled(worker, True)
     worker._worker_global_rank = 0
     worker._recovery = NS(staging_states=queue.SimpleQueue(), limit=2)
     worker.local_region_ids_by_group = {"eng-d0": {}}
@@ -2285,7 +2522,7 @@ def test_chunk_draining_blocks_probe_drained_and_late_write():
         )
         worker._chunk_inc_plan_locked(rid)
         worker._chunk_expected_layers[(rid, 0)] = ("layer0",)
-        worker._wr_started_reqs.add(rid)
+        worker._wr.started_reqs.add(rid)
 
     entered = threading.Event()
     release = threading.Event()
@@ -2314,7 +2551,7 @@ def test_chunk_draining_blocks_probe_drained_and_late_write():
     state = worker.request_staging_safe_state(victim)
     assert not state["safe"] and state["staging_busy"]
 
-    worker._wr_probe_store_recovery(victim, 1)
+    worker._wr.probe_store_recovery(victim, 1)
     reported = worker._recovery.staging_states.get_nowait()
     release.set()
     writer.join(timeout=5.0)
@@ -2332,7 +2569,7 @@ def test_chunk_draining_blocks_probe_drained_and_late_write():
     assert not worker._chunk_open
     assert not worker._sending_transfers
 
-    worker._wr_probe_store_recovery(victim, 2)
+    worker._wr.probe_store_recovery(victim, 2)
     assert worker._recovery.staging_states.get_nowait() == (victim, "drained", 2)
 
 
@@ -2343,8 +2580,7 @@ def test_legacy_empty_rank_done_reporting_is_consistent_under_concurrency():
 
     rid = "req-legacy-empty-concurrent"
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    _set_recovery_enabled(worker, True)
     worker._empty_producer_rank = True
     worker._is_predictable_empty_producer = lambda: True
     worker._recovery = NS(limit=2)
@@ -2365,7 +2601,7 @@ def test_legacy_empty_rank_done_reporting_is_consistent_under_concurrency():
         try:
             for _ in range(rounds):
                 barrier.wait(timeout=5.0)
-                if not worker._wr_track_result(rid, False):
+                if not worker._wr.track_result(rid, False):
                     worker._writer_done_sending.put((rid, False))
         except BaseException as exc:
             errors.append(exc)
@@ -2379,8 +2615,8 @@ def test_legacy_empty_rank_done_reporting_is_consistent_under_concurrency():
     assert not notif_thread.is_alive()
     assert not result_thread.is_alive()
     assert errors == []
-    assert rid in worker._wr_legacy_regs
-    assert worker._wr_done_pending_epoch == {}
+    assert rid in worker._wr.legacy_regs
+    assert worker._wr.done_pending_epoch == {}
     items = []
     while True:
         try:
@@ -2426,14 +2662,14 @@ def test_clear_request_preserves_unreported_failed_epoch_until_converged(monkeyp
     p = b.ps[1]
     epoch = b.data["allocation_epoch"]
     for handle in p._sending_transfers.pop(RID, ()):
-        p._wr_note_handle_terminal(handle, True)
-    p._wr_generation_plans.pop(RID, None)
-    assert p._wr_handle_write_failure(RID, ("eng-d0", RID, [0]))
+        p._wr.note_handle_terminal(handle, True)
+    p._wr.generation_plans.pop(RID, None)
+    assert p._wr.handle_write_failure(RID, ("eng-d0", RID, [0]))
 
     # Simulate PUSH_REG_CANCEL / done_sending eviction racing ahead of the
     # scheduler's next build_connector_worker_meta() poll.
     p._evict_finished_request(RID)
-    assert RID in p._wr_failed_epochs
+    assert RID in p._wr.failed_epochs
 
     meta = IluNixlPushConnector.build_connector_worker_meta(NS(connector_worker=p))
     assert meta is not None
@@ -2442,8 +2678,8 @@ def test_clear_request_preserves_unreported_failed_epoch_until_converged(monkeyp
     assert (RID, epoch, 1, "terminated") in meta.write_drain_evidence
 
     # Once terminal evidence has been emitted, clear_request can reclaim it.
-    p._wr_clear_request(RID)
-    assert RID not in p._wr_failed_epochs
+    p._wr.clear_request(RID)
+    assert RID not in p._wr.failed_epochs
 
 
 def test_release_via_worker_clears_lease_and_never_reemits_on_expiry(monkeypatch):
@@ -2451,8 +2687,7 @@ def test_release_via_worker_clears_lease_and_never_reemits_on_expiry(monkeypatch
     monkeypatch.setattr(push_worker.time, "perf_counter", lambda: now[0])
 
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    _set_recovery_enabled(worker, True)
     worker._worker_global_rank = 0
     worker._kv_lease_duration_cfg = 30.0
     worker._reqs_to_process.add(RID)
@@ -2498,38 +2733,37 @@ def test_unproven_capacity_overflow_and_ttl_never_upgrade_to_terminated(monkeypa
     monkeypatch.setattr(push_worker.time, "perf_counter", lambda: now[0])
 
     worker = _make_p_worker()
-    worker._write_recovery_enabled = True
-    worker._wr_ensure()
+    _set_recovery_enabled(worker, True)
     epoch0 = "a" * 32
 
     # (a) 4096 expired entries are pruned before inserting the 4097th -> NO overflow!
     for idx in range(4096):
-        worker._wr_mark_unproven(f"expired-req-{idx}", "e" * 32)
-    assert worker._wr_unproven_overflow_until == 0.0
-    now[0] += worker._wr_unproven_window() + 1.0
-    worker._wr_mark_unproven(RID, epoch0)
-    assert worker._wr_unproven_overflow_until == 0.0
-    assert len(worker._wr_unproven) == 1
+        worker._wr.mark_unproven(f"expired-req-{idx}", "e" * 32)
+    assert worker._wr.unproven_overflow_until == 0.0
+    now[0] += worker._wr.unproven_window() + 1.0
+    worker._wr.mark_unproven(RID, epoch0)
+    assert worker._wr.unproven_overflow_until == 0.0
+    assert len(worker._wr.unproven) == 1
     worker._evict_finished_request(RID)
-    assert worker._wr_failed_epoch_state(RID, epoch0) == "unproven"
+    assert worker._wr.failed_epoch_state(RID, epoch0) == "unproven"
 
     # (b) Overflowing 4096 unexpired entries sets bounded watermark fail-closed
     # within the overlap window so evicted RID cannot upgrade to terminated.
     for idx in range(4100):
-        worker._wr_mark_unproven(f"other-req-{idx}", "b" * 32)
-    assert len(worker._wr_unproven) <= 4096
-    assert worker._wr_unproven_overflow_until > now[0]
-    worker._wr_probe_failed_epoch(RID, epoch0)
-    assert worker._wr_failed_epoch_state(RID, epoch0) == "unproven"
+        worker._wr.mark_unproven(f"other-req-{idx}", "b" * 32)
+    assert len(worker._wr.unproven) <= 4096
+    assert worker._wr.unproven_overflow_until > now[0]
+    worker._wr.probe_failed_epoch(RID, epoch0)
+    assert worker._wr.failed_epoch_state(RID, epoch0) == "unproven"
 
     # (c) After the bounded overflow watermark expires, a brand-new request
     # recovers normally and is NOT permanently stuck fail-closed.
-    now[0] = worker._wr_unproven_overflow_until + 1.0
+    now[0] = worker._wr.unproven_overflow_until + 1.0
     brand_new_rid = "req-brand-new-after-overflow"
     brand_new_ep = "c" * 32
-    assert worker._wr_is_unproven(brand_new_rid, brand_new_ep) is False
-    worker._wr_probe_failed_epoch(brand_new_rid, brand_new_ep)
-    assert worker._wr_failed_epoch_state(brand_new_rid, brand_new_ep) == "terminated"
+    assert worker._wr.is_unproven(brand_new_rid, brand_new_ep) is False
+    worker._wr.probe_failed_epoch(brand_new_rid, brand_new_ep)
+    assert worker._wr.failed_epoch_state(brand_new_rid, brand_new_ep) == "terminated"
     assert worker.request_staging_safe_state(brand_new_rid)["safe"] is True
 
 
@@ -2550,7 +2784,7 @@ def test_tp2_partial_failure_syncs_settled_peer_d_rank_and_mints_retry(monkeypat
         dw.tp_rank = d_rank
         dw.world_size = 2
         dw.pp_world_size = 1
-        dw._write_recovery_enabled = True
+        _set_recovery_enabled(dw, True)
         dw._push_reg_retried_reqs = set()
         dw._session_accepts_work = lambda _eid: True
         dw._complete_d_recv_notif = lambda rid, w=dw: w._recving_transfers.__setitem__(
@@ -2564,18 +2798,18 @@ def test_tp2_partial_failure_syncs_settled_peer_d_rank_and_mints_retry(monkeypat
 
     sched = _make_push_scheduler()
     sched.vllm_config.parallel_config.tensor_parallel_size = 2
-    sched._write_recovery_enabled = True
+    _set_recovery_enabled(sched, True)
     sched._reg_retries = 2
     sched._reg_seq = 1
     sched._reg_block_pool = Mock()
     sched._reg_isolated = {}
-    sched._write_retry_used = set()
-    sched._write_retry_rejections = []
-    sched._write_recovery_failures = {}
+    sched._write_recovery.retry_used = set()
+    sched._write_recovery.retry_rejections = []
+    sched._write_recovery.failures = {}
     sched._pending_reg_staged_at = {}
     sched._push_registration_deadlines[RID] = time.perf_counter() + 60.0
     sched._reg_allocations[RID] = (epoch0, (NS(block_id=10),))
-    sched._reg_registration_templates = {
+    sched._write_recovery.reg_registration_templates = {
         RID: {
             "request_id": RID,
             "remote_engine_id": "eng-p0",
@@ -2603,7 +2837,7 @@ def test_tp2_partial_failure_syncs_settled_peer_d_rank_and_mints_retry(monkeypat
             )
         )
         dw._recving_metadata[RID] = NS(remote=NS(engine_id="eng-p0"))
-        reg = dict(sched._reg_registration_templates[RID])
+        reg = dict(sched._write_recovery.reg_registration_templates[RID])
         dw._recovery.activate(
             RID, epoch0, time.perf_counter() + 60.0, has_recovery_scope=True
         )
@@ -2640,13 +2874,13 @@ def test_tp2_partial_failure_syncs_settled_peer_d_rank_and_mints_retry(monkeypat
     ]
     merged1 = KVOutputAggregator(expected_finished_count=2).aggregate(outs1)
     sched._apply_registration_safety(merged1.kv_connector_output)
-    assert (RID, epoch0) in sched._write_retry_sync_pending
+    assert (RID, epoch0) in sched._write_recovery.retry_sync_pending
     assert RID not in sched._push_pending_registrations
 
     # Step 2: D1 receives write_retry_sync_reqs and joins retry_requests.
     sync_meta = IluNixlPushConnectorMetadata()
-    sync_meta.write_retry_sync_reqs = tuple(sched._write_retry_sync_pending)
-    sched._write_retry_sync_pending.clear()
+    sync_meta.write_retry_sync_reqs = tuple(sched._write_recovery.retry_sync_pending)
+    sched._write_recovery.retry_sync_pending.clear()
     for dw in d_workers:
         for req_id, ep in sync_meta.write_retry_sync_reqs:
             dw._recovery.sync_write_retry(req_id, ep)
@@ -2671,14 +2905,13 @@ def test_tp2_partial_failure_syncs_settled_peer_d_rank_and_mints_retry(monkeypat
 
     # Verify P1 (which completed gen=0 OK without CANCEL) accepts gen=1 replay!
     p1 = _make_p_worker()
-    p1._write_recovery_enabled = True
-    p1._wr_ensure()
+    _set_recovery_enabled(p1, True)
     p1._worker_global_rank = 1
-    p1._wr_scopes[RID] = _scope()
-    old_reg = dict(sched._reg_registration_templates[RID])
+    p1._wr.scopes[RID] = _scope()
+    old_reg = dict(sched._write_recovery.reg_registration_templates[RID])
     p1._producer_regs[RID] = old_reg
     p1._producer_ids[registration_key(old_reg)] = RID
-    p1._wr_generation_info[RID] = {
+    p1._wr.generation_info[RID] = {
         "epoch": epoch0,
         "reg_seq": 1,
         "engine": "eng-d0",
@@ -2688,7 +2921,7 @@ def test_tp2_partial_failure_syncs_settled_peer_d_rank_and_mints_retry(monkeypat
         "submit_ambiguous": False,
         "registration": old_reg,
     }
-    p1._wr_generation_plans[RID] = [
+    p1._wr.generation_plans[RID] = [
         ChunkPushPlan(
             request_id=RID,
             local_block_ids=((1,),),
@@ -2706,17 +2939,17 @@ def test_tp2_partial_failure_syncs_settled_peer_d_rank_and_mints_retry(monkeypat
         )
     ]
     p1._report_source_write(RID, False)
-    assert (RID, epoch0) in p1._wr_retry_drained
-    p1._wr_progress_replay = MagicMock()
+    assert (RID, epoch0) in p1._wr.retry_drained
+    p1._wr.progress_replay = MagicMock()
     p1._bind_producer_locked = MagicMock(return_value=True)
-    assert p1._wr_handle_new_generation(RID, new_reg, None) is True
-    assert RID not in p1._wr_failed_epochs
-    assert p1._wr_generation_info[RID]["generation"] == 1
-    assert p1._wr_generation_info[RID]["epoch"] == new_reg["reg_epoch"]
-    p1._wr_progress_replay.assert_called_once_with(RID)
-    assert len(p1._wr_replay[RID]) == 1
-    assert p1._wr_replay[RID][0].registration["write_generation"] == 1
-    assert p1._wr_replay[RID][0].registration["reg_epoch"] == new_reg["reg_epoch"]
+    assert p1._wr.handle_new_generation(RID, new_reg, None) is True
+    assert RID not in p1._wr.failed_epochs
+    assert p1._wr.generation_info[RID]["generation"] == 1
+    assert p1._wr.generation_info[RID]["epoch"] == new_reg["reg_epoch"]
+    p1._wr.progress_replay.assert_called_once_with(RID)
+    assert len(p1._wr.replay[RID]) == 1
+    assert p1._wr.replay[RID][0].registration["write_generation"] == 1
+    assert p1._wr.replay[RID][0].registration["reg_epoch"] == new_reg["reg_epoch"]
 
 
 def test_tp2_inflight_retry_sync_unretryable_wakeup_and_healthy_commit():
@@ -2734,7 +2967,7 @@ def test_tp2_inflight_retry_sync_unretryable_wakeup_and_healthy_commit():
             dw.tp_rank = r
             dw.world_size = 2
             dw.pp_world_size = 1
-            dw._write_recovery_enabled = True
+            _set_recovery_enabled(dw, True)
             dw._push_reg_retried_reqs = set()
             dw._session_accepts_work = lambda _eid: True
             dw._complete_d_recv_notif = (
@@ -2770,7 +3003,7 @@ def test_tp2_inflight_retry_sync_unretryable_wakeup_and_healthy_commit():
             dws.append(dw)
         sc = _make_push_scheduler()
         sc.vllm_config.parallel_config.tensor_parallel_size = 2
-        sc._write_recovery_enabled = True
+        _set_recovery_enabled(sc, True)
         return dws, sc, sent
 
     # Case 1: D1 still inflight when retry sync arrives -> cancels P1 with write_retry_drain
@@ -2817,9 +3050,10 @@ def test_tp2_inflight_retry_sync_unretryable_wakeup_and_healthy_commit():
     merged = KVOutputAggregator(expected_finished_count=2).aggregate(outs)
     sc2._apply_registration_safety(merged.kv_connector_output)
     assert any(
-        item[0] == "req-unretryable-peer" for item in sc2._write_retry_rejections
+        item[0] == "req-unretryable-peer"
+        for item in sc2._write_recovery.retry_rejections
     )
-    for req_id, ep, reason in sc2._write_retry_rejections:
+    for req_id, ep, reason in sc2._write_recovery.retry_rejections:
         dws2[1]._recovery.reject_retry(req_id, ep, reason)
     assert dws2[1]._failed_recv_reqs.get_nowait() == "req-unretryable-peer"
 
@@ -2842,7 +3076,7 @@ def test_tp2_inflight_retry_sync_unretryable_wakeup_and_healthy_commit():
     ]
     merged3 = KVOutputAggregator(expected_finished_count=2).aggregate(outs3)
     sc3._apply_registration_safety(merged3.kv_connector_output)
-    assert ("req-healthy-tp2", epoch0) in sc3._write_recv_commit_pending
+    assert ("req-healthy-tp2", epoch0) in sc3._write_recovery.recv_commit_pending
     for dw in dws3:
         assert dw._recovery.commit_recv("req-healthy-tp2", epoch0) is True
         dw._recovery.deliver_terminals()
@@ -2856,11 +3090,11 @@ def test_generation_released_table_bounded_and_late_result_not_recreated():
 
     sched = _make_push_scheduler()
     sched.vllm_config.parallel_config.tensor_parallel_size = 1
-    sched._write_recovery_enabled = True
-
+    _set_recovery_enabled(sched, True)
     for idx in range(5000):
         rid = f"req-gen-{idx}"
-        sched._cleanup_write_recovery_request(rid)
+        sched._write_recovery.clear_request(rid)
+        sched._store_recovery_gate.clear(rid)
         out = NS(
             finished_recving=set(),
             finished_sending=set(),
@@ -2869,10 +3103,10 @@ def test_generation_released_table_bounded_and_late_result_not_recreated():
             ),
         )
         sched._apply_registration_safety(out)
-        sched._write_recovery_release_pending.clear()
+        sched._write_recovery.release_pending.clear()
 
-    assert len(sched._write_generation_released) <= 4096
-    assert len(sched._write_generation_results) == 0
+    assert len(sched._write_recovery.generation_released) <= 4096
+    assert len(sched._write_recovery.generation_results) == 0
 
     # Late result for a released request must neither re-create results nor re-release.
     last_rid = "req-gen-4999"
@@ -2884,8 +3118,8 @@ def test_generation_released_table_bounded_and_late_result_not_recreated():
         ),
     )
     sched._apply_registration_safety(late)
-    assert last_rid not in sched._write_generation_results
-    assert sched._write_recovery_release_pending == []
+    assert last_rid not in sched._write_recovery.generation_results
+    assert sched._write_recovery.release_pending == []
 
 
 def test_evidence_report_retries_after_timeout_and_response_loss_without_reauthorize(
@@ -2923,32 +3157,32 @@ def test_evidence_report_retries_after_timeout_and_response_loss_without_reautho
     sched.vllm_config.kv_transfer_config.kv_connector_extra_config = {
         "recovery_router_url": "http://127.0.0.1:16587",
     }
-    sched._write_recovery_enabled = True
-    sched._write_recovery_authorizer = authorizer
-    sched._recovery_evidence_retry_backoffs = (0.1, 0.2, 0.4)
-    sched._write_recovery_executor = NS(submit=lambda fn: fn())
+    _set_recovery_enabled(sched, True)
+    sched._write_recovery.authorizer = authorizer
+    sched._write_recovery.evidence_retry_backoffs = (0.1, 0.2, 0.4)
+    sched._write_recovery.executor = NS(submit=lambda fn: fn())
 
     epoch0 = "d" * 32
-    sched._recovery_report_scopes[RID] = _scope()
-    sched._recovery_report_reasons[RID] = ("source_kv_unavailable", epoch0)
-    sched._recovery_report_evidence[(RID, epoch0)] = {0: "terminated"}
+    sched._write_recovery.report_scopes[RID] = _scope()
+    sched._write_recovery.report_reasons[RID] = ("source_kv_unavailable", epoch0)
+    sched._write_recovery.report_evidence[(RID, epoch0)] = {0: "terminated"}
 
     # Attempt 1: times out -> NOT marked reported, probes remain active
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls) == 1
-    assert (RID, "prefill") not in sched._recovery_evidence_reported
-    assert (RID, epoch0) in sched._pending_recovery_evidence_probes()
+    assert (RID, "prefill") not in sched._write_recovery.evidence_reported
+    assert (RID, epoch0) in sched._write_recovery.pending_evidence_probes()
 
     # Before backoff elapses, do not spam
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls) == 1
 
     # After backoff elapses, retry delivers and confirms terminal proof
     now[0] += 0.2
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls) == 2
-    assert sched._recovery_evidence_reported[(RID, "prefill")][1] == "terminated"
-    assert sched._pending_recovery_evidence_probes() == ()
+    assert sched._write_recovery.evidence_reported[(RID, "prefill")][1] == "terminated"
+    assert sched._write_recovery.pending_evidence_probes() == ()
     assert auth_calls == []
 
     # Case 2: Response loss (invalid/non-dict response) -> retries and succeeds
@@ -2960,18 +3194,18 @@ def test_evidence_report_retries_after_timeout_and_response_loss_without_reautho
         "_post",
         lambda scope, failure, path, **kw: (calls2.append(path), outcomes2.pop(0))[1],
     )
-    sched._write_recovery_authorizer = auth2
+    sched._write_recovery.authorizer = auth2
     rid2 = "req-resp-loss"
-    sched._recovery_report_scopes[rid2] = _scope()
-    sched._recovery_report_reasons[rid2] = ("source_kv_unavailable", epoch0)
-    sched._recovery_report_evidence[(rid2, epoch0)] = {0: "terminated"}
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.report_scopes[rid2] = _scope()
+    sched._write_recovery.report_reasons[rid2] = ("source_kv_unavailable", epoch0)
+    sched._write_recovery.report_evidence[(rid2, epoch0)] = {0: "terminated"}
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls2) == 1
-    assert (rid2, "prefill") not in sched._recovery_evidence_reported
+    assert (rid2, "prefill") not in sched._write_recovery.evidence_reported
     now[0] += 0.2
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls2) == 2
-    assert sched._recovery_evidence_reported[(rid2, "prefill")][1] == "terminated"
+    assert sched._write_recovery.evidence_reported[(rid2, "prefill")][1] == "terminated"
 
     # Case 3: Permanent 4xx rejection -> stop retrying, do not spam
     calls3: list[str] = []
@@ -2988,16 +3222,16 @@ def test_evidence_report_retries_after_timeout_and_response_loss_without_reautho
         )
 
     monkeypatch.setattr(auth3, "_post", permanent_4xx)
-    sched._write_recovery_authorizer = auth3
+    sched._write_recovery.authorizer = auth3
     rid3 = "req-perm-401"
-    sched._recovery_report_scopes[rid3] = _scope()
-    sched._recovery_report_reasons[rid3] = ("source_kv_unavailable", epoch0)
-    sched._recovery_report_evidence[(rid3, epoch0)] = {0: "terminated"}
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.report_scopes[rid3] = _scope()
+    sched._write_recovery.report_reasons[rid3] = ("source_kv_unavailable", epoch0)
+    sched._write_recovery.report_evidence[(rid3, epoch0)] = {0: "terminated"}
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls3) == 1
-    assert sched._recovery_evidence_reported[(rid3, "prefill")][1] == "terminated"
+    assert sched._write_recovery.evidence_reported[(rid3, "prefill")][1] == "terminated"
     now[0] += 1.0
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls3) == 1
 
 
@@ -3011,8 +3245,7 @@ def test_step0_fast_completion_same_batch_reqs_to_send_and_release_single_report
     monkeypatch.setattr(push_worker.time, "perf_counter", lambda: now[0])
 
     p = _make_p_worker()
-    p._write_recovery_enabled = True
-    p._wr_ensure()
+    _set_recovery_enabled(p, True)
     p._writer_is_live = lambda: False
     # Step 0 armed the request into _reqs_to_process; Step 1 delivers both
     # reqs_to_send and write_recovery_release_reqs in the same metadata batch.
@@ -3057,8 +3290,7 @@ def test_pp2_retry_drain_preserves_unstarted_downstream_rank_chunks_for_gen1():
         ep1 = "2" * 32
 
         p1 = _make_p_worker()
-        p1._write_recovery_enabled = True
-        p1._wr_ensure()
+        _set_recovery_enabled(p1, True)
         p1._worker_global_rank = 1
         p1.pp_rank = 1
         p1.tp_rank = 0
@@ -3086,9 +3318,9 @@ def test_pp2_retry_drain_preserves_unstarted_downstream_rank_chunks_for_gen1():
         )
 
         def _fake_do_start(req_id, local_blocks, reg_data):
-            p1._wr_record_plan(req_id, local_blocks, reg_data)
+            p1._wr.record_plan(req_id, local_blocks, reg_data)
             handle = object()
-            p1._wr_note_submit(req_id, handle)
+            p1._wr.note_submit(req_id, handle)
             pushed.append((req_id, local_blocks, dict(reg_data)))
 
         p1._do_start_push_kv = _fake_do_start
@@ -3128,7 +3360,7 @@ def test_pp2_retry_drain_preserves_unstarted_downstream_rank_chunks_for_gen1():
         p1._activate_pending_chunks()
         assert (rid, 0) in p1._chunk_plans
         assert (rid, 0) not in p1._chunk_pending
-        assert rid not in p1._wr_generation_info
+        assert rid not in p1._wr.generation_info
 
         # P0 fails and triggers write_retry_drain(E0) while P1 has not run _do_start_push_kv.
         sent_notifs.clear()
@@ -3170,10 +3402,10 @@ def test_pp2_retry_drain_preserves_unstarted_downstream_rank_chunks_for_gen1():
         assert pushed[0][0] == rid
         assert pushed[0][2]["reg_epoch"] == ep1
         assert pushed[0][2]["write_generation"] == 1
-        assert p1._wr_generation_info[rid]["generation"] == 1
-        assert p1._wr_generation_info[rid]["epoch"] == ep1
-        assert p1._wr_track_result(rid, True) is True
-        res = p1._wr_results.get_nowait()
+        assert p1._wr.generation_info[rid]["generation"] == 1
+        assert p1._wr.generation_info[rid]["epoch"] == ep1
+        assert p1._wr.track_result(rid, True) is True
+        res = p1._wr.results.get_nowait()
         assert res == (rid, ep1, 2, 1, True)
 
     _run_case(forward_finishes_before_gen1=False)
@@ -3200,12 +3432,11 @@ def test_wr_chunk_open_and_replay_lock_discipline():
             return False
 
     p = _make_p_worker()
-    p._write_recovery_enabled = True
-    p._wr_ensure()
+    _set_recovery_enabled(p, True)
     send_lock = _TrackingLock()
     state_lock = _TrackingLock()
     p._sending_transfers_lock = send_lock
-    p._wr_state_lock = state_lock
+    p._wr.state_lock = state_lock
 
     orig_mark = p._mark_chunk_open_locked
     orig_unmark = p._unmark_chunk_open_locked
@@ -3244,8 +3475,8 @@ def test_wr_chunk_open_and_replay_lock_discipline():
         reg_seq=2,
         write_generation=1,
     )
-    p._wr_scopes[RID] = _scope()
-    p._wr_generation_info[RID] = {
+    p._wr.scopes[RID] = _scope()
+    p._wr.generation_info[RID] = {
         "epoch": ep0,
         "reg_seq": 1,
         "engine": "eng-d0",
@@ -3255,7 +3486,7 @@ def test_wr_chunk_open_and_replay_lock_discipline():
         "submit_ambiguous": False,
         "registration": old_reg,
     }
-    p._wr_generation_plans[RID] = [
+    p._wr.generation_plans[RID] = [
         ChunkPushPlan(
             request_id=RID,
             local_block_ids=[[1]],
@@ -3272,21 +3503,21 @@ def test_wr_chunk_open_and_replay_lock_discipline():
             armed_at=0.0,
         )
     ]
-    p._wr_retry_drained.add((RID, ep0))
+    p._wr.retry_drained.add((RID, ep0))
     p._bind_producer_locked = lambda *_a, **_k: True
     p._do_start_push_kv = lambda *_a, **_k: None
 
     # 1) _wr_handle_new_generation + _wr_progress_replay
-    assert p._wr_handle_new_generation(RID, new_reg, None) is True
+    assert p._wr.handle_new_generation(RID, new_reg, None) is True
     assert len(seen_marks) >= 1
     assert len(seen_unmarks) >= 1
 
     # 2) _wr_fence_failed_request
-    p._wr_fence_failed_request(RID, ep1)
+    p._wr.fence_failed_request(RID, ep1)
     assert len(seen_unmarks) >= 2
 
     # 3) _wr_finalize_local_failure
-    p._wr_finalize_local_failure(RID)
+    p._wr.finalize_local_failure(RID)
     assert len(seen_unmarks) >= 3
 
     # 4) _wr_reset_store_recovery (checks both _sending_transfers_lock and _wr_state_lock)
@@ -3302,12 +3533,12 @@ def test_wr_chunk_open_and_replay_lock_discipline():
             )
             return super().difference_update(*args, **kwargs)
 
-    p._wr_replay = _LockedDict({RID: []})
-    p._wr_retry_drained = _LockedSet({(RID, ep1)})
-    p._wr_reset_store_recovery(RID)
+    p._wr.replay = _LockedDict({RID: []})
+    p._wr.retry_drained = _LockedSet({(RID, ep1)})
+    p._wr.reset_store_recovery(RID)
     assert len(seen_unmarks) >= 4
-    assert RID not in p._wr_replay
-    assert not p._wr_retry_drained
+    assert RID not in p._wr.replay
+    assert not p._wr.retry_drained
 
 
 def test_tp2_direct_recv_failure_and_prestart_retry_sync_and_reject():
@@ -3343,7 +3574,7 @@ def test_tp2_direct_recv_failure_and_prestart_retry_sync_and_reject():
             dw.tp_rank = r
             dw.world_size = 2
             dw.pp_world_size = 1
-            dw._write_recovery_enabled = True
+            _set_recovery_enabled(dw, True)
             dw._push_reg_retried_reqs = set()
             dw._session_accepts_work = lambda _eid: True
             dw._complete_d_recv_notif = (
@@ -3367,18 +3598,18 @@ def test_tp2_direct_recv_failure_and_prestart_retry_sync_and_reject():
             dws.append(dw)
         sc = _make_push_scheduler()
         sc.vllm_config.parallel_config.tensor_parallel_size = 2
-        sc._write_recovery_enabled = True
+        _set_recovery_enabled(sc, True)
         sc._reg_retries = 2
         sc._reg_seq = 1
         sc._reg_block_pool = Mock()
         sc._reg_isolated = {}
-        sc._write_retry_used = set()
-        sc._write_retry_rejections = []
-        sc._write_recovery_failures = {}
+        sc._write_recovery.retry_used = set()
+        sc._write_recovery.retry_rejections = []
+        sc._write_recovery.failures = {}
         sc._pending_reg_staged_at = {}
         sc._push_registration_deadlines[rid_val] = time.perf_counter() + 60.0
         sc._reg_allocations[rid_val] = (ep0, (NS(block_id=10),))
-        sc._reg_registration_templates = {rid_val: dict(reg)}
+        sc._write_recovery.reg_registration_templates = {rid_val: dict(reg)}
         return dws, sc, reg, sent
 
     # P1-1a: D0 settled OK; D1 fails handshake (state is None) -> finished() emits
@@ -3399,8 +3630,8 @@ def test_tp2_direct_recv_failure_and_prestart_retry_sync_and_reject():
     ]
     merged_a = KVOutputAggregator(expected_finished_count=2).aggregate(outs_a)
     sc_a._apply_registration_safety(merged_a.kv_connector_output)
-    assert any(r[0] == "req-p1-1a" for r in sc_a._write_retry_rejections)
-    for rid_r, ep_r, reason_r in sc_a._write_retry_rejections:
+    assert any(r[0] == "req-p1-1a" for r in sc_a._write_recovery.retry_rejections)
+    for rid_r, ep_r, reason_r in sc_a._write_recovery.retry_rejections:
         dws_a[0]._recovery.reject_retry(rid_r, ep_r, reason_r)
     assert dws_a[0]._failed_recv_reqs.get_nowait() == "req-p1-1a"
     dws_a[0]._recovery.finished("req-p1-1a", failed=True)
@@ -3443,8 +3674,8 @@ def test_tp2_direct_recv_failure_and_prestart_retry_sync_and_reject():
     ]
     merged_b = KVOutputAggregator(expected_finished_count=2).aggregate(outs_b)
     sc_b._apply_registration_safety(merged_b.kv_connector_output)
-    assert any(r[0] == "req-p1-1b" for r in sc_b._write_retry_rejections)
-    for rid_r, ep_r, reason_r in sc_b._write_retry_rejections:
+    assert any(r[0] == "req-p1-1b" for r in sc_b._write_recovery.retry_rejections)
+    for rid_r, ep_r, reason_r in sc_b._write_recovery.retry_rejections:
         dws_b[0]._recovery.reject_retry(rid_r, ep_r, reason_r)
     assert dws_b[0]._failed_recv_reqs.get_nowait() == "req-p1-1b"
 
@@ -3471,33 +3702,16 @@ def test_tp2_direct_recv_failure_and_prestart_retry_sync_and_reject():
         .aggregate(outs_c1)
         .kv_connector_output
     )
-    assert ("req-p1-2a", ep_c) in sc_c._write_retry_sync_pending
-    # Initial broadcast arrives while D1 has not started yet -> D1 ignores it.
-    sc_c._write_retry_sync_pending.clear()
-    assert dws_c[1]._recovery.sync_write_retry("req-p1-2a", ep_c) is False
-
-    # D1 finishes handshake, starts reg0, gets P1 OK -> reports recv_settled.
-    assert dws_c[1]._recovery.start(dict(reg_c), {1: "p-agent-1"})
-    dws_c[1]._recovery.consume(_tp2_result("req-p1-2a", ep_c, 1, "OK"), "p-agent-1")
-    outs_c2 = [
-        NS(
-            kv_connector_output=KVConnectorOutput(
-                kv_connector_worker_meta=IluNixlPushConnector.build_connector_worker_meta(
-                    NS(connector_worker=dw)
-                )
-            )
-        )
-        for dw in dws_c
-    ]
-    sc_c._apply_registration_safety(
-        KVOutputAggregator(expected_finished_count=2)
-        .aggregate(outs_c2)
-        .kv_connector_output
-    )
-    # Scheduler automatically re-broadcasts write_retry_sync_reqs for D1!
-    assert ("req-p1-2a", ep_c) in sc_c._write_retry_sync_pending
-    sc_c._write_retry_sync_pending.clear()
+    assert ("req-p1-2a", ep_c) in sc_c._write_recovery.retry_sync_pending
+    # Initial broadcast arrives while D1 has not started yet -> D1 pre-start
+    # fences ep_c immediately and joins the retry barrier without stalling on
+    # handshake.
+    sc_c._write_recovery.retry_sync_pending.clear()
     assert dws_c[1]._recovery.sync_write_retry("req-p1-2a", ep_c) is True
+    assert dws_c[1]._recovery.registration_current(reg_c) is False
+    # Late start(reg_c) on D1 is fenced and never resurrects Gen 0 pending state.
+    assert dws_c[1]._recovery.start(dict(reg_c), {1: "p-agent-1"}) is True
+    assert "req-p1-2a" not in dws_c[1]._recovery.pending
     outs_c3 = [
         NS(
             kv_connector_output=KVConnectorOutput(
@@ -3539,9 +3753,9 @@ def test_recovery_evidence_retry_resets_on_state_upgrade(monkeypatch):
     now = [200.0]
     monkeypatch.setattr(push_scheduler_mod.time, "perf_counter", lambda: now[0])
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
-    sched._write_recovery_enabled = True
-    sched._recovery_evidence_max_retries = 2
-    sched._recovery_evidence_retry_backoffs = (0.1, 0.1)
+    _set_recovery_enabled(sched, True)
+    sched._write_recovery.evidence_max_retries = 2
+    sched._write_recovery.evidence_retry_backoffs = (0.1, 0.1)
     sched.vllm_config.kv_transfer_config.kv_connector_extra_config = {
         "enable_preoutput_recovery": True,
         "recovery_router_url": "http://127.0.0.1:16587",
@@ -3563,29 +3777,29 @@ def test_recovery_evidence_retry_resets_on_state_upgrade(monkeypatch):
         return item
 
     monkeypatch.setattr(auth, "_post", _fake_post)
-    sched._write_recovery_authorizer = auth
-    sched._write_recovery_executor = NS(submit=lambda fn: fn())
+    sched._write_recovery.authorizer = auth
+    sched._write_recovery.executor = NS(submit=lambda fn: fn())
 
     ep0 = "8" * 32
     rid = "req-upgrade-reset"
-    sched._recovery_report_scopes[rid] = _scope()
-    sched._recovery_report_reasons[rid] = ("source_kv_unavailable", ep0)
-    sched._recovery_report_evidence[(rid, ep0)] = {0: "unproven"}
+    sched._write_recovery.report_scopes[rid] = _scope()
+    sched._write_recovery.report_reasons[rid] = ("source_kv_unavailable", ep0)
+    sched._write_recovery.report_evidence[(rid, ep0)] = {0: "unproven"}
 
     # Two transient timeouts exhaust max_retries=2 for unproven.
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.maybe_report_evidence()
     now[0] += 0.2
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls) == 2
     now[0] += 0.2
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls) == 2
 
     # Proof upgrades to terminated -> retry counter resets and delivers!
-    sched._recovery_report_evidence[(rid, ep0)] = {0: "terminated"}
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.report_evidence[(rid, ep0)] = {0: "terminated"}
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls) == 3
-    assert sched._recovery_evidence_reported[(rid, "prefill")][1] == "terminated"
+    assert sched._write_recovery.evidence_reported[(rid, "prefill")][1] == "terminated"
 
 
 def test_opt_nixl_proxy_random_request_id_suffix_matches_push_reg_and_gen1_replay():
@@ -3603,7 +3817,7 @@ def test_opt_nixl_proxy_random_request_id_suffix_matches_push_reg_and_gen1_repla
     # 1) Decode side: on_proxy_new_request derives remote_request_id -> scheduler
     # emits base ID as producer_request_id while preserving remote_request_id.
     d_sched = _make_push_scheduler(role="kv_consumer")
-    d_sched._write_recovery_enabled = True
+    _set_recovery_enabled(d_sched, True)
     d_sched._reg_retries = 2
     d_sched._reg_seq = 0
     d_sched._proxy_meta_cache = {}
@@ -3647,8 +3861,7 @@ def test_opt_nixl_proxy_random_request_id_suffix_matches_push_reg_and_gen1_repla
     ep0 = "3" * 32
     ep1 = "4" * 32
     p = _make_p_worker()
-    p._write_recovery_enabled = True
-    p._wr_ensure()
+    _set_recovery_enabled(p, True)
     p._worker_global_rank = 0
     p.pp_rank = 0
     p.tp_rank = 0
@@ -3671,10 +3884,10 @@ def test_opt_nixl_proxy_random_request_id_suffix_matches_push_reg_and_gen1_repla
     pushed: list[tuple[str, dict[str, Any]]] = []
 
     def _fake_do_start(req_id, local_blocks, reg_data):
-        p._wr_record_plan(req_id, local_blocks, reg_data)
+        p._wr.record_plan(req_id, local_blocks, reg_data)
         handle = object()
-        p._wr_note_submit(req_id, handle)
-        p._wr_note_handle_terminal(handle, True)
+        p._wr.note_submit(req_id, handle)
+        p._wr.note_handle_terminal(handle, True)
         pushed.append((req_id, dict(reg_data)))
 
     p._do_start_push_kv = _fake_do_start
@@ -3722,7 +3935,7 @@ def test_opt_nixl_proxy_random_request_id_suffix_matches_push_reg_and_gen1_repla
     # Drain Gen 0 and deliver Gen 1 with producer_request_id=base_rid.
     cancel0 = dict(reg0, cancel_active_recv=True, write_retry_drain=True)
     p._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(cancel0))
-    assert (p_rid, ep0) in p._wr_retry_drained
+    assert (p_rid, ep0) in p._wr.retry_drained
 
     reg1 = dict(
         reg0,
@@ -3736,7 +3949,7 @@ def test_opt_nixl_proxy_random_request_id_suffix_matches_push_reg_and_gen1_repla
     assert pushed[1][0] == p_rid
     assert pushed[1][1]["reg_epoch"] == ep1
     assert pushed[1][1]["write_generation"] == 1
-    assert p._wr_generation_info[p_rid]["generation"] == 1
+    assert p._wr.generation_info[p_rid]["generation"] == 1
 
     # Verify exact producer_request_id with mismatched suffix is still rejected!
     reg_bad = dict(
@@ -3751,21 +3964,20 @@ def test_opt_nixl_proxy_random_request_id_suffix_matches_push_reg_and_gen1_repla
     # 3) No-write P rank: Gen 0 and Gen 1 with base producer_request_id must
     # emit suffixed p_rid so P Scheduler converges release with writer rank.
     p_nw = _make_p_worker()
-    p_nw._write_recovery_enabled = True
-    p_nw._wr_ensure()
+    _set_recovery_enabled(p_nw, True)
     p_nw._worker_global_rank = 1
     p_nw._known_no_write_rank = lambda: True
     p_nw._recovery = recovery.RegistrationRecovery(p_nw)
     p_nw._recovery.limit = 2
 
     # Gen 0 arrives before/after _wr_track_result(p_rid, True)
-    p_nw._wr_record_registration(base_rid, reg0)
-    assert p_nw._wr_track_result(p_rid, True) is True
-    assert p_nw._wr_results.get_nowait() == (p_rid, ep0, 1, 1, True)
+    p_nw._wr.record_registration(base_rid, reg0)
+    assert p_nw._wr.track_result(p_rid, True) is True
+    assert p_nw._wr.results.get_nowait() == (p_rid, ep0, 1, 1, True)
 
     # Gen 1 arrives with base producer_request_id -> must emit p_rid (not base_rid)!
-    p_nw._wr_record_registration(base_rid, reg1)
-    assert p_nw._wr_results.get_nowait() == (p_rid, ep1, 2, 1, True)
+    p_nw._wr.record_registration(base_rid, reg1)
+    assert p_nw._wr.results.get_nowait() == (p_rid, ep1, 2, 1, True)
 
     # Verify P Scheduler converges Gen 1 release across rank 0 (writer) + rank 1 (no-write).
     from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadata import (
@@ -3773,7 +3985,7 @@ def test_opt_nixl_proxy_random_request_id_suffix_matches_push_reg_and_gen1_repla
     )
 
     p_sched = _make_push_scheduler(role="kv_producer")
-    p_sched._write_recovery_enabled = True
+    _set_recovery_enabled(p_sched, True)
     p_sched.vllm_config.parallel_config.pipeline_parallel_size = 2
     p_sched._apply_registration_safety(
         NS(
@@ -3787,7 +3999,7 @@ def test_opt_nixl_proxy_random_request_id_suffix_matches_push_reg_and_gen1_repla
             ),
         )
     )
-    assert p_rid in p_sched._write_recovery_release_pending
+    assert p_rid in p_sched._write_recovery.release_pending
 
 
 def test_pp2_multichunk_retry_drain_preserves_chunk1_and_replays_gen1():
@@ -3807,8 +4019,7 @@ def test_pp2_multichunk_retry_drain_preserves_chunk1_and_replays_gen1():
         ep1 = "6" * 32
 
         p1 = _make_p_worker()
-        p1._write_recovery_enabled = True
-        p1._wr_ensure()
+        _set_recovery_enabled(p1, True)
         p1._worker_global_rank = 1
         p1.pp_rank = 1
         p1.tp_rank = 0
@@ -3831,10 +4042,10 @@ def test_pp2_multichunk_retry_drain_preserves_chunk1_and_replays_gen1():
         pushed: list[tuple[str, str, int, Any]] = []
 
         def _fake_do_start(req_id, local_blocks, reg_data):
-            p1._wr_record_plan(req_id, local_blocks, reg_data)
+            p1._wr.record_plan(req_id, local_blocks, reg_data)
             handle = object()
-            p1._wr_note_submit(req_id, handle)
-            p1._wr_note_handle_terminal(handle, True)
+            p1._wr.note_submit(req_id, handle)
+            p1._wr.note_handle_terminal(handle, True)
             pushed.append(
                 (
                     req_id,
@@ -3892,8 +4103,8 @@ def test_pp2_multichunk_retry_drain_preserves_chunk1_and_replays_gen1():
         p1.finish_chunked_bulk_forward()
         p1._drain_chunk_inbox()
         assert len(pushed) == 1
-        assert rid in p1._wr_generation_info
-        assert len(p1._wr_generation_plans[rid]) == 1
+        assert rid in p1._wr.generation_info
+        assert len(p1._wr.generation_plans[rid]) == 1
 
         if chunk1_armed_before_drain:
             # Case A: Chunk 1 is armed and promoted to _chunk_plans on E0, still in forward.
@@ -3904,7 +4115,7 @@ def test_pp2_multichunk_retry_drain_preserves_chunk1_and_replays_gen1():
         # P0 triggers retry drain on E0 while Chunk 1 has not entered _do_start_push_kv.
         cancel0 = dict(reg0, cancel_active_recv=True, write_retry_drain=True)
         p1._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(cancel0))
-        assert (rid, ep0) in p1._wr_retry_drained
+        assert (rid, ep0) in p1._wr.retry_drained
         assert rid in p1._chunk_open
         if chunk1_armed_before_drain:
             assert (rid, 1) not in p1._chunk_plans
@@ -3919,7 +4130,7 @@ def test_pp2_multichunk_retry_drain_preserves_chunk1_and_replays_gen1():
             write_generation=1,
         )
         p1._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(reg1))
-        assert rid not in p1._wr_failed_epochs
+        assert rid not in p1._wr.failed_epochs
         assert len(pushed) == 2
         assert pushed[1][1] == ep1
         assert pushed[1][2] == 1
@@ -3963,9 +4174,9 @@ def test_idle_evidence_probe_survives_unproven_retries_and_skips_permanent(
     monkeypatch.setattr(push_scheduler_mod.time, "perf_counter", lambda: now[0])
 
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
-    sched._write_recovery_enabled = True
-    sched._recovery_evidence_max_retries = 4
-    sched._recovery_evidence_retry_backoffs = (0.1, 0.2, 0.4, 0.8)
+    _set_recovery_enabled(sched, True)
+    sched._write_recovery.evidence_max_retries = 4
+    sched._write_recovery.evidence_retry_backoffs = (0.1, 0.2, 0.4, 0.8)
     sched.vllm_config.kv_transfer_config.kv_connector_extra_config = {
         "enable_preoutput_recovery": True,
         "recovery_router_url": "http://127.0.0.1:16587",
@@ -3989,24 +4200,24 @@ def test_idle_evidence_probe_survives_unproven_retries_and_skips_permanent(
         return item
 
     monkeypatch.setattr(auth, "_post", _fake_post)
-    sched._write_recovery_authorizer = auth
-    sched._write_recovery_executor = NS(submit=lambda fn: fn())
+    sched._write_recovery.authorizer = auth
+    sched._write_recovery.executor = NS(submit=lambda fn: fn())
 
     ep1 = "1" * 32
     rid1 = "req-idle-upgrade"
-    sched._recovery_report_scopes[rid1] = _scope()
-    sched._recovery_report_reasons[rid1] = ("source_kv_unavailable", ep1)
-    sched._recovery_report_evidence[(rid1, ep1)] = {0: "unproven"}
+    sched._write_recovery.report_scopes[rid1] = _scope()
+    sched._write_recovery.report_reasons[rid1] = ("source_kv_unavailable", ep1)
+    sched._write_recovery.report_evidence[(rid1, ep1)] = {0: "unproven"}
 
     # Exhaust all 4 HTTP retries on unproven.
     for _ in range(4):
-        sched._maybe_report_recovery_evidence()
+        sched._write_recovery.maybe_report_evidence()
         now[0] += 1.0
     assert len(calls) == 4
     # Idle engine MUST still keep probing (no extra HTTP calls while unproven).
-    assert (rid1, ep1) in sched._pending_recovery_evidence_probes()
+    assert (rid1, ep1) in sched._write_recovery.pending_evidence_probes()
     assert sched.has_pending_push_work() is True
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.maybe_report_evidence()
     assert len(calls) == 4
 
     # Deliver upgraded terminated evidence through real connector metadata path.
@@ -4018,8 +4229,8 @@ def test_idle_evidence_probe_survives_unproven_retries_and_skips_permanent(
         )
     )
     assert len(calls) == 5
-    assert sched._recovery_evidence_reported[(rid1, "prefill")][1] == "terminated"
-    assert (rid1, ep1) not in sched._pending_recovery_evidence_probes()
+    assert sched._write_recovery.evidence_reported[(rid1, "prefill")][1] == "terminated"
+    assert (rid1, ep1) not in sched._write_recovery.pending_evidence_probes()
     assert sched.has_pending_push_work() is False
 
     # Case 2: Permanent 403 rejection on unproven immediately stops probing & HTTP.
@@ -4037,17 +4248,17 @@ def test_idle_evidence_probe_survives_unproven_retries_and_skips_permanent(
         )
 
     monkeypatch.setattr(auth_perm, "_post", _perm_403)
-    sched._write_recovery_authorizer = auth_perm
+    sched._write_recovery.authorizer = auth_perm
 
     ep2 = "2" * 32
     rid2 = "req-perm-stop"
-    sched._recovery_report_scopes[rid2] = _scope()
-    sched._recovery_report_reasons[rid2] = ("source_kv_unavailable", ep2)
-    sched._recovery_report_evidence[(rid2, ep2)] = {0: "unproven"}
-    sched._maybe_report_recovery_evidence()
+    sched._write_recovery.report_scopes[rid2] = _scope()
+    sched._write_recovery.report_reasons[rid2] = ("source_kv_unavailable", ep2)
+    sched._write_recovery.report_evidence[(rid2, ep2)] = {0: "unproven"}
+    sched._write_recovery.maybe_report_evidence()
     assert perm_calls == [rid2]
-    assert sched._recovery_evidence_permanent[(rid2, "prefill")] == ep2
-    assert (rid2, ep2) not in sched._pending_recovery_evidence_probes()
+    assert sched._write_recovery.evidence_permanent[(rid2, "prefill")] == ep2
+    assert (rid2, ep2) not in sched._write_recovery.pending_evidence_probes()
     assert sched.has_pending_push_work() is False
 
     # Even if evidence later upgrades to terminated, permanent rejection does not retry.
@@ -4066,8 +4277,7 @@ def test_opt_nixl_proxy_base_alias_tombstone_and_fence_isolation():
     cleans _pending_d_registrations on fence without affecting multi-candidate
     or live sibling attempts sharing the same base ID."""
     p = _make_p_worker()
-    p._write_recovery_enabled = True
-    p._wr_ensure()
+    _set_recovery_enabled(p, True)
     p._recovery = recovery.RegistrationRecovery(p)
     p._recovery.limit = 2
     p._empty_producer_rank = False
@@ -4153,9 +4363,9 @@ def test_opt_nixl_proxy_base_alias_tombstone_and_fence_isolation():
     # 4) _wr_fence_failed_request cleans epoch-matched base pending reg, but
     # preserves a different-epoch pending reg for the same base ID!
     ep_other = "f" * 32
-    p._wr_fence_failed_request(p_rid_new, ep_other)
+    p._wr.fence_failed_request(p_rid_new, ep_other)
     assert base2 in p._pending_d_registrations
-    p._wr_fence_failed_request(p_rid_new, ep2)
+    p._wr.fence_failed_request(p_rid_new, ep2)
     assert base2 not in p._pending_d_registrations
 
 
@@ -4171,7 +4381,7 @@ def test_tp2_unscoped_skips_gen0_barrier_and_client_abort_skips_recv_failed():
         dw.tp_rank = rank
         dw.world_size = 2
         dw.pp_world_size = 1
-        dw._write_recovery_enabled = True
+        _set_recovery_enabled(dw, True)
         dw._push_reg_retried_reqs = set()
         dw._session_accepts_work = lambda _eid: True
         dw._complete_d_recv_notif = lambda req, w=dw: w._recving_transfers.__setitem__(
@@ -4235,7 +4445,7 @@ def test_tp2_unscoped_skips_gen0_barrier_and_client_abort_skips_recv_failed():
     dw_pre._worker_global_rank = 1
     dw_pre.world_size = 2
     dw_pre.pp_world_size = 1
-    dw_pre._write_recovery_enabled = True
+    _set_recovery_enabled(dw_pre, True)
     dw_pre._recovery = recovery.RegistrationRecovery(dw_pre)
     dw_pre._recovery.limit = 2
     dw_pre._recovery.activate(
@@ -4266,7 +4476,7 @@ def test_recovery_evidence_probes_round_robin_above_256_without_cursor_drain(
     monkeypatch.setattr(push_scheduler_mod.time, "perf_counter", lambda: now[0])
 
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
-    sched._write_recovery_enabled = True
+    _set_recovery_enabled(sched, True)
     sched.vllm_config.kv_transfer_config.kv_connector_extra_config = {
         "enable_preoutput_recovery": True,
         "recovery_router_url": "http://127.0.0.1:16587",
@@ -4280,20 +4490,20 @@ def test_recovery_evidence_probes_round_robin_above_256_without_cursor_drain(
         return {"code": "recorded"}
 
     monkeypatch.setattr(auth, "_post", _fake_post)
-    sched._write_recovery_authorizer = auth
-    sched._write_recovery_executor = NS(submit=lambda fn: fn())
+    sched._write_recovery.authorizer = auth
+    sched._write_recovery.executor = NS(submit=lambda fn: fn())
 
     ep = "a" * 32
     for idx in range(257):
         rid = f"req-rr-{idx}"
-        sched._recovery_report_scopes[rid] = _scope()
-        sched._recovery_report_reasons[rid] = ("source_kv_unavailable", ep)
-        sched._recovery_report_evidence[(rid, ep)] = {0: "unproven"}
+        sched._write_recovery.report_scopes[rid] = _scope()
+        sched._write_recovery.report_reasons[rid] = ("source_kv_unavailable", ep)
+        sched._write_recovery.report_evidence[(rid, ep)] = {0: "unproven"}
 
     # Repeated has_pending_push_work() calls must NOT advance the cursor.
     for _ in range(5):
         assert sched.has_pending_push_work() is True
-    assert getattr(sched, "_recovery_evidence_probe_cursor", 0) == 0
+    assert sched._write_recovery.evidence_probe_cursor == 0
 
     # Round 1 build_connector_meta emits first 256 items and advances cursor to 256.
     empty_sched_out = NS(
@@ -4306,11 +4516,11 @@ def test_recovery_evidence_probes_round_robin_above_256_without_cursor_drain(
     assert len(meta1.write_recovery_evidence_probes) == 256
     assert ("req-rr-0", ep) == meta1.write_recovery_evidence_probes[0]
     assert ("req-rr-256", ep) not in meta1.write_recovery_evidence_probes
-    assert sched._recovery_evidence_probe_cursor == 256
+    assert sched._write_recovery.evidence_probe_cursor == 256
 
     # Read-only has_pending_push_work() still preserves cursor=256.
     assert sched.has_pending_push_work() is True
-    assert sched._recovery_evidence_probe_cursor == 256
+    assert sched._write_recovery.evidence_probe_cursor == 256
 
     # Round 2 build_connector_meta starts at index 256 and probes req-rr-256!
     meta2 = sched.build_connector_meta(empty_sched_out)
@@ -4326,7 +4536,7 @@ def test_recovery_evidence_probes_round_robin_above_256_without_cursor_drain(
         )
     )
     assert "req-rr-256" in reported_rids
-    assert sched._recovery_evidence_reported[("req-rr-256", "prefill")][1] == (
+    assert sched._write_recovery.evidence_reported[("req-rr-256", "prefill")][1] == (
         "terminated"
     )
 
@@ -4350,7 +4560,7 @@ def test_recovery_report_scope_survives_4096_normal_completions(monkeypatch):
     monkeypatch.setattr(push_scheduler_mod.time, "perf_counter", lambda: now[0])
 
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
-    sched._write_recovery_enabled = True
+    _set_recovery_enabled(sched, True)
     sched.vllm_config.kv_transfer_config.kv_connector_extra_config = {
         "enable_preoutput_recovery": True,
         "recovery_router_url": "http://127.0.0.1:16587",
@@ -4366,8 +4576,8 @@ def test_recovery_report_scope_survives_4096_normal_completions(monkeypatch):
         return {"code": "recorded"}
 
     monkeypatch.setattr(auth, "_post", _fake_post)
-    sched._write_recovery_authorizer = auth
-    sched._write_recovery_executor = NS(submit=lambda fn: fn())
+    sched._write_recovery.authorizer = auth
+    sched._write_recovery.executor = NS(submit=lambda fn: fn())
 
     def _mk_scope(rid: str):
         parsed = parse_recovery_scope(
@@ -4390,26 +4600,28 @@ def test_recovery_report_scope_survives_4096_normal_completions(monkeypatch):
         num_scheduled_tokens={},
         finished_req_ids=set(),
     )
-    sched._remember_recovery_scope("r0", _mk_scope("r0"))
-    sched._remember_recovery_scope("r0-send", _mk_scope("r0-send"))
-    sched._cleanup_write_recovery_request("r0-send")
+    sched._write_recovery.remember_scope("r0", _mk_scope("r0"))
+    sched._write_recovery.remember_scope("r0-send", _mk_scope("r0-send"))
+    sched._write_recovery.clear_request("r0-send")
+    sched._store_recovery_gate.clear("r0-send")
     sched._reqs_need_send["r0-send"] = now[0] + 30.0
     sched.build_connector_meta(empty_sched_out)
     assert "r0-send" not in sched._reqs_need_send
-    assert "r0-send" in sched._recovery_inflight_sends
+    assert "r0-send" in sched._write_recovery.inflight_sends
 
     # Part A: 4096 normal requests complete through _cleanup_write_recovery_request
     # WITHOUT finished_sending (exact reproduction of #107968).
     for idx in range(1, 4097):
         rid = f"norm-{idx}"
-        sched._remember_recovery_scope(rid, _mk_scope(rid))
-        sched._cleanup_write_recovery_request(rid)
+        sched._write_recovery.remember_scope(rid, _mk_scope(rid))
+        sched._write_recovery.clear_request(rid)
+        sched._store_recovery_gate.clear(rid)
         if idx % 512 == 0:
             sched.update_connector_output(KVConnectorOutput())
 
-    assert len(sched._recovery_report_scopes) <= 4096
-    assert "r0" in sched._recovery_report_scopes
-    assert "r0-send" in sched._recovery_report_scopes
+    assert len(sched._write_recovery.report_scopes) <= 4096
+    assert "r0" in sched._write_recovery.report_scopes
+    assert "r0-send" in sched._write_recovery.report_scopes
 
     # Both slow requests fail and receive single-rank terminated proof -> both
     # get probed and reported to the simulated Router once.
@@ -4426,7 +4638,7 @@ def test_recovery_report_scope_survives_4096_normal_completions(monkeypatch):
             )
         )
     )
-    probes = sched._pending_recovery_evidence_probes()
+    probes = sched._write_recovery.pending_evidence_probes()
     assert ("r0", ep0) in probes
     assert ("r0-send", ep1) in probes
 
@@ -4445,14 +4657,16 @@ def test_recovery_report_scope_survives_4096_normal_completions(monkeypatch):
 
     # Part B: Confirmed normal finished_sending eagerly removes normal scopes,
     # while a failed request still waiting on evidence keeps its scope.
-    sched._remember_recovery_scope("norm-eager", _mk_scope("norm-eager"))
-    sched._cleanup_write_recovery_request("norm-eager")
+    sched._write_recovery.remember_scope("norm-eager", _mk_scope("norm-eager"))
+    sched._write_recovery.clear_request("norm-eager")
+    sched._store_recovery_gate.clear("norm-eager")
     sched._reqs_need_send["norm-eager"] = now[0] + 30.0
     sched.update_connector_output(KVConnectorOutput(finished_sending={"norm-eager"}))
-    assert "norm-eager" not in sched._recovery_report_scopes
+    assert "norm-eager" not in sched._write_recovery.report_scopes
 
-    sched._remember_recovery_scope("fail-keep", _mk_scope("fail-keep"))
-    sched._cleanup_write_recovery_request("fail-keep")
+    sched._write_recovery.remember_scope("fail-keep", _mk_scope("fail-keep"))
+    sched._write_recovery.clear_request("fail-keep")
+    sched._store_recovery_gate.clear("fail-keep")
     ep2 = "c" * 32
     sched.update_connector_output(
         KVConnectorOutput(
@@ -4463,8 +4677,8 @@ def test_recovery_report_scope_survives_4096_normal_completions(monkeypatch):
             ),
         )
     )
-    assert "fail-keep" in sched._recovery_report_scopes
-    assert ("fail-keep", ep2) in sched._pending_recovery_evidence_probes()
+    assert "fail-keep" in sched._write_recovery.report_scopes
+    assert ("fail-keep", ep2) in sched._write_recovery.pending_evidence_probes()
 
 
 def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeypatch):
@@ -4487,7 +4701,7 @@ def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeyp
     monkeypatch.setattr(push_scheduler_mod.time, "perf_counter", lambda: now[0])
 
     sched = _init_gate_scheduler(_make_push_scheduler(role="kv_producer"))
-    sched._write_recovery_enabled = True
+    _set_recovery_enabled(sched, True)
     sched.vllm_config.kv_transfer_config.kv_connector_extra_config = {
         "enable_preoutput_recovery": True,
         "recovery_router_url": "http://127.0.0.1:16587",
@@ -4501,8 +4715,8 @@ def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeyp
         return {"code": "recorded"}
 
     monkeypatch.setattr(auth, "_post", _fake_post)
-    sched._write_recovery_authorizer = auth
-    sched._write_recovery_executor = NS(submit=lambda fn: fn())
+    sched._write_recovery.authorizer = auth
+    sched._write_recovery.executor = NS(submit=lambda fn: fn())
 
     # Populate 4096 failed records + cleanup.
     for idx in range(4096):
@@ -4517,33 +4731,41 @@ def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeyp
             router_url="http://127.0.0.1:16587",
         )
         assert scope is not None
-        sched._remember_recovery_scope(rid, scope)
-        sched._record_recovery_failure_context(
+        sched._write_recovery.remember_scope(rid, scope)
+        sched._write_recovery.record_failure_context(
             RegistrationSafety(
                 write_failure_reasons={rid: "source_kv_unavailable"},
                 write_failure_epochs={rid: ep},
             )
         )
-        sched._cleanup_write_recovery_request(rid)
+        sched._write_recovery.clear_request(rid)
+        sched._store_recovery_gate.clear(rid)
 
-    assert len(sched._recovery_report_reasons) == 4096
+    assert len(sched._write_recovery.report_reasons) == 4096
 
     # Advance past evidence window and spy on parse_recovery_scope.
-    now[0] += sched._recovery_evidence_window() + 5.0
+    now[0] += sched._write_recovery._evidence_window() + 5.0
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        write_recovery_scheduler_controller as wr_sched_mod,
+    )
+
     parse_calls = [0]
-    real_parse = push_scheduler_mod.parse_recovery_scope
+    real_parse = wr_sched_mod.parse_recovery_scope
 
     def _counting_parse(*args, **kwargs):
         parse_calls[0] += 1
         return real_parse(*args, **kwargs)
 
-    monkeypatch.setattr(push_scheduler_mod, "parse_recovery_scope", _counting_parse)
+    monkeypatch.setattr(wr_sched_mod, "parse_recovery_scope", _counting_parse)
+    monkeypatch.setattr(
+        push_scheduler_mod, "parse_recovery_scope", _counting_parse, raising=False
+    )
 
     # First scheduling step prunes all 4096 expired records without parsing any scope.
     sched.update_connector_output(KVConnectorOutput())
-    assert len(sched._recovery_report_reasons) == 0
-    assert len(sched._recovery_evidence_deadlines) == 0
-    assert len(sched._recovery_report_evidence) == 0
+    assert len(sched._write_recovery.report_reasons) == 0
+    assert len(sched._write_recovery.evidence_deadlines) == 0
+    assert len(sched._write_recovery.report_evidence) == 0
     assert parse_calls[0] == 0
 
     empty_sched_out = NS(
@@ -4576,8 +4798,8 @@ def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeyp
             )
         )
     )
-    assert len(sched._recovery_report_reasons) == 0
-    assert len(sched._recovery_report_evidence) == 0
+    assert len(sched._write_recovery.report_reasons) == 0
+    assert len(sched._write_recovery.report_evidence) == 0
     assert parse_calls[0] == 0
 
     # Terminal (terminated) and permanent-rejected records are also retired immediately
@@ -4590,8 +4812,9 @@ def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeyp
         router_url="http://127.0.0.1:16587",
     )
     assert term_scope is not None
-    sched._remember_recovery_scope(term_rid, term_scope)
-    sched._cleanup_write_recovery_request(term_rid)
+    sched._write_recovery.remember_scope(term_rid, term_scope)
+    sched._write_recovery.clear_request(term_rid)
+    sched._store_recovery_gate.clear(term_rid)
     sched.update_connector_output(
         KVConnectorOutput(
             kv_connector_worker_meta=RegistrationSafety(
@@ -4602,7 +4825,7 @@ def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeyp
         )
     )
     assert term_rid in posted
-    assert term_rid not in sched._recovery_report_reasons
+    assert term_rid not in sched._write_recovery.report_reasons
     prev_parse = parse_calls[0]
     prev_posts = len(posted)
 
@@ -4616,13 +4839,13 @@ def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeyp
             )
         )
     )
-    assert term_rid not in sched._recovery_report_reasons
+    assert term_rid not in sched._write_recovery.report_reasons
     assert parse_calls[0] == prev_parse
     assert len(posted) == prev_posts
 
     # Distinct successor epoch (Gen 1) on the same request is NOT blocked by Gen 0.
     term_ep1 = "e" * 32
-    sched._remember_recovery_scope(term_rid, term_scope)
+    sched._write_recovery.remember_scope(term_rid, term_scope)
     sched.update_connector_output(
         KVConnectorOutput(
             kv_connector_worker_meta=RegistrationSafety(
@@ -4631,15 +4854,15 @@ def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeyp
             )
         )
     )
-    assert term_rid in sched._recovery_report_reasons
-    assert sched._recovery_report_reasons[term_rid][1] == term_ep1
+    assert term_rid in sched._write_recovery.report_reasons
+    assert sched._write_recovery.report_reasons[term_rid][1] == term_ep1
 
 
 @pytest.mark.parametrize("enable_recovery", [False, True])
-def test_real_init_initializes_all_wr_ensure_attrs_and_evict_paths(
+def test_real_init_initializes_all_wr_controller_attrs_and_evict_paths(
     monkeypatch, enable_recovery
 ):
-    """Real __init__ must populate every _wr_ensure() attr (incl. _wr_alias_to_rid)."""
+    """Real __init__ must initialize WriteRecoveryWorkerController and all evict paths."""
     from contextlib import contextmanager
 
     from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
@@ -4707,16 +4930,11 @@ def test_real_init_initializes_all_wr_ensure_attrs_and_evict_paths(
     monkeypatch.setattr(pw, "get_pp_group", lambda: NS(rank_in_group=0, world_size=1))
     monkeypatch.setattr(pw, "resolve_pp_split", lambda *_a, **_kw: "1")
 
-    # Compare every attribute populated by _wr_ensure() against real __init__.
-    blank = object.__new__(_RealInitWorker)
-    blank._wr_ensure()
-    expected_wr_attrs = set(blank.__dict__.keys())
-
     w = _RealInitWorker(vllm_cfg, "kv_producer", kv_cache_cfg)
     try:
-        missing = expected_wr_attrs - set(w.__dict__.keys())
-        assert missing == set(), f"__init__ missed _wr_ensure attrs: {sorted(missing)}"
-        assert w._wr_alias_to_rid == {}
+        assert isinstance(w._wr, WriteRecoveryWorkerController)
+        assert w._wr.enabled is enable_recovery
+        assert w._wr.alias_to_rid == {}
         assert w._chunk_draining_reqs == set()
         assert w._write_recovery_enabled is enable_recovery
 
@@ -4792,11 +5010,14 @@ def test_real_init_initializes_all_wr_ensure_attrs_and_evict_paths(
         alias = "cmpl-real-init"
         canonical_rid = "cmpl-real-init-deadbeef"
         w._known_no_write_rank = lambda: True
-        w._wr_done_pending_epoch[canonical_rid] = True
-        w._wr_record_registration(alias, {"reg_epoch": "f" * 32, "reg_seq": 1})
-        assert w._wr_alias_to_rid.get(alias) == canonical_rid
-        w._wr_clear_request(canonical_rid)
-        assert w._wr_alias_to_rid == {}
+        w._wr.done_pending_epoch[canonical_rid] = True
+        w._wr.record_registration(alias, {"reg_epoch": "f" * 32, "reg_seq": 1})
+        if enable_recovery:
+            assert w._wr.alias_to_rid.get(alias) == canonical_rid
+        else:
+            assert w._wr.alias_to_rid == {}
+        w._wr.clear_request(canonical_rid)
+        assert w._wr.alias_to_rid == {}
 
     finally:
         w._recovery.shutdown()

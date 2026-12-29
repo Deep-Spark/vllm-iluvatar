@@ -2066,7 +2066,7 @@ def test_single_group_preoutput_recovery_failure_policy(
             assert req.num_computed_tokens == HIT_TOKENS
             assert req_id not in harness.scheduler.failed_recving_kv_req_ids
             assert req_id not in harness.scheduler.finished_recving_kv_req_ids
-            assert req_id not in harness.nixl_scheduler._store_recovered_reqs
+            assert not harness.nixl_scheduler.is_store_recovered_request(req_id)
             assert blocked_hook == [req_id]
             outputs = [
                 output for container in result.values() for output in container.outputs
@@ -2093,7 +2093,7 @@ def test_single_group_preoutput_recovery_failure_policy(
         assert req.num_computed_tokens == 0
         assert req_id in harness.scheduler.failed_recving_kv_req_ids
         assert req_id in harness.scheduler.finished_recving_kv_req_ids
-        assert req_id in harness.nixl_scheduler._store_recovered_reqs
+        assert harness.nixl_scheduler.is_store_recovered_request(req_id)
         assert blocked_hook == []
         lookup_before = len(lookup_calls)
         get_before = len(cluster.batch_get_calls)
@@ -2195,7 +2195,7 @@ def test_single_group_sync_preload_gate_healthy_hit_same_batch(
         assert req_fail.num_computed_tokens == 0
         assert req_fail.request_id in harness.scheduler.failed_recving_kv_req_ids
         assert req_fail.request_id in harness.scheduler.finished_recving_kv_req_ids
-        assert req_fail.request_id in harness.nixl_scheduler._store_recovered_reqs
+        assert harness.nixl_scheduler.is_store_recovered_request(req_fail.request_id)
         assert req_ok.request_id in harness.scheduler.requests
         assert req_ok.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert req_ok.num_computed_tokens == HIT_TOKENS
@@ -2904,9 +2904,7 @@ def test_multiconnector_local_request_recovers_without_relookup_livelock(
         harness.scheduler.update_from_output(step0, merged)
         assert req.request_id in harness.scheduler.requests
         assert req.num_computed_tokens == 0
-        assert req.request_id not in getattr(
-            harness.nixl_scheduler, "_store_recovered_reqs", set()
-        )
+        assert not harness.nixl_scheduler.is_store_recovered_request(req.request_id)
 
         step1 = harness.scheduler.schedule()
         assert len(lookup_calls) == 1

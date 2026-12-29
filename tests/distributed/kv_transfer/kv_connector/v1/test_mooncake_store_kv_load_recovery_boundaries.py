@@ -63,7 +63,9 @@ from tests.distributed.kv_transfer.kv_connector.v1.test_mooncake_store_kv_load_r
     _seed_store,
     _SharedDRAMCluster,
 )
-from vllm_iluvatar.distributed.kv_transfer import apply_kv_transfer_registrations
+from tests.distributed.kv_transfer.kv_connector.v1.test_mooncake_store_kv_load_recovery import (
+    _plugin_entry_points as _plugin_entry_points,
+)
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.types import (
     encode_push_reg_wire,
     parse_push_notif,
@@ -96,20 +98,9 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_wo
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.recovery import (
     RegistrationRecovery,
 )
-from vllm_iluvatar.ilu_patch.general_patches.kv_transfer import (
-    patch_kv_load_failure_recovery,
-    patch_multi_connector_kv_events,
-)
 
 _LOCAL_PREFIX_TOKENS = 128 * BLOCK_SIZE  # 2048 tokens shared by two requests
 _REMAINING_TOKENS = PROMPT_TOKENS - _LOCAL_PREFIX_TOKENS  # 2064
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _plugin_entry_points() -> None:
-    patch_kv_load_failure_recovery.register()
-    patch_multi_connector_kv_events.register()
-    apply_kv_transfer_registrations()
 
 
 @pytest.fixture(autouse=True)
@@ -295,9 +286,7 @@ def test_d_cancel_active_recv_blocks_store_recovery(
         assert req_id not in harness.nixl_scheduler._chunk_committed
         assert not harness.scheduler.failed_recving_kv_req_ids
         assert not harness.scheduler.finished_recving_kv_req_ids
-        assert not getattr(
-            harness.nixl_scheduler, "_store_recovery_blocked_reqs", set()
-        )
+        assert not harness.nixl_scheduler._store_recovery_gate.blocked_reqs
     finally:
         p_worker._recovery.shutdown()
         harness.shutdown()
@@ -384,9 +373,7 @@ def test_d_registration_expiry_blocks_store_recovery(
         assert req_id not in harness.nixl_scheduler._chunk_committed
         assert not harness.scheduler.failed_recving_kv_req_ids
         assert not harness.scheduler.finished_recving_kv_req_ids
-        assert not getattr(
-            harness.nixl_scheduler, "_store_recovery_blocked_reqs", set()
-        )
+        assert not harness.nixl_scheduler._store_recovery_gate.blocked_reqs
     finally:
         p_worker._recovery.shutdown()
         harness.shutdown()
@@ -1370,9 +1357,7 @@ def test_blocked_recovery_state_cleaned_for_finished_request_and_late_markers(
         assert step1.num_scheduled_tokens == {}
         nixl_meta1 = step1.kv_connector_metadata.metadata[0]
         assert req_id in nixl_meta1.reqs_not_processed
-        assert not getattr(
-            harness.nixl_scheduler, "_store_recovery_blocked_reqs", set()
-        )
+        assert not harness.nixl_scheduler._store_recovery_gate.blocked_reqs
 
         # Late/repeated worker markers after the request finished must not be
         # retained as recovery blocks for a later request with the same id.
@@ -1410,9 +1395,7 @@ def test_blocked_recovery_state_cleaned_for_finished_request_and_late_markers(
                         )
                     )
                 )
-        assert req_id not in getattr(
-            harness.nixl_scheduler, "_store_recovery_blocked_reqs", set()
-        )
+        assert req_id not in harness.nixl_scheduler._store_recovery_gate.blocked_reqs
 
         # Same request id reused after the blocked request finished must be
         # able to recover normally from a new Store load failure.
@@ -2176,7 +2159,7 @@ def test_recovered_live_request_d_cancel_marker_blocks_via_real_prescan(
         assert other_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         # Recovery cleared the pending Store load and marked the request.
         assert not harness.mooncake_scheduler.is_async_load_pending(req_id)
-        assert req_id in getattr(harness.nixl_scheduler, "_store_recovered_reqs", set())
+        assert harness.nixl_scheduler.is_store_recovered_request(req_id)
         lookup_before = len(lookup_calls)
         assert lookup_before == 2  # req hit + unrelated decode miss
 
@@ -2209,7 +2192,7 @@ def test_recovered_live_request_d_cancel_marker_blocks_via_real_prescan(
             harness, [_multi_worker_meta(safety_meta), None]
         )
         harness.scheduler.update_from_output(step0, merged_marker)
-        blocked = getattr(harness.nixl_scheduler, "_store_recovery_blocked_reqs", set())
+        blocked = harness.nixl_scheduler._store_recovery_gate.blocked_reqs
         assert blocked == {req_id}, "only the active recovered request may be blocked"
         assert other_id in harness.scheduler.requests
         assert other_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -2267,12 +2250,8 @@ def test_recovered_live_request_d_cancel_marker_blocks_via_real_prescan(
         # The unrelated active decode request is untouched.
         assert other_id in harness.scheduler.requests
         assert other_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-        assert not getattr(
-            harness.nixl_scheduler, "_store_recovery_blocked_reqs", set()
-        )
-        assert req_id not in getattr(
-            harness.nixl_scheduler, "_store_recovered_reqs", set()
-        )
+        assert not harness.nixl_scheduler._store_recovery_gate.blocked_reqs
+        assert not harness.nixl_scheduler.is_store_recovered_request(req_id)
 
         # Next metadata carries the no-send abort; same-id reuse is clean.
         step2 = harness.scheduler.schedule()
@@ -2289,9 +2268,7 @@ def test_recovered_live_request_d_cancel_marker_blocks_via_real_prescan(
             step2,
             _aggregate_rank_metas(harness, [_multi_worker_meta(safety_meta), None]),
         )
-        assert not getattr(
-            harness.nixl_scheduler, "_store_recovery_blocked_reqs", set()
-        )
+        assert not harness.nixl_scheduler._store_recovery_gate.blocked_reqs
         assert len(lookup_calls) == lookup_before
     finally:
         p_worker._recovery.shutdown()
@@ -2412,9 +2389,7 @@ def test_recovered_guard_reject_fast_abort_requires_all_rank_no_write_confirmati
             assert req_id not in harness.nixl_scheduler._chunk_committed
             assert all(block.ref_cnt == 0 for block in block_pool.blocks)
             assert not harness.nixl_scheduler.has_pending_push_work()
-            assert not getattr(
-                harness.nixl_scheduler, "_store_recovery_blocked_reqs", set()
-            )
+            assert not harness.nixl_scheduler._store_recovery_gate.blocked_reqs
             step2 = harness.scheduler.schedule()
             assert step2.num_scheduled_tokens == {}
             nixl_meta2 = step2.kv_connector_metadata.metadata[0]
@@ -2857,6 +2832,11 @@ def test_store_recovery_no_write_proof_covers_real_pcp_and_empty_producer(dcp_si
             decode_context_parallel_size=dcp_size,
         ),
     )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.store_recovery_gate_controller import (
+        StoreRecoveryGateController,
+    )
+
+    sched._store_recovery_gate = StoreRecoveryGateController(sched)
     request_id = "recovered-empty-stage"
     expected = set(range(4 if dcp_size > 1 else 2))
     proof = set()
@@ -2885,9 +2865,9 @@ def test_store_recovery_no_write_proof_covers_real_pcp_and_empty_producer(dcp_si
     assert proof == expected
     largest = max(proof)
     sched.note_store_recovery_no_write({request_id: proof - {largest} | {largest + 1}})
-    assert not sched._store_recovery_no_write_confirmed(request_id)
+    assert not sched._store_recovery_gate.no_write_confirmed(request_id)
     sched.note_store_recovery_no_write({request_id: {largest}})
-    assert sched._store_recovery_no_write_confirmed(request_id)
+    assert sched._store_recovery_gate.no_write_confirmed(request_id)
 
 
 def test_store_recovery_guarded_fence_is_cleaned_after_peer_disconnect(monkeypatch):

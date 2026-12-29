@@ -205,13 +205,14 @@ class IluNixlPushConnector(IluNixlPushBaseConnector):
         generation_results: set[tuple[str, str, int, int, bool]] = set()
         recv_settled: set[tuple[str, str, int]] = set()
         recv_failed: set[tuple[str, str, int]] = set()
+        wr = getattr(worker, "_wr", None)
         worker_rank = int(getattr(worker, "_worker_global_rank", 0) or 0)
         retry_queue = getattr(recovery, "retry_requests", None)
         failure_queue = getattr(recovery, "retry_failures", None)
         settled_queue = getattr(recovery, "recv_settled", None)
         recv_failed_queue = getattr(recovery, "recv_failed", None)
         staging_queue = getattr(recovery, "staging_states", None)
-        result_queue = getattr(worker, "_wr_results", None)
+        result_queue = wr.results if wr is not None else None
         if retry_queue is not None:
             while not retry_queue.empty():
                 item = retry_queue.get_nowait()
@@ -243,18 +244,24 @@ class IluNixlPushConnector(IluNixlPushBaseConnector):
                         and epoch
                     ):
                         recv_failed.add((rid, epoch, rank))
-        note_failed = getattr(worker, "_wr_note_failed_epoch", None)
         if failure_queue is not None:
             while not failure_queue.empty():
                 item = failure_queue.get_nowait()
                 if not isinstance(item, tuple) or len(item) < 3:
                     continue
                 rid, _epoch, reason = item[0], item[1], item[2]
-                if isinstance(rid, str) and rid:
-                    failure_reasons[rid] = str(reason or "")
-                    failure_epochs[rid] = str(_epoch or "")
-                    if callable(note_failed):
-                        note_failed(rid, str(_epoch or ""), str(reason or ""))
+                if not isinstance(rid, str) or not rid:
+                    continue
+                reason_str = str(reason or "")
+                epoch_str = str(_epoch or "")
+                if reason_str:
+                    failure_reasons[rid] = reason_str
+                    if epoch_str:
+                        failure_epochs[rid] = epoch_str
+                elif epoch_str and rid not in failure_epochs:
+                    failure_epochs[rid] = epoch_str
+                if wr is not None:
+                    wr.note_failed_epoch(rid, epoch_str, reason_str)
         if staging_queue is not None:
             while not staging_queue.empty():
                 item = staging_queue.get_nowait()
@@ -278,38 +285,25 @@ class IluNixlPushConnector(IluNixlPushBaseConnector):
                 item = result_queue.get_nowait()
                 if isinstance(item, tuple) and len(item) == 5:
                     generation_results.add(item)
-        ensure = getattr(worker, "_wr_ensure", None)
-        if callable(ensure):
-            ensure()
-        snapshot_fn = getattr(worker, "_wr_failed_epochs_snapshot", None)
-        state_fn = getattr(worker, "_wr_failed_epoch_state", None)
-        if callable(snapshot_fn):
-            failed_entries = snapshot_fn()
-        else:
-            failed_entries = []
-            failed_epochs = getattr(worker, "_wr_failed_epochs", None)
-            if isinstance(failed_epochs, dict):
-                for rid, entry in failed_epochs.items():
-                    if not isinstance(rid, str) or not rid:
-                        continue
-                    if not isinstance(entry, dict):
-                        continue
-                    failed_entries.append(
-                        (
-                            rid,
-                            str(entry.get("epoch") or ""),
-                            str(entry.get("reason") or ""),
-                        )
-                    )
+        failed_entries = wr.failed_epochs_snapshot() if wr is not None else []
         for rid, epoch, reason in failed_entries:
             if not isinstance(rid, str) or not rid:
                 continue
             if reason:
                 failure_reasons[rid] = reason
-            if epoch:
+                if epoch:
+                    failure_epochs[rid] = epoch
+            elif epoch and rid not in failure_epochs:
                 failure_epochs[rid] = epoch
-            if callable(state_fn) and epoch:
-                drain_evidence.add((rid, epoch, worker_rank, str(state_fn(rid, epoch))))
+            if wr is not None and epoch:
+                drain_evidence.add(
+                    (
+                        rid,
+                        epoch,
+                        worker_rank,
+                        wr.failed_epoch_drain_evidence(rid, epoch),
+                    )
+                )
         if (
             not events
             and not cancelled

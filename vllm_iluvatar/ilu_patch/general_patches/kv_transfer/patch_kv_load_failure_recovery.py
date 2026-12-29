@@ -50,10 +50,12 @@ def _apply() -> None:
         STORE_RECOVERY_TERMINAL_STATES,
         apply_store_load_recovery,
         async_store_recovery_targets,
+        has_store_recovery_enabled,
         is_prefill_nixl_receive_failure,
         mark_preoutput_recovery_blocked_now,
         mark_preoutput_recovery_pending,
         note_nixl_recovery_blocked_from_output,
+        note_preoutput_recovery_pending_hold,
         preoutput_recovery_recompute_allowed,
         process_preoutput_recovery_after_update,
         query_nixl_recovery_gate,
@@ -69,11 +71,22 @@ def _apply() -> None:
 
     @wraps(original_update)
     def update_from_output(self, scheduler_output, model_runner_output):
+        # O(1) fast path when neither recompute nor preoutput recovery is active.
+        if not has_store_recovery_enabled(self):
+            return original_update(self, scheduler_output, model_runner_output)
         kv_output = getattr(model_runner_output, "kv_connector_output", None)
-        if kv_output is not None:
+        if (
+            kv_output is not None
+            and getattr(kv_output, "kv_connector_worker_meta", None) is not None
+        ):
             note_nixl_recovery_blocked_from_output(self, kv_output)
         previous = getattr(self, "_ilu_store_recovery_step", _UNSET)
-        step = SimpleNamespace(kv_output=kv_output, rejected=set(), failed_requests=[])
+        step = SimpleNamespace(
+            kv_output=kv_output,
+            rejected=set(),
+            failed_requests=[],
+            newly_pending=set(),
+        )
         self._ilu_store_recovery_step = step
         try:
             outputs = original_update(self, scheduler_output, model_runner_output)
@@ -95,7 +108,9 @@ def _apply() -> None:
                     trace_headers=request.trace_headers,
                 )
             )
-        return process_preoutput_recovery_after_update(self, outputs)
+        return process_preoutput_recovery_after_update(
+            self, outputs, skip_newly_pending=step.newly_pending
+        )
 
     @wraps(original_failed)
     def _handle_failed_recving(self, failed_req_ids):
@@ -142,6 +157,13 @@ def _apply() -> None:
                 continue
             if state == STORE_RECOVERY_PENDING:
                 mark_preoutput_recovery_pending(self, rid, finished_seen=True)
+                note_preoutput_recovery_pending_hold(
+                    self,
+                    rid,
+                    state=state,
+                    recompute_allowed=recompute_allowed,
+                )
+                step.newly_pending.add(rid)
                 logger.info(
                     "Preoutput store recovery failed_recving req_id=%s "
                     "gate_state=%s recompute_allowed=%s decision=hold",

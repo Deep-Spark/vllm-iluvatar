@@ -188,28 +188,55 @@ class RegistrationSafety(KVConnectorWorkerMetadata):
         }
         for rid, ranks in other.staging_state_ranks.items():
             staging_ranks.setdefault(rid, set()).update(ranks)
-        failure_epochs = dict(self.write_failure_epochs)
-        for rid, epoch in other.write_failure_epochs.items():
-            current = failure_epochs.get(rid)
-            if current is None or current == epoch:
-                failure_epochs[rid] = epoch
-            elif rid in other.write_failure_reasons and (
-                rid not in self.write_failure_reasons
-            ):
-                # Prefer the epoch reported together with the typed reason.
-                failure_epochs[rid] = epoch
+        # Merge (reason, epoch) atomically per request so an empty string never
+        # overwrites a valid reason and a reason from one rank is never paired
+        # with an unrelated epoch from another rank.
+        merged_reasons: dict[str, str] = {}
+        merged_epochs: dict[str, str] = {}
+        all_failure_rids = (
+            set(self.write_failure_reasons)
+            | set(other.write_failure_reasons)
+            | set(self.write_failure_epochs)
+            | set(other.write_failure_epochs)
+        )
+        for rid in all_failure_rids:
+            s_reason = str(self.write_failure_reasons.get(rid) or "")
+            s_epoch = str(self.write_failure_epochs.get(rid) or "")
+            o_reason = str(other.write_failure_reasons.get(rid) or "")
+            o_epoch = str(other.write_failure_epochs.get(rid) or "")
+            if s_reason and o_reason:
+                # Prefer the entry that carries both reason and epoch; if both
+                # are complete (or both lack epoch), keep a deterministic pair
+                # from one rank rather than cross-pairing.
+                if o_epoch and not s_epoch:
+                    chosen_reason, chosen_epoch = o_reason, o_epoch
+                elif s_epoch and not o_epoch:
+                    chosen_reason, chosen_epoch = s_reason, s_epoch
+                else:
+                    chosen_reason, chosen_epoch = o_reason, o_epoch
+            elif o_reason:
+                chosen_reason, chosen_epoch = o_reason, o_epoch
+            elif s_reason:
+                chosen_reason, chosen_epoch = s_reason, s_epoch
+            else:
+                chosen_reason = ""
+                chosen_epoch = o_epoch or s_epoch
+            if chosen_reason:
+                merged_reasons[rid] = chosen_reason
+            if chosen_epoch:
+                merged_epochs[rid] = chosen_epoch
         return RegistrationSafety(
             self.events | other.events,
             self.cancelled_producers | other.cancelled_producers,
             self.expired_registrations | other.expired_registrations,
             self.no_write_confirmations | other.no_write_confirmations,
             self.write_retry_requests | other.write_retry_requests,
-            {**self.write_failure_reasons, **other.write_failure_reasons},
+            merged_reasons,
             _merge_staging_states(self.staging_states, other.staging_states),
             self.write_generation_results | other.write_generation_results,
             staging_ranks,
             self.staging_state_entries | other.staging_state_entries,
-            failure_epochs,
+            merged_epochs,
             self.write_drain_evidence | other.write_drain_evidence,
             self.write_recv_settled | other.write_recv_settled,
             self.write_recv_failed | other.write_recv_failed,
@@ -221,7 +248,8 @@ _STAGING_STATE_RANK = {
     "isolated": 1,
     "drained": 2,
     "pending": 3,
-    "blocked": 4,
+    "blocked_drained": 4,
+    "blocked": 5,
 }
 
 
@@ -441,6 +469,7 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
         self.aborted_chunk_send_reqs: tuple[str, ...] = ()
         self.store_recovered_reqs: tuple[str, ...] = ()
         self.write_recovery_scopes: dict[str, Any] = {}
+        self.write_recovery_scoped_reqs: tuple[str, ...] = ()
         self.write_retry_rejections: tuple[tuple[str, str, str], ...] = ()
         self.write_retry_sync_reqs: tuple[tuple[str, str], ...] = ()
         self.write_recv_commit_reqs: tuple[tuple[str, str], ...] = ()

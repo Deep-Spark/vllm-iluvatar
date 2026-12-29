@@ -75,15 +75,45 @@ def _resolve_owner_connector(connector: Any, req_id: str) -> Any | None:
     return current
 
 
-def _leaf_classes():
-    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
-        IluMooncakeStoreConnector,
-    )
-    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
-        IluNixlPushConnector,
+def _is_store_recovery_connector(connector: Any) -> bool:
+    sched = getattr(connector, "connector_scheduler", None)
+    return (
+        sched is not None
+        and callable(getattr(sched, "pending_async_load", None))
+        and callable(getattr(sched, "mark_failed_external_hit", None))
+        and callable(getattr(sched, "clear_store_recovery_state", None))
     )
 
-    return IluMooncakeStoreConnector, IluNixlPushConnector
+
+def _is_nixl_push_recovery_connector(connector: Any) -> bool:
+    sched = getattr(connector, "connector_scheduler", None)
+    return (
+        sched is not None
+        and callable(getattr(sched, "has_active_request_state", None))
+        and callable(getattr(sched, "has_delayed_release", None))
+    )
+
+
+def has_store_recovery_enabled(scheduler: Any) -> bool:
+    """O(1) fast-path check: True only when recompute or preoutput recovery is on."""
+    if getattr(scheduler, "recompute_kv_load_failures", False):
+        return True
+    if _pending_map(scheduler):
+        return True
+    blocked = getattr(scheduler, _BLOCKED_NOW_ATTR, None)
+    if isinstance(blocked, set) and blocked:
+        return True
+    connector = getattr(scheduler, "connector", None)
+    if connector is None:
+        return False
+    leaves = _leaf_connectors(connector)
+    if not leaves:
+        return False
+    for leaf in leaves:
+        sched = getattr(leaf, "connector_scheduler", None)
+        if sched is not None and getattr(sched, "preoutput_recovery", False):
+            return True
+    return False
 
 
 def resolve_store_recovery_targets(
@@ -96,46 +126,24 @@ def resolve_store_recovery_targets(
     leaves = _leaf_connectors(connector)
     if not leaves:
         return None
-    mooncake_cls, nixl_cls = _leaf_classes()
     owner = _resolve_owner_connector(connector, req_id)
-    if owner is None or not isinstance(owner, mooncake_cls):
+    if owner is None or not _is_store_recovery_connector(owner):
         return None
     nixl_schedulers: list[Any] = []
     for leaf in leaves:
         if leaf is owner:
             continue
-        if not isinstance(leaf, nixl_cls):
+        if not _is_nixl_push_recovery_connector(leaf):
             return None
-        nixl_scheduler = getattr(leaf, "connector_scheduler", None)
-        if nixl_scheduler is None:
-            return None
-        nixl_schedulers.append(nixl_scheduler)
-    mooncake_scheduler = getattr(owner, "connector_scheduler", None)
-    if mooncake_scheduler is None:
-        return None
-    return mooncake_scheduler, nixl_schedulers
+        nixl_schedulers.append(leaf.connector_scheduler)
+    return owner.connector_scheduler, nixl_schedulers
 
 
 def _nixl_has_request_state(nixl_scheduler: Any, req_id: str) -> bool:
-    for attr in (
-        "_chunk_candidates",
-        "_chunk_committed",
-        "_reqs_need_send",
-        "_reqs_need_recv",
-        "_push_registration_deadlines",
-        "_push_pending_registrations",
-        "_reg_allocations",
-        "_store_recovery_blocked_reqs",
-        "_finished_request_blocks",
-        "_newly_finished_push_blocks",
-        "_chunk_blocks",
-        "_aborted_chunk_send_reqs",
-        "_reqs_not_processed",
-    ):
-        state = getattr(nixl_scheduler, attr, None)
-        if state is not None and req_id in state:
-            return True
-    return False
+    checker = getattr(nixl_scheduler, "has_active_request_state", None)
+    if callable(checker):
+        return bool(checker(req_id))
+    return True
 
 
 def async_store_recovery_targets(
@@ -165,13 +173,12 @@ def is_prefill_nixl_receive_failure(scheduler: Any, req_id: str) -> bool:
         return False
     if scheduler.vllm_config.kv_transfer_config.kv_role != "kv_producer":
         return False
-    mooncake_cls, nixl_cls = _leaf_classes()
     connector = scheduler.connector
     # NIXL may consume do_remote_prefill during allocation.
     # A waiting request's selected NIXL owner identifies the remote receive.
     owner = _resolve_owner_connector(connector, req_id)
-    return isinstance(owner, nixl_cls) and any(
-        isinstance(leaf, mooncake_cls) for leaf in _leaf_connectors(connector) or ()
+    return _is_nixl_push_recovery_connector(owner) and any(
+        _is_store_recovery_connector(leaf) for leaf in _leaf_connectors(connector) or ()
     )
 
 
@@ -296,7 +303,9 @@ def _combine_gate_states(states: list[str]) -> str:
     return STORE_RECOVERY_SAFE
 
 
-def _query_nixl_schedulers(nixl_schedulers: list[Any], req_id: str) -> str:
+def _query_nixl_schedulers(
+    nixl_schedulers: list[Any], req_id: str, *, for_cancel_drain: bool = False
+) -> str:
     if not nixl_schedulers:
         return STORE_RECOVERY_SAFE
     states: list[str] = []
@@ -304,7 +313,14 @@ def _query_nixl_schedulers(nixl_schedulers: list[Any], req_id: str) -> str:
         gate = getattr(nixl_scheduler, "store_load_recovery_gate", None)
         if callable(gate):
             try:
-                states.append(_normalize_gate_state(gate(req_id)))
+                if for_cancel_drain:
+                    try:
+                        raw = gate(req_id, for_cancel_drain=True)
+                    except TypeError:
+                        raw = gate(req_id)
+                else:
+                    raw = gate(req_id)
+                states.append(_normalize_gate_state(raw))
             except Exception:
                 states.append(STORE_RECOVERY_BLOCKED)
             continue
@@ -321,7 +337,11 @@ def _query_nixl_schedulers(nixl_schedulers: list[Any], req_id: str) -> str:
 
 
 def query_nixl_recovery_gate(
-    scheduler: Any, req_id: str, nixl_schedulers: list[Any] | None = None
+    scheduler: Any,
+    req_id: str,
+    nixl_schedulers: list[Any] | None = None,
+    *,
+    for_cancel_drain: bool = False,
 ) -> str:
     """Query the NIXL shared gate; fail closed when the protocol is unknown."""
     if nixl_schedulers is None:
@@ -329,7 +349,9 @@ def query_nixl_recovery_gate(
         if targets is None:
             return STORE_RECOVERY_BLOCKED
         _, nixl_schedulers = targets
-    return _query_nixl_schedulers(nixl_schedulers, req_id)
+    return _query_nixl_schedulers(
+        nixl_schedulers, req_id, for_cancel_drain=for_cancel_drain
+    )
 
 
 def _pending_map(scheduler: Any, *, create: bool = False) -> dict[str, dict[str, Any]]:
@@ -359,11 +381,9 @@ def mark_preoutput_recovery_pending(
     if targets is None:
         return
     mooncake_scheduler, _ = targets
-    pending_fn = getattr(mooncake_scheduler, "pending_async_load", None)
-    if callable(pending_fn):
-        entry = pending_fn(req_id)
-        if isinstance(entry, dict):
-            entry["recovery_pending"] = True
+    marker = getattr(mooncake_scheduler, "mark_async_load_recovery_pending", None)
+    if callable(marker):
+        marker(req_id)
 
 
 def pop_preoutput_recovery_pending(
@@ -381,12 +401,9 @@ def clear_preoutput_recovery_state(scheduler: Any, req_id: str) -> None:
     leaves = _leaf_connectors(getattr(scheduler, "connector", None)) or ()
     for leaf in leaves:
         mooncake_scheduler = getattr(leaf, "connector_scheduler", None)
-        pending_loads = getattr(mooncake_scheduler, "_pending_async_loads", None)
-        if isinstance(pending_loads, dict):
-            pending_loads.pop(req_id, None)
-        load_specs = getattr(mooncake_scheduler, "load_specs", None)
-        if isinstance(load_specs, dict):
-            load_specs.pop(req_id, None)
+        clear_fn = getattr(mooncake_scheduler, "clear_store_recovery_state", None)
+        if callable(clear_fn):
+            clear_fn(req_id)
 
 
 def mark_preoutput_recovery_blocked_now(
@@ -548,6 +565,29 @@ def _log_recovery_decision(
     )
 
 
+def note_preoutput_recovery_pending_hold(
+    scheduler: Any,
+    req_id: str,
+    *,
+    state: str,
+    recompute_allowed: bool,
+) -> None:
+    """Record and log the initial pending hold transition without double-polling."""
+    entry = _pending_map(scheduler).get(req_id)
+    if not isinstance(entry, dict):
+        return
+    if entry.get("last_state") != state:
+        entry["last_state"] = state
+        _log_recovery_decision(
+            logger.info,
+            req_id,
+            state=state,
+            request_finished=False,
+            recompute_allowed=recompute_allowed,
+            decision="hold",
+        )
+
+
 def _nixl_holds_delayed_release(
     scheduler: Any,
     req_id: str,
@@ -563,19 +603,17 @@ def _nixl_holds_delayed_release(
     else:
         schedulers = nixl_schedulers
     for ns in schedulers:
-        for attr in (
-            "_aborted_chunk_send_inflight",
-            "_aborted_chunk_send_reqs",
-            "_reqs_need_send",
-        ):
-            holder = getattr(ns, attr, None)
-            if holder and req_id in holder:
-                return True
+        checker = getattr(ns, "has_delayed_release", None)
+        if callable(checker) and checker(req_id):
+            return True
     return False
 
 
 def process_preoutput_recovery_after_update(
-    scheduler: Any, engine_core_outputs: Any
+    scheduler: Any,
+    engine_core_outputs: Any,
+    *,
+    skip_newly_pending: set[str] | None = None,
 ) -> Any:
     """Poll pending gates and finish blocked requests after upstream update."""
     from vllm.v1.request import RequestStatus
@@ -597,7 +635,10 @@ def process_preoutput_recovery_after_update(
                 continue
             if request.is_finished():
                 state = query_nixl_recovery_gate(
-                    scheduler, req_id, nixl_schedulers=nixl_schedulers
+                    scheduler,
+                    req_id,
+                    nixl_schedulers=nixl_schedulers,
+                    for_cancel_drain=True,
                 )
                 if state not in STORE_RECOVERY_RELEASABLE_STATES:
                     # pending/blocked/unknown do not prove the old D2H or
@@ -646,6 +687,10 @@ def process_preoutput_recovery_after_update(
                 notify_nixl_recovery_blocked(scheduler, req_id)
                 continue
             scheduler.finished_recving_kv_req_ids.discard(req_id)
+            if skip_newly_pending and req_id in skip_newly_pending:
+                # Gate was already polled in _handle_failed_recving during this
+                # same scheduler step; avoid polling it a second time.
+                continue
             state = query_nixl_recovery_gate(
                 scheduler, req_id, nixl_schedulers=nixl_schedulers
             )
@@ -803,8 +848,8 @@ def _is_recovered_store_candidate(scheduler: Any, req_id: str) -> bool:
         return False
     _, nixl_schedulers = targets
     for nixl_scheduler in nixl_schedulers:
-        recovered = getattr(nixl_scheduler, "_store_recovered_reqs", None)
-        if isinstance(recovered, (set, frozenset)) and req_id in recovered:
+        checker = getattr(nixl_scheduler, "is_store_recovered_request", None)
+        if callable(checker) and checker(req_id):
             return True
     return False
 

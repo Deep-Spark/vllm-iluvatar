@@ -184,6 +184,7 @@ class ChunkTrackerMixin:
     def _dec_stage_active(self, req_id: str) -> None:
         self._ensure_req_indices()
         lock = getattr(self, "_staging_counts_lock", None)
+        reached_zero = False
         with lock or contextlib.nullcontext():
             table = getattr(self, "_stage_active", None)
             if not isinstance(table, dict):
@@ -191,8 +192,13 @@ class ChunkTrackerMixin:
             cnt = table.get(req_id, 0)
             if cnt <= 1:
                 table.pop(req_id, None)
+                reached_zero = True
             else:
                 table[req_id] = cnt - 1
+        if reached_zero:
+            wake = getattr(self, "_push_writer_wake", None)
+            if wake is not None:
+                wake.set()
 
     def _inc_chunk_queued(self, req_id: str) -> None:
         self._ensure_req_indices()
@@ -418,8 +424,10 @@ class ChunkTrackerMixin:
 
     def _chunk_should_retain(self, request_id: str) -> bool:
         self._ensure_req_indices()
-        holds = getattr(self, "_wr_holds_request", None)
-        if callable(holds) and holds(request_id):
+        wr = getattr(self, "_wr", None)
+        if wr is not None and (
+            wr.holds_request(request_id) or wr.is_staging_drain_unconfirmed(request_id)
+        ):
             return True
         stage_active_cnt, _queued_cnt = self._staging_counts_for(request_id)
         if stage_active_cnt > 0:
@@ -585,14 +593,14 @@ class ChunkTrackerMixin:
                 return
             if reliable and recovery.accept(reg_data, notif) is None:
                 return
-            recorder = getattr(self, "_wr_record_registration", None)
-            if reliable and callable(recorder):
-                recorder(lookup, reg_data)
-            retry_handler = getattr(self, "_wr_handle_new_generation", None)
+            wr = getattr(self, "_wr", None)
+            if reliable and wr is not None and wr.enabled:
+                wr.record_registration(lookup, reg_data)
             if (
-                callable(retry_handler)
+                wr is not None
+                and wr.enabled
                 and int(reg_data.get("write_generation", 0) or 0) > 0
-                and retry_handler(lookup, reg_data, recovery)
+                and wr.handle_new_generation(lookup, reg_data, recovery)
             ):
                 if reliable:
                     recovery.acknowledge(reg_data)
@@ -640,23 +648,15 @@ class ChunkTrackerMixin:
             if reliable and not reg_data.get("notify_release_only"):
                 recovery.acknowledge(reg_data)
             elif not reliable:
-                ensure = getattr(self, "_wr_ensure", None)
-                if callable(ensure):
-                    ensure()
-                lock = getattr(self, "_wr_state_lock", None)
+                wr = getattr(self, "_wr", None)
                 notify_done = False
-                with lock or contextlib.nullcontext():
-                    legacy = getattr(self, "_wr_legacy_regs", None)
-                    if isinstance(legacy, set):
-                        if len(legacy) >= 4096 and lookup not in legacy:
-                            legacy.pop()
-                        legacy.add(lookup)
-                    pending = getattr(self, "_wr_done_pending_epoch", None)
-                    if (
-                        isinstance(pending, dict)
-                        and pending.pop(lookup, None) is not None
-                    ):
-                        notify_done = True
+                if wr is not None and wr.enabled:
+                    with wr.state_lock:
+                        if len(wr.legacy_regs) >= 4096 and lookup not in wr.legacy_regs:
+                            wr.legacy_regs.pop()
+                        wr.legacy_regs.add(lookup)
+                        if wr.done_pending_epoch.pop(lookup, None) is not None:
+                            notify_done = True
                 if notify_done:
                     self._writer_done_sending.put((lookup, False))
             return
@@ -714,30 +714,30 @@ class ChunkTrackerMixin:
 
     def _arm_one_chunk_request(self, req_id: str, chunk_meta: ChunkPushReqMeta) -> None:
         self._ensure_req_indices()
+        wr = getattr(self, "_wr", None)
         if self._known_no_write_rank():
             if chunk_meta.chunk_index == 0 and req_id in getattr(
                 self, "_store_recovery_reqs", ()
             ):
                 self._record_store_recovery_no_write(req_id)
-            if chunk_meta.is_last_chunk and not self._wr_track_result(req_id, True):
+            if chunk_meta.is_last_chunk and not (
+                wr is not None and wr.track_result(req_id, True)
+            ):
                 self._writer_done_sending.put((req_id, False))
             return
         ordered_layers = tuple(self._ordered_local_layers())
         plan_key = (req_id, chunk_meta.chunk_index)
-        self._chunk_current.add(plan_key)
-        self._chunk_expected_layers[plan_key] = ordered_layers
-        if not hasattr(self, "_chunk_armed_at"):
-            self._chunk_armed_at = {}
-        self._chunk_armed_at[plan_key] = time.perf_counter()
-        if self._host_staging_producer:
-            self._chunk_meta[plan_key] = chunk_meta
+        now = time.perf_counter()
         with self._chunk_lock:
             if req_id in self._stopped_producers:
-                self._chunk_current.discard(plan_key)
-                self._chunk_expected_layers.pop(plan_key, None)
-                self._chunk_armed_at.pop(plan_key, None)
-                self._chunk_meta.pop(plan_key, None)
                 return
+            self._chunk_current.add(plan_key)
+            self._chunk_expected_layers[plan_key] = ordered_layers
+            if not hasattr(self, "_chunk_armed_at"):
+                self._chunk_armed_at = {}
+            self._chunk_armed_at[plan_key] = now
+            if self._host_staging_producer:
+                self._chunk_meta[plan_key] = chunk_meta
             if chunk_meta.decode_engine_id:
                 self._producer_peers.setdefault(req_id, chunk_meta.decode_engine_id)
                 self._producer_peer_index.add(req_id)
@@ -989,7 +989,12 @@ class ChunkTrackerMixin:
                     )
                 sliced_remote.append(selected_remote)
             chunk_reg["local_block_ids"] = tuple(sliced_remote)
+            # Preserve per-group offsets for Gen 1 replay without setting
+            # chunk_block_offsets (which would double-slice on Gen 0).
+            if chunk_meta.block_offsets:
+                chunk_reg["_wr_chunk_block_offsets"] = tuple(chunk_meta.block_offsets)
 
+        chunk_reg["_wr_prefill_chunk_index"] = int(chunk_index)
         if not chunk_meta.is_last_chunk:
             chunk_reg["request_id"] = (
                 f"{_CHUNK_PROGRESS_PREFIX}{chunk_index}:{reg['request_id']}"
@@ -1135,22 +1140,15 @@ class ChunkTrackerMixin:
         """Queue one whole-chunk WRITE after the full forward is enqueued."""
         if not self._chunk_current:
             return
-        if getattr(self, "_write_recovery_enabled", False):
-            ensure = getattr(self, "_wr_ensure", None)
-            if callable(ensure):
-                ensure()
-
+        wr = getattr(self, "_wr", None)
+        check_wr = wr is not None and (wr.enabled or self._host_staging_producer)
         event = self._record_chunk_event()
-        fenced = getattr(self, "_wr_fenced_stage_reqs", ())
-        blocked = getattr(self, "_wr_blocked_reqs", ())
-        started = getattr(self, "_wr_started_reqs", None)
-        generations = getattr(self, "_wr_stage_generation", None)
         for req_id, chunk_index in self._chunk_current:
             expected = self._chunk_expected_layers.get((req_id, chunk_index), ())
-            if req_id in fenced or req_id in blocked:
+            if check_wr and wr.is_stage_fenced_or_blocked(req_id):
                 continue
-            if isinstance(started, set):
-                started.add(req_id)
+            if wr is not None and wr.enabled:
+                wr.note_started(req_id)
             if self._host_staging_producer:
                 self._enqueue_stage_task(req_id, chunk_index, expected, event)
                 continue
@@ -1161,11 +1159,7 @@ class ChunkTrackerMixin:
                     chunk_index,
                     expected[-1] if expected else "",
                     event,
-                    generation=(
-                        generations.get(req_id, 0)
-                        if isinstance(generations, dict)
-                        else 0
-                    ),
+                    generation=wr.stage_gen(req_id) if check_wr else 0,
                 )
             )
         self._push_writer_wake.set()
@@ -1186,17 +1180,13 @@ class ChunkTrackerMixin:
             self._inc_chunk_queued(req_id)
             self._chunk_inbox.put(_ChunkBulkTask(req_id, chunk_index, "", event))
             return
-        generations = getattr(self, "_wr_stage_generation", None)
-        if not isinstance(generations, dict):
-            generations = {}
-            self._wr_stage_generation = generations
-        generation = generations.get(req_id, 0)
+        wr = getattr(self, "_wr", None)
+        generation = wr.stage_gen(req_id) if wr is not None else 0
 
         def _make_writer_task():
-            if (
-                req_id in getattr(self, "_wr_blocked_reqs", ())
-                or req_id in getattr(self, "_wr_fenced_stage_reqs", ())
-                or generations.get(req_id, 0) != generation
+            if wr is not None and (
+                wr.is_stage_fenced_or_blocked(req_id)
+                or wr.stage_gen(req_id) != generation
             ):
                 return None
             self._inc_chunk_queued(req_id)
@@ -1206,6 +1196,17 @@ class ChunkTrackerMixin:
 
         def _release_stage():
             self._dec_stage_active(req_id)
+
+        def _mark_drain_unconfirmed(reason: str) -> None:
+            if wr is not None:
+                wr.mark_staging_drain_unconfirmed(req_id, reason)
+
+        def _mark_stage_failed(reason: str) -> None:
+            if wr is not None and wr.enabled:
+                wr.mark_staging_chunk_failed(
+                    req_id, chunk_index, reason, stage_gen=generation
+                )
+                self._push_writer_wake.set()
 
         self._inc_stage_active(req_id)
         self._stage_inbox.put(
@@ -1221,10 +1222,14 @@ class ChunkTrackerMixin:
                 is_last_chunk=chunk_meta.is_last_chunk,
                 make_writer_task=_make_writer_task,
                 on_finished=_release_stage,
+                on_drain_unconfirmed=_mark_drain_unconfirmed,
+                on_stage_failed=_mark_stage_failed,
             )
         )
 
     def _drain_chunk_inbox(self) -> None:
+        wr = getattr(self, "_wr", None)
+        check_wr = wr is not None and (wr.enabled or self._host_staging_producer)
         while True:
             try:
                 task = self._chunk_inbox.get_nowait()
@@ -1232,13 +1237,9 @@ class ChunkTrackerMixin:
                 break
             self._dec_chunk_queued(task.request_id)
             with self._chunk_lock:
-                if task.request_id in getattr(self, "_wr_blocked_reqs", ()) or (
-                    task.request_id in getattr(self, "_wr_fenced_stage_reqs", ())
-                ):
-                    continue
-                generations = getattr(self, "_wr_stage_generation", None)
-                if isinstance(generations, dict) and task.generation != generations.get(
-                    task.request_id, 0
+                if check_wr and (
+                    wr.is_stage_fenced_or_blocked(task.request_id)
+                    or task.generation != wr.stage_gen(task.request_id)
                 ):
                     continue
                 self._chunk_deferred.append(task)
@@ -1256,14 +1257,35 @@ class ChunkTrackerMixin:
                 if task.request_id in blocked_requests:
                     still_deferred.append(task)
                     continue
-                if task.request_id in getattr(self, "_wr_blocked_reqs", ()) or (
-                    task.request_id in getattr(self, "_wr_fenced_stage_reqs", ())
+                if check_wr and (
+                    wr.is_stage_fenced_or_blocked(task.request_id)
+                    or task.generation != wr.stage_gen(task.request_id)
                 ):
                     continue
-                generations = getattr(self, "_wr_stage_generation", None)
-                if isinstance(generations, dict) and task.generation != generations.get(
-                    task.request_id, 0
-                ):
+                with self._chunk_lock:
+                    peek_plan = self._chunk_plans.get(plan_key)
+                plan_epoch = (
+                    peek_plan.registration.get("reg_epoch")
+                    if peek_plan is not None
+                    else None
+                )
+                with self._sending_transfers_lock:
+                    checker = getattr(
+                        self, "_is_current_generation_send_failed_locked", None
+                    )
+                    already_failed = (
+                        bool(checker(task.request_id, plan_epoch))
+                        if callable(checker)
+                        else task.request_id in self._send_failures
+                    )
+                if already_failed:
+                    # Reject subsequent chunks after an earlier chunk WRITE
+                    # failed in this generation so the tail chunk cannot send
+                    # OK with missing KV.
+                    with self._chunk_lock:
+                        if self._chunk_plans.pop(plan_key, None) is not None:
+                            self._chunk_dec_live_locked(task.request_id)
+                        self._chunk_expected_layers.pop(plan_key, None)
                     continue
                 if not self._event_ready(task.event):
                     still_deferred.append(task)
@@ -1289,11 +1311,31 @@ class ChunkTrackerMixin:
                 # Single-step fast path (chunk_index == 0 and is_last_chunk) has no
                 # earlier chunks, so only check _sending_transfers when chunk_index > 0.
                 if plan.is_last_chunk and plan.prefill_chunk_index > 0:
-                    wr_lock = getattr(self, "_wr_state_lock", None)
-                    with wr_lock or contextlib.nullcontext():
-                        replay_active = task.request_id in getattr(
-                            self, "_wr_replay_active", ()
+                    if wr is not None and wr.enabled:
+                        tail_gate = wr.tail_chunk_submission_gate(
+                            plan.request_id,
+                            plan.prefill_chunk_index,
+                            plan.registration,
                         )
+                        if tail_gate == "unavailable":
+                            with self._chunk_lock:
+                                if self._chunk_plans.pop(plan_key, None) is not None:
+                                    self._chunk_dec_live_locked(task.request_id)
+                                self._chunk_expected_layers.pop(plan_key, None)
+                            blocked_requests.add(task.request_id)
+                            wr.abort_incomplete_tail_chunk(
+                                plan.request_id, plan.registration
+                            )
+                            continue
+                        if tail_gate == "defer":
+                            # Do NOT add request_id to blocked_requests so an
+                            # earlier healthy chunk later in this same batch can
+                            # still submit and unblock this tail chunk.
+                            still_deferred.append(task)
+                            continue
+                    replay_active = wr is not None and wr.is_replay_active(
+                        task.request_id
+                    )
                     with self._sending_transfers_lock:
                         earlier_in_flight = replay_active or bool(
                             self._sending_transfers.get(task.request_id)
@@ -1307,11 +1349,36 @@ class ChunkTrackerMixin:
                         if not hasattr(self, "_tail_chunk_ready_at"):
                             self._tail_chunk_ready_at = {}
                         self._tail_chunk_ready_at[plan.request_id] = time.perf_counter()
+                    if "_wr_prefill_chunk_index" not in plan.registration:
+                        plan.registration["_wr_prefill_chunk_index"] = int(
+                            plan.prefill_chunk_index
+                        )
                     self._do_start_push_kv(
                         plan.request_id,
                         plan.local_block_ids,
                         plan.registration,
                     )
+                    if wr is not None and wr.enabled:
+                        with self._sending_transfers_lock:
+                            checker = getattr(
+                                self, "_is_current_generation_send_failed_locked", None
+                            )
+                            submit_failed = (
+                                bool(
+                                    checker(
+                                        plan.request_id,
+                                        plan.registration.get("reg_epoch"),
+                                    )
+                                )
+                                if callable(checker)
+                                else plan.request_id in self._send_failures
+                            )
+                        if not submit_failed:
+                            wr.note_chunk_submitted(
+                                plan.request_id,
+                                plan.registration,
+                                chunk_index=plan.prefill_chunk_index,
+                            )
                     with self._chunk_lock:
                         if self._chunk_plans.pop(plan_key, None) is not None:
                             self._chunk_dec_live_locked(task.request_id)
@@ -1336,15 +1403,11 @@ class ChunkTrackerMixin:
         finally:
             with self._chunk_lock:
                 if still_deferred:
-                    blocked = getattr(self, "_wr_blocked_reqs", ())
-                    fenced = getattr(self, "_wr_fenced_stage_reqs", ())
-                    generations = getattr(self, "_wr_stage_generation", None)
                     for task in still_deferred:
-                        if task.request_id in blocked or task.request_id in fenced:
-                            continue
-                        if isinstance(
-                            generations, dict
-                        ) and task.generation != generations.get(task.request_id, 0):
+                        if check_wr and (
+                            wr.is_stage_fenced_or_blocked(task.request_id)
+                            or task.generation != wr.stage_gen(task.request_id)
+                        ):
                             continue
                         self._chunk_deferred.append(task)
                 self._chunk_draining_reqs = set()
@@ -1424,9 +1487,9 @@ class ChunkTrackerMixin:
         forget_recovery = getattr(self, "_forget_store_recovery_request_state", None)
         if callable(forget_recovery):
             forget_recovery(rid)
-        clear_write_recovery = getattr(self, "_wr_clear_request", None)
-        if callable(clear_write_recovery):
-            clear_write_recovery(rid)
+        wr = getattr(self, "_wr", None)
+        if wr is not None:
+            wr.clear_request(rid)
         source_draining = getattr(self, "_source_draining", None)
         if isinstance(source_draining, dict):
             source_draining.pop(rid, None)
@@ -1444,3 +1507,6 @@ class ChunkTrackerMixin:
                     self._inflight_send_engines.pop(rid, None)
                 if hasattr(self, "_inflight_send_targets"):
                     self._inflight_send_targets.pop(rid, None)
+                failed_epochs = getattr(self, "_failed_send_epochs", None)
+                if isinstance(failed_epochs, dict):
+                    failed_epochs.pop(rid, None)

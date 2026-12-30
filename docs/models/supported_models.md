@@ -127,13 +127,14 @@ done
 
 TG300 DP8/EP8 Offload Prefill 的启动脚本、冻结负载和双窗口客户端在
 llm-modelzoo PR #409
-的 `ivcore30/DeepSeek-V4.1-Flash-1017/dp8-offload-prefill/`。
+的 `ivcore30/DeepSeek-V4.1-Flash/dp8-offload-prefill/`。
 该目录与同模型的 C160、Push-PD 脚本分开维护。复现需要同时设置
 `VLLM_ILU_DSV41_PERF=1`、`VLLM_ILU_ASYNC_DETOKENIZER=1`、`VLLM_ILU_API_REUSEPORT=1` 和 `DP8_FAST_OPS=1`，
 其余 `DP8_*`、`P1_*`、`VLLM_ILU_V41_*` 选项以该目录 `run_serve.sh` 为准。
 `DP8_*` 和 `P1_*` 只在总开关为 `1` 时生效。
 
-同一目录在 `perf/dsv41-prefill-archive` 分支的新版 `run_serve.sh` 支持两种启动方式。
+该目录的独立脚本沿用 1017 配置，上级目录的 suite 默认使用 1214 权重。
+`run_serve.sh` 支持两种启动方式。
 `MAX_NUM_BATCHED_TOKENS` 可选 `2048`、`4096`、`8192`、`16384`，每个预算均可单独切换。
 
 - `PREFILL_MODE=kv_only` 为默认值。执行前 20 层，在 L20 只发布 KV，不执行后 20 层 replay。

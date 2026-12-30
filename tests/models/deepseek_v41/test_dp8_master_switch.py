@@ -14,6 +14,7 @@ from vllm_iluvatar.model_executor.layers.quantization.configs.deepseek import (
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_extensions, dp8_options
 
 SUBSWITCHES = (
+    "VLLM_ILU_V41_DECODER_REPLAY",
     "VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH",
     "VLLM_ILU_V41_OFFLOAD_BULK_KEYS",
     "VLLM_ILU_V41_PREFIX_HASH_MEMO",
@@ -501,3 +502,66 @@ def test_indexer_keeps_one_fused_topk_helper():
     source = sparse_attn_indexer.__loader__.get_source(sparse_attn_indexer.__name__)
     assert source.count("def _should_use_fused_fp8_mqa_topk") == 1
     assert source.count("def _fp8_mqa_supports_skip_exterior") == 1
+
+
+def test_offload_replay_policy_and_cache_owner(monkeypatch):
+    import torch
+
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.models.deepseek_v41 import attention, replay_policy
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_candidate_topk import (
+        try_candidate_topk,
+    )
+
+    cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="OffloadingConnector",
+            is_kv_producer=True,
+            is_kv_consumer=False,
+        ),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=8,
+            enable_expert_parallel=True,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v41")
+        ),
+        use_v2_model_runner=True,
+        cache_config=SimpleNamespace(swa_bounded_replay=True),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(attention, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(attention, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(attention, "_INDEXER_KV_DTYPE", "fp8")
+    monkeypatch.setattr(attention, "indexer_kv_layout", lambda: "packed")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_V41_DECODER_REPLAY", "1")
+    monkeypatch.setenv("VLLM_ILU_PD_PREFILL_FULL_DEPTH", "1")
+    monkeypatch.setenv("DP8_REPLAY_CAND_TOPK", "1")
+    monkeypatch.setenv("DP8_REPLAY_COMPACT_MOE", "1")
+
+    def cache(name):
+        return attention.IluDeepseekV41IndexerCache(
+            128, torch.uint8, name, cfg.cache_config
+        )
+
+    assert replay_policy.compact_replay_moe_enabled(cfg)
+    target = cache("target")
+    assert target.prefill_candidate_topk is try_candidate_topk
+    cfg.kv_transfer_config.kv_connector = "IluNixlPushConnector"
+    assert not replay_policy.compact_replay_moe_enabled(cfg)
+    assert not hasattr(cache("push"), "prefill_candidate_topk")
+    cfg.kv_transfer_config.kv_connector = "OffloadingConnector"
+    cfg.parallel_config.data_parallel_size = 4
+    assert not replay_policy.offload_replay_enabled(cfg)
+    cfg.parallel_config.data_parallel_size = 8
+    monkeypatch.setenv("VLLM_ILU_PD_PREFILL_FULL_DEPTH", "0")
+    assert not replay_policy.offload_replay_enabled(cfg)
+    monkeypatch.setenv("VLLM_ILU_PD_PREFILL_FULL_DEPTH", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "0")
+    assert not replay_policy.compact_replay_moe_enabled(cfg)
+    assert not hasattr(cache("disabled"), "prefill_candidate_topk")
+    assert target.prefill_candidate_topk is try_candidate_topk

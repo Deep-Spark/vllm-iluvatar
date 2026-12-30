@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Eager decoder-side bounded replay for the native V4.1 target."""
 
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, replace
 
@@ -16,30 +17,19 @@ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.utils import prepare_kernel_block_sizes
 
+from vllm_iluvatar import envs as ilu_envs
+
+from .replay_policy import offload_replay_enabled
+
 logger = init_logger(__name__)
 
 
-def _dp8_env(name: str, default: str | None = None):
-    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
-
-    return dp8_getenv(name, default)
-
-
-def _v41_env(name: str, default: str = "") -> str:
-    from vllm_iluvatar import envs as ilu_envs
-    from vllm_iluvatar.ilu_util import arch
-
-    if not (arch.is_ivcore30() and bool(ilu_envs.VLLM_ILU_DSV41_PERF)):
-        return default
-    import os
-
-    return os.environ.get(name, default)
-
-
 def _skip_empty_for_budget(scheduler):
-    if _dp8_env("DP8_REPLAY_SKIP_EMPTY_TAIL") != "1":
+    from .perf.ivcore30.dp8_options import dp8_getenv
+
+    if dp8_getenv("DP8_REPLAY_SKIP_EMPTY_TAIL") != "1":
         return False
-    limit = int(_dp8_env("DP8_REPLAY_SKIP_EMPTY_TAIL_MAX_BUDGET", "0"))
+    limit = int(dp8_getenv("DP8_REPLAY_SKIP_EMPTY_TAIL_MAX_BUDGET", "0"))
     if limit < 0:
         raise ValueError("DP8_REPLAY_SKIP_EMPTY_TAIL_MAX_BUDGET must be nonnegative")
     if limit and scheduler.max_num_batched_tokens > limit:
@@ -78,41 +68,6 @@ def tail_layout(
 def has_real_tail(seq_ends, tail_start, keep_all):
     """Classify before the one-row floor is applied to nonterminal chunks."""
     return tail_start is None or bool(np.any(keep_all) or np.any(seq_ends > tail_start))
-
-
-class ReplayPacketWorkspace:
-    """Buffers for variable-size FP8 packets on a single eager execution stream."""
-
-    def __init__(self, max_rows, device):
-        self.capacity = max_rows
-        self.send = torch.zeros((max_rows, 5184), dtype=torch.int8, device=device)
-        self.recv = self.send.new_zeros((8 * max_rows, 5184))
-        self.compact = torch.zeros_like(self.recv)
-        self.indices = torch.zeros(8 * max_rows, dtype=torch.int64, device=device)
-        self.layout = None
-
-    def packet_for(self, sizes, rank):
-        layout = (sizes, rank)
-        if self.layout != layout:
-            tile, total = max(sizes), sum(sizes)
-            self.local = self.send[: sizes[rank]]
-            self.padded = self.send[:tile]
-            self.padded[sizes[rank] :].zero_()
-            self.received = self.recv[: 8 * tile]
-            self.output = self.compact[:total]
-            self.index = self.indices[:total]
-            offset = 0
-            for i, rows in enumerate(sizes):
-                torch.arange(
-                    i * tile, i * tile + rows, out=self.index[offset : offset + rows]
-                )
-                offset += rows
-            self.layout = layout
-        return self.local
-
-    def gather(self, communicator):
-        communicator.all_gather_into_tensor(self.received, self.padded)
-        return torch.index_select(self.received, 0, self.index, out=self.output)
 
 
 @dataclass
@@ -223,11 +178,7 @@ class PrefillReplay:
         transfer = cfg.kv_transfer_config
         # Full-depth PD producers still run layers after the last KV source.
         # The local Offload benchmark can opt those layers into decoder replay.
-        producer_replay = (
-            _v41_env("VLLM_ILU_V41_DECODER_REPLAY") == "1"
-            and transfer is not None
-            and transfer.kv_role == "kv_producer"
-        )
+        producer_replay = transfer is not None and offload_replay_enabled(cfg)
         if (
             (transfer is not None and not producer_replay)
             or cfg.lora_config is not None
@@ -273,9 +224,11 @@ class PrefillReplay:
         source = model.layers[cut]
         keep = config.sliding_window
         horizon = _tail_horizon(cfg, config.sliding_window)
-        raw_keep = _v41_env("VLLM_ILU_V41_DECODER_REPLAY_KEEP", "").strip()
-        if producer_replay and raw_keep:
-            keep = int(raw_keep)
+        requested = (
+            ilu_envs.VLLM_ILU_V41_DECODER_REPLAY_KEEP if producer_replay else None
+        )
+        if requested is not None:
+            keep = requested
             if keep < config.sliding_window:
                 return None
             # Keep only the prompt tail that decoder replay rebuilds.
@@ -286,6 +239,7 @@ class PrefillReplay:
             model.layers[cut].attn.swa_cache_layer.prefix,
             prefixes,
             tail_horizon=horizon,
+            producer_replay=producer_replay,
             keep=keep,
             skip_empty_tail=(
                 producer_replay
@@ -319,7 +273,19 @@ class PrefillReplay:
         tail_horizon=None,
         keep=None,
         skip_empty_tail=False,
+        producer_replay=False,
     ):
+        self.prune_full_meta = self.reuse_pre_attn = False
+        self._replay_cpu_scope = None
+        if producer_replay:
+            from .perf.ivcore30.dp8_options import dp8_getenv
+            from .perf.ivcore30.runtime.attn_step_cache import replay_start_cpu_scope
+
+            self.prune_full_meta = dp8_getenv("DP8_REPLAY_PRUNE_FULL_META", "1") == "1"
+            self.reuse_pre_attn = (
+                dp8_getenv("DP8_REPLAY_L20_REUSE_PRE_ATTN", "1") == "1"
+            )
+            self._replay_cpu_scope = replay_start_cpu_scope
         self.cut = cut
         self.tail_horizon = tail_horizon
         self.window = window
@@ -509,15 +475,15 @@ class PrefillReplay:
             late = late.to(dtype=original.dtype)
         replay_metadata = _TailReplayMetadata(late, original, self.first)
 
-        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.attn_step_cache import (
-            replay_start_cpu_scope,
-        )
-
-        replay_cpu_map = {
-            original.data_ptr(): torch.from_numpy(original_np),
-            late.data_ptr(): torch.from_numpy(late_np),
-        }
-        with replay_start_cpu_scope(replay_cpu_map):
+        scope = nullcontext()
+        if self._replay_cpu_scope is not None:
+            scope = self._replay_cpu_scope(
+                {
+                    original.data_ptr(): torch.from_numpy(original_np),
+                    late.data_ptr(): torch.from_numpy(late_np),
+                }
+            )
+        with scope:
             md = DefaultModelState.prepare_attn(
                 state,
                 small,

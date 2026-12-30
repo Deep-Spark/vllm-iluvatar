@@ -97,6 +97,8 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import IluDeepseekV4SWACache
 
+from .replay_policy import offload_replay_enabled
+
 if TYPE_CHECKING:
     from ixformer.inference.functions.models.deepseek_v41.mla_sparse.float.quantized_sparse_mla import (
         GroupedInt8AttentionOutput,
@@ -399,7 +401,17 @@ class IluDeepseekV41IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.compress_ratio = compress_ratio
         self.split_indexer = indexer_kv_layout() == "split"
         self.kv_cache_scales = None
-        compilation_config = get_current_vllm_config().compilation_config
+        config = get_current_vllm_config()
+        if (
+            self.record == "fp8"
+            and not self.split_indexer
+            and offload_replay_enabled(config)
+            and _dp8_option_enabled("DP8_REPLAY_CAND_TOPK")
+        ):
+            from .perf.ivcore30.dp8_candidate_topk import try_candidate_topk
+
+            self.prefill_candidate_topk = try_candidate_topk
+        compilation_config = config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
@@ -757,7 +769,6 @@ class IluDeepseekV41Indexer(nn.Module):
         qr_scale: torch.Tensor | None = None,
         *,
         cache_only: bool = False,
-        skip_k: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Publish this layer's index keys, then prepare the index query.
 
@@ -772,7 +783,7 @@ class IluDeepseekV41Indexer(nn.Module):
                 indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
                 and not torch.cuda.is_current_stream_capturing()
             ):
-                if self.owns_k and not skip_k:
+                if self.owns_k:
                     self._produce_k(latent, positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
                 topk_lens = getattr(self, "topk_lens_buffer", None)
@@ -790,7 +801,7 @@ class IluDeepseekV41Indexer(nn.Module):
                     )
                 return None, None, None
 
-        if self.owns_k and not skip_k:
+        if self.owns_k:
             # K write must land before indexer_op reads the cache
             # (skip_k_cache_insert=True).
             self._produce_k(latent, positions, rotary_emb)
@@ -943,6 +954,10 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
     main_kv_scale_rows = None
     main_scale_transfer_width = 0
     # Stubs in unit tests use ``__new__`` and only fill fields they exercise.
+    _replay_split_attn = False
+    _replay_merge_o_proj = False
+    _replay_kv_only_proj = False
+    _replay_unify_mla = False
     kv_source_layer_id = None
     index_source_layer_id = None
 
@@ -1133,6 +1148,17 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         device = current_platform.device_type
         dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else -1
         window_cols = max(256, ((self.window_size + 255) // 256) * 256)
+        if offload_replay_enabled(vllm_config):
+            self._replay_split_attn = _dp8_option_enabled(
+                "DP8_REPLAY_XLAYER_SPLIT_ATTN", "1"
+            )
+            self._replay_merge_o_proj = _dp8_option_enabled(
+                "DP8_REPLAY_MERGE_O_PROJ", "1"
+            )
+            self._replay_kv_only_proj = _dp8_option_enabled(
+                "DP8_REPLAY_L20_KV_ONLY_PROJ", "1"
+            )
+            self._replay_unify_mla = _dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1")
         self._indexer_before_query = dp8_getenv("DP8_INDEXER_BEFORE_Q") == "1"
         self._share_q_projection_output = dp8_getenv("DP8_SHARED_Q_OUTPUT") == "1"
         self._reuse_fused_output = (
@@ -1731,7 +1757,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             not cache_only
             and self.compressor is None
             and num_tokens >= 128
-            and _dp8_option_enabled("DP8_REPLAY_XLAYER_SPLIT_ATTN", "1")
+            and self._replay_split_attn
         )
         if (
             num_tokens < 8192
@@ -2023,10 +2049,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         cache_only: bool = False,
     ) -> torch.Tensor:
         del llama_4_scaling
-        skip_dup_cache = bool(getattr(self, "_skip_dup_cache_writes_once", False))
-        self._skip_dup_cache_writes_once = False
-        if cache_only:
-            skip_dup_cache = False
         swa = self._terminal_prefill_metadata() if cache_only else None
         kv_only = (
             self._project_kv_only_and_norm(hidden_states)
@@ -2050,7 +2072,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
                 hidden_states,
                 need_index_weights=swa is None,
-                need_kv_score=not skip_dup_cache,
             )
             qr, kv = self._split_qkv_and_norm(qr_kv)
         attn_out = None
@@ -2077,7 +2098,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             attn_out,
             cache_only=cache_only,
             terminal_swa=swa,
-            skip_dup_cache=skip_dup_cache,
         )
         if cache_only:
             # No consumer uses this hidden state: the producer ends here and
@@ -2190,7 +2210,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                         hasattr(self.wo_a, "W_repacked")
                         or (self.n_local_groups > 1 and hasattr(self.wo_a, "weight"))
                     )
-                    and _dp8_option_enabled("DP8_REPLAY_MERGE_O_PROJ", "1")
+                    and self._replay_merge_o_proj
                 ):
                     projected = torch.empty(
                         (n_dec + n_pref, self.n_local_groups, self.o_lora_rank),
@@ -2322,7 +2342,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         h_scale: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Project only the KV columns of fused_wqa_wkv and RMSNorm (for cache_only)."""
-        if not _dp8_option_enabled("DP8_REPLAY_L20_KV_ONLY_PROJ", "1"):
+        if not self._replay_kv_only_proj:
             return None
         from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
             lookup_activation_prequant,
@@ -2356,7 +2376,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         hidden_states: torch.Tensor,
         *,
         need_index_weights: bool = True,
-        need_kv_score: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """The layer's input GEMMs over the same hidden state.
 
@@ -2371,7 +2390,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         kv_score = None
         indexer_weights = None
 
-        if need_kv_score and self.compressor is not None:
+        if self.compressor is not None:
             # Local ref so the closure keeps a non-None type.
             compressor = self.compressor
             kv_score = ixfshared.gemm_bf16_bf16_fp32(
@@ -2582,7 +2601,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         *,
         cache_only: bool = False,
         terminal_swa: DeepseekSparseSWAMetadata | None = None,
-        skip_dup_cache: bool = False,
     ) -> GroupedInt8AttentionOutput | None:
         """Attention input preparation followed by the sparse indexer and MLA.
 
@@ -2598,7 +2616,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         index_weights_out: torch.Tensor | None = None
         latent: torch.Tensor | None = None
 
-        if compressor is not None and not skip_dup_cache:
+        if compressor is not None:
             latent = compressor(
                 kv_score,
                 positions,
@@ -2631,7 +2649,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 indexer_weights,
                 positions,
                 self.indexer_rotary_emb,
-                skip_k=skip_dup_cache,
             )
             if index_q is not None:
                 self._select_sparse_index(hidden_states, index_q, index_weights_out)
@@ -2709,7 +2726,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 positions,
                 self.indexer_rotary_emb,
                 cache_only=terminal_swa is not None,
-                skip_k=skip_dup_cache,
             )
 
         if cache_only:
@@ -2855,7 +2871,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             num_prefills > 0
             and num_decodes > 0
             and _unify_lidx >= 20
-            and _dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1")
+            and self._replay_unify_mla
             and selection is None
             and self.kv_cache_dtype == "fp8_e4m3"
             and self.compressed_kv_format is None

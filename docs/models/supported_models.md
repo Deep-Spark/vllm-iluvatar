@@ -72,6 +72,8 @@ GLM-5.3 与 GLM-5.2 共用 GLM DSA 实现。ivcore30 上的 MTP 将残差相加�
 
 | 开关 | 默认值 | 生效条件与回退 |
 | --- | --- | --- |
+| `VLLM_ILU_V41_DECODER_REPLAY` | `0` | 允许 TG300 上 TP1/PP1、DP8/EP8 的 OffloadingConnector 单向 producer 在 L20 到 L39 做有界 replay。需要 V2 Runner、`--swa-bounded-replay` 和 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=1`。不改变独立推理、Push-PD 或 consumer 的执行方式。 |
+| `VLLM_ILU_V41_DECODER_REPLAY_KEEP` | 未设置 | 开启 producer replay 后可指定每个请求保留的尾部 token 数。未设置时使用模型滑窗，归档配置为 `140`。小于滑窗会退出该 replay 路径，非整数会报错。 |
 | `DP8_2K_REPLAY_TRIM_GEMM` | `0` | TG300 2K 多尺寸 CE、compact replay、exact collective 3 下，设为 `1` 后用补齐前的全局路由数限制 W13 和分条 W2 的 GEMM 视图，保留通信和归约形状。等长、跨层 RS、有效路由数不超过 768 或强制指定非零 GEMM 模式时不裁剪。 |
 | `DP8_16K_REPLAY_SHARED_AUX` | `0` | TG300 16K 多尺寸 CE、compact replay、exact collective 3 且 `DP8_REPLAY_SHARED_PCT=100` 时，设为 `1` 将完整共享专家放到辅助流，与路由专家计算重叠。图捕获、共享专家拆分和其他预算沿用原路径。 |
 | `VLLM_ILU_V41_PREFILL_FP8_O_PROJ` | `0` | 在 Push-PD 的 P 端与 `VLLM_ILU_PREFILL_MHC_FUSE_300=1` 配合使用。纯 Prefill 超过 128 个 token、8 组且 WO-B 为逐通道 FP8 时可用 Tensor 接口。混合批次、需跨卡归约或缺少接口时保留原投影。 |
@@ -126,7 +128,21 @@ llm-modelzoo PR #409
 其余 `DP8_*`、`P1_*`、`VLLM_ILU_V41_*` 选项以该目录 `run_serve.sh` 为准。
 `DP8_*` 和 `P1_*` 只在总开关为 `1` 时生效。
 
-ModelZoo 该提交记录的配套版本是插件 `510a513bbba08c669be0f8d101bad8a4fa69a9c8` 和
+同一目录在 `perf/dsv41-prefill-archive` 分支的新版 `run_serve.sh` 支持两种启动方式。
+`MAX_NUM_BATCHED_TOKENS` 可选 `2048`、`4096`、`8192`、`16384`，每个预算均可单独切换。
+
+- `PREFILL_MODE=kv_only` 为默认值。执行前 20 层，在 L20 只发布 KV，不执行后 20 层 replay。
+- `PREFILL_MODE=replay` 执行全部 40 层，后 20 层使用 140 行尾窗。
+  脚本设置 `DP8_REPLAY_COMPACT_MOE=1` 和 `DP8_REPLAY_EXACT_COLLECTIVE=3`，
+  仅 2K 开启 `DP8_2K_REPLAY_TRIM_GEMM`，仅 16K 开启 `DP8_16K_REPLAY_SHARED_AUX`。
+  4K 和 8K 只启用通用 replay 配置。切换模式后重启全部 rank。
+
+`PREFILL_MODE` 只供脚本使用。手动配置时，关闭 `VLLM_ILU_V41_DECODER_REPLAY` 不会改变 producer 深度。
+要回到 KV-only，需同时设置 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=0` 和 `VLLM_ILU_PD_PREFILL_KV_ONLY=1`。
+内部调优开关沿用 `DP8_*` 命名，布尔值用 `0` 或 `1`。指定 W13 模式使用 `DP8_REPLAY_W13_MODE`，
+替代已移除的 `DP8_REPLAY_GEMM_MODE` 别名。
+
+历史 KV-only 脚本 `11275f505fff` 记录的配套版本是插件 `510a513bbba08c669be0f8d101bad8a4fa69a9c8` 和
 `ds4.1f-iluvatar` `e367a9c92ff24684e9614e943e052211116bc605`。
 2026-12-24 作业 j-8181 用这组脚本在 CQ23、GPU 0–7、1500 MHz 复验时，
 2K/4K/8K/16K 的请求合同均通过，4K 双窗 E2E 为 21566.9 tok/s/物理卡。

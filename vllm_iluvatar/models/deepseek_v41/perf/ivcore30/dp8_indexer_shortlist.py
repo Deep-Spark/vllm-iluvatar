@@ -6,24 +6,16 @@ from __future__ import annotations
 import logging
 
 import torch
-from ixformer.inference.functions import (
-    dsa_indexer_mqa_logits_with_kvcache_fp8,
-    dsa_update_topk_indices,
-)
+from ixformer.inference.functions import dsa_indexer_mqa_logits_with_kvcache_fp8
 from ixformer.inference.functions.models.deepseek_v41 import (
     indexer_mqa_topk_fp8 as baseline,
 )
-from vllm.logger import init_logger
 
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
     topk512_onepass,
     topk512_shortlist,
 )
-from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
-
-_STABLE_TOPK = dp8_getenv("DP8_REPLAY_STABLE_TOPK", "0") == "1"
-logger = init_logger(__name__)
 
 
 def indexer_mqa_topk_fp8(
@@ -84,12 +76,7 @@ def indexer_mqa_topk_fp8(
                 valid_lens=valid_lens,
                 backend=backend,
             )
-        if _STABLE_TOPK:
-            # Reuse the same scores, valid lengths and buffer. The native scan
-            # emits boundary ties in a fixed order, including the cutoff row.
-            dsa_update_topk_indices(scores, ks, ke, topk, output)
-            logger.info_once("DP8_REPLAY_STABLE_TOPK_ACTIVE")
-        elif dp8_fast_ops.FAST_TOPK512:
+        if dp8_fast_ops.FAST_TOPK512:
             try:
                 topk512_onepass(scores, ks, ke, output)
             except RuntimeError:

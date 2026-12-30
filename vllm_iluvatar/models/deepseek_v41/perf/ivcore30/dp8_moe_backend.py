@@ -196,7 +196,14 @@ def _dtype_itemsize(dtype: torch.dtype) -> int:
     return sz
 
 
-def get_t3_ce_comm(dist_group, ep_comm, device: torch.device, max_chunk: int = 0):
+def get_t3_ce_comm(
+    dist_group,
+    ep_comm,
+    device: torch.device,
+    max_chunk: int = 0,
+    *,
+    replay_rs2: bool = False,
+):
     """Singleton Zero-SM 3-port 3D-Hypercube CE Pull AllGather communicator.
 
     Strictly follows CoreX 5.1.0 redlines:
@@ -237,7 +244,6 @@ def get_t3_ce_comm(dist_group, ep_comm, device: torch.device, max_chunk: int = 0
         # 3 ring slots * 11 * max_half * 2048 * 2B ~= 660 MiB IPC; reserved during
         # profile_run so KV sizing accounts for it up front.
         use_rs2 = dp8_getenv("DP8_T3_CE_RS2", "0") == "1"
-        replay_rs2 = dp8_getenv("DP8_REPLAY_CE_RS2", "0") == "1"
         max_strip_w = int(dp8_getenv("DP8_T3_RS2_MAX_WIDTH", "2048"))
         use_h1_fp32 = dp8_getenv("PREFILL_H1_RS2_FP32") == "1"
         hybrid = dp8_getenv("DP8_RS2_MIXED", "0")
@@ -1781,9 +1787,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         if bcfg is None:
             exact_mode = int(dp8_getenv("DP8_REPLAY_EXACT_COLLECTIVE", "1"))
             want_devrows = dp8_getenv("DP8_REPLAY_DEVROWS", "0") == "1"
-            w13_mode_env = dp8_getenv(
-                "DP8_REPLAY_W13_MODE", dp8_getenv("DP8_REPLAY_GEMM_MODE", "")
-            )
+            w13_mode_env = dp8_getenv("DP8_REPLAY_W13_MODE", "")
             w2_mode_env = dp8_getenv("DP8_REPLAY_W2_MODE", "")
             want_xlayer_rs = dp8_getenv("DP8_REPLAY_XLAYER_RS", "0") == "1"
             bcfg = (exact_mode, want_devrows, w13_mode_env, w2_mode_env, want_xlayer_rs)
@@ -1900,10 +1904,6 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         # The first consumer of the shared output is in the W2/gather stage.
         if shared_ready is not None:
             compute_stream.wait_event(shared_ready)
-        _mid_ev = getattr(self, "_diag_mid_ev", None)
-        if _mid_ev is not None:
-            _mid_ev.record(compute_stream)
-
         # Phase D: W2 + Gather overlapped with async collective
         topk_w_f32 = (
             topk_weights
@@ -2136,7 +2136,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 t0 = 128 if tile >= 384 else 96
             do_xlayer_rs = (
                 defer_h1_wait
-                and dp8_getenv("DP8_REPLAY_XLAYER_RS", "1") == "1"
+                and want_xlayer_rs
                 and min_local > t0
                 and tile - t0 >= 96
                 and 8 * t0 * w1 * out_elem_sz >= 4_500_000

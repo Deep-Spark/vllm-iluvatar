@@ -267,3 +267,30 @@ def test_v2_pp_token_p2p_defaults_on_ivcore11_only(ilu_envs, monkeypatch, archit
     assert getattr(community_envs, name) is True
     assert getattr(ilu_envs, name) is True
     assert patch_pp_utils._token_p2p_enabled() is True
+
+
+def test_decoder_replay_registration_and_gating(ilu_envs, monkeypatch):
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.platforms.ilu_platform import IluPlatform
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    flag = "VLLM_ILU_V41_DECODER_REPLAY"
+    keep = "VLLM_ILU_V41_DECODER_REPLAY_KEEP"
+    with (
+        patch.dict("os.environ", {flag: "true", keep: "invalid"}, clear=True),
+        monkeypatch.context() as env,
+    ):
+        ilu_envs.apply()
+        IluPlatform.validate_environ(hard_fail=True)
+        assert {flag, keep} <= community_envs.environment_variables.keys()
+        assert ilu_envs.VLLM_ILU_V41_DECODER_REPLAY_KEEP is None
+        env.setenv("VLLM_ILU_DSV41_PERF", "1")
+        with pytest.raises(ValueError, match=keep):
+            _ = ilu_envs.VLLM_ILU_V41_DECODER_REPLAY_KEEP
+        env.delenv(keep)
+        assert ilu_envs.VLLM_ILU_V41_DECODER_REPLAY_KEEP is None
+        env.setenv(keep, "140")
+        assert community_envs.VLLM_ILU_V41_DECODER_REPLAY is True
+        assert ilu_envs.VLLM_ILU_V41_DECODER_REPLAY_KEEP == 140
+        env.setenv(flag, "0")
+        assert ilu_envs.VLLM_ILU_V41_DECODER_REPLAY_KEEP is None

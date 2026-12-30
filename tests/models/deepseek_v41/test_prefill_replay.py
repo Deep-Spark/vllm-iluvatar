@@ -270,14 +270,16 @@ def test_cold_prefill_matches_upstream_attention_windows(monkeypatch, enabled):
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.parallel_config.decode_context_parallel_size = 1
     cfg.parallel_config.use_ubatching = False
-    state = IluDeepseekV41ModelState(
-        cfg, SimpleNamespace(model=model, token_lookback_depth=0), None, device
-    )
-    # No prefix hit. Use CPU staging so the metadata regression runs without a GPU.
+    # Supply CPU staging before the upstream constructor allocates pinned memory.
+    staging = SimpleNamespace(copy_to_gpu=lambda x, out: out.copy_(torch.as_tensor(x)))
+    with patch(
+        "vllm.models.deepseek_v41.nvidia.model_state.UvaBufferPool",
+        return_value=staging,
+    ):
+        state = IluDeepseekV41ModelState(
+            cfg, SimpleNamespace(model=model, token_lookback_depth=0), None, device
+        )
     state._replay = (window, torch.empty(0, dtype=torch.int64))
-    state._replay_start_staging = SimpleNamespace(
-        copy_to_gpu=lambda x, out: out.copy_(torch.as_tensor(x))
-    )
     table = torch.arange(1, 1 + length // 16).view(1, -1)
     computed_rows = []
     outputs = []

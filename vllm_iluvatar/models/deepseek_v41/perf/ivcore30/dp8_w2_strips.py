@@ -9,6 +9,8 @@ import torch
 
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
+from ...replay_policy import compact_replay_moe_enabled
+
 
 def prepare_w2_strips(method, layer) -> None:
     from dataclasses import replace
@@ -56,7 +58,7 @@ def prepare_w2_strips(method, layer) -> None:
     layer_idx = int(m_layer.group(1)) if m_layer is not None else -1
     if (
         layer_idx >= 20
-        and dp8_getenv("DP8_REPLAY_COMPACT_MOE", "0") == "1"
+        and compact_replay_moe_enabled(vllm_config)
         and int(dp8_getenv("DP8_REPLAY_EXACT_COLLECTIVE", "1")) == 3
     ):
         split_requested = True

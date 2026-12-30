@@ -37,6 +37,14 @@
 首次启动需要编译时间，服务收到首批请求时可减少 JIT 等待。此过程不发送请求，
 不执行卷积，不写入 KV cache。其他布局仍可按需编译。
 
+## Qwen4Exp 的 MoE 序列并行
+
+使用 `--tensor-parallel-size 2 --data-parallel-size 8 --enable-expert-parallel`
+和默认 AG/RS 后端时，vLLM 自动启用 MoE 序列并行。每个 TP 组按 token 切分
+HC 残差和 MoE 输入。Attention、PLE 和最终采样仍按完整的有效 token 顺序执行。
+MTP 接收完整的多路残差，进入草稿层后按相同规则切分。无需额外的 HC 开关。
+未触发 MoE 序列并行时沿用原路径。沿用 V2 runner 和 PP1 的要求。
+
 ## Qwen 稠密模型在 TG300 上的 Prefill
 
 Qwen3.5 和 Qwen3.8 的 FP8 稠密路径可复用融合量化输出。对满足分派条件的

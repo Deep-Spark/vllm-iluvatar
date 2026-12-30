@@ -38,6 +38,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from .hc_sp import gather_tokens, shard_tokens
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .model import (
     _HC_WEIGHTS_MAPPER,
@@ -229,6 +230,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.vocab_size = config.vocab_size
         self.hidden_size = int(config.hidden_size)
         self.hc_count = int(config.hc_count)
+        self.hc_sp = vllm_config.parallel_config.use_sequence_parallel_moe
         self.num_mtp_layers = int(getattr(config, "mtp_num_hidden_layers", 1) or 1)
         if self.num_mtp_layers < 1:
             raise ValueError("Qwen4Exp MTP requires mtp_num_hidden_layers >= 1")
@@ -357,6 +359,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 self.num_mtp_layers,
             )
         ]
+        if self.hc_sp:
+            # The draft receives a materialized full-batch HC state. Keep
+            # the embedding and its injection aligned with that same shard.
+            hidden_states = shard_tokens(hidden_states)
+            prev_block_output = shard_tokens(prev_block_output)
+            prev_injection = shard_tokens(prev_injection)
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
             prev_block_output=prev_block_output,
@@ -380,6 +388,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 hidden_states, block_output, injection
             )
         )
+        if self.hc_sp:
+            sample_hidden_states = gather_tokens(sample_hidden_states, num_tokens)
+            multi_hidden = gather_tokens(multi_hidden, num_tokens)
         return sample_hidden_states, multi_hidden
 
 

@@ -73,6 +73,7 @@ from vllm_iluvatar import envs as ilu_envs
 
 from .attention import Qwen4ExpQSAAttention
 from .config import Qwen4ExpConfig, Qwen4ExpTextConfig
+from .hc_sp import gather_tokens, scatter_attention, shard_tokens
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .indexer import QSAPoolCarry
 from .loading import verify_quantized_weights_loaded
@@ -244,14 +245,9 @@ _HC_WEIGHTS_MAPPER = WeightsMapper(
 
 
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
-    """Qwen3Next MoE with Qwen4Exp HC validation."""
+    """Qwen3Next MoE with Qwen4Exp shared expert metadata."""
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
-        parallel_config = vllm_config.parallel_config
-        if parallel_config.use_sequence_parallel_moe:
-            raise NotImplementedError(
-                "Qwen4Exp HC does not support sequence-parallel MoE"
-            )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.gate.use_fp32_router_gate = bool(ilu_envs.VLLM_ILU_FP32_ROUTER_GATE)
         config = vllm_config.model_config.hf_text_config
@@ -274,10 +270,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.config = config
         self.layer_type = layer_type
         self.layer_idx = extract_layer_index(prefix)
-        if vllm_config.parallel_config.use_sequence_parallel_moe:
-            raise NotImplementedError(
-                "Qwen4Exp HC does not support sequence-parallel MoE"
-            )
+        self.hc_sp = vllm_config.parallel_config.use_sequence_parallel_moe
         self.ple: Qwen4ExpPLELayer | None = None
         ple_layer_ids = config.ple_layer_ids
         if (self.layer_idx + 1) in ple_layer_ids:
@@ -300,6 +293,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
+                reduce_results=not self.hc_sp,
             )
         elif layer_type == "full_attention":
             use_qsa = getattr(config, "indexer_n_heads", None) is not None
@@ -310,6 +304,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     cache_config=cache_config,
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
+                    reduce_results=not self.hc_sp,
                 )
             else:
                 self.self_attn = Qwen4ExpQSAAttention(
@@ -318,6 +313,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     layer_id=self.layer_idx,
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
+                    reduce_results=not self.hc_sp,
                 )
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
@@ -328,6 +324,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         is_moe_layer = self.layer_idx not in mlp_only_layers and (
             num_experts > 0 and absolute_layer_id % config.decoder_sparse_step == 0
         )
+        self.moe_sp = self.hc_sp and is_moe_layer
         if is_moe_layer:
             self.mlp = Qwen4ExpSparseMoeBlock(
                 vllm_config=vllm_config, prefix=f"{prefix}.mlp"
@@ -374,6 +371,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ple_starts: torch.Tensor | None = None,
         ple_has_initial_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Keep HC streams, injections and pending outputs on the same TP
+        # token shard. Attention metadata indexes the original unpadded batch.
+        num_tokens = positions.shape[-1]
         attn_hc = self.attn_hyper_connection
         if self.ple is not None:
             # PLE adds directly to the multi-stream state, so pending HC state
@@ -386,8 +386,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
             if input_ids is None or query_start_loc is None or ngram_context is None:
                 raise RuntimeError("PLE inputs were not prepared")
-            hidden_states = hidden_states + self.ple(
-                hidden_states,
+            # PLE uses request offsets and causal convolution state. Run the
+            # existing TP implementation once per full batch on each rank.
+            ple_input = (
+                gather_tokens(hidden_states, num_tokens)
+                if self.hc_sp
+                else hidden_states
+            )
+            ple_output = self.ple(
+                ple_input,
                 input_ids,
                 query_start_loc,
                 ngram_context,
@@ -396,6 +403,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 ple_starts,
                 has_initial_state=ple_has_initial_state,
             )
+            if self.hc_sp:
+                ple_output = shard_tokens(ple_output)
+            hidden_states = hidden_states + ple_output
 
         # Fuse a pending combine with this HC module's mix when possible.
         if prev_block_output is not None and prev_injection is not None:
@@ -405,6 +415,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
+        if self.hc_sp:
+            block_input = gather_tokens(block_input, num_tokens)
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type == "full_attention":
@@ -414,11 +426,20 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             raise ValueError("Invalid layer_type")
+        if self.hc_sp:
+            attn_out = scatter_attention(attn_out)
         mlp_hc = self.mlp_hyper_connection
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
-        mlp_out = self.mlp(block_input)
+        if self.moe_sp:
+            # The parent block must neither chunk twice nor gather at exit.
+            mlp_out = self.mlp(block_input, already_sequence_parallel=True)
+        elif self.hc_sp:
+            # Dense MLP already reduces its output across TP.
+            mlp_out = shard_tokens(self.mlp(gather_tokens(block_input, num_tokens)))
+        else:
+            mlp_out = self.mlp(block_input)
         return hidden_states, mlp_out, injection
 
 
@@ -581,6 +602,7 @@ class Qwen4ExpModel(nn.Module):
             vllm_config.parallel_config.eplb_config.num_redundant_experts
         )
         self.vocab_size = config.vocab_size
+        self.hc_sp = vllm_config.parallel_config.use_sequence_parallel_moe
         self._qsa_layer_ids = frozenset(
             layer_idx
             for layer_idx, layer_type in enumerate(config.layer_types)
@@ -689,6 +711,8 @@ class Qwen4ExpModel(nn.Module):
                 if input_ids is None:
                     raise ValueError("input_ids or inputs_embeds is required")
                 hidden_states = self.embed_input_ids(input_ids)
+            if self.hc_sp:
+                hidden_states = shard_tokens(hidden_states)
             hidden_states = hidden_states.repeat(1, self.config.hc_count)
         else:
             if intermediate_tensors is None:
@@ -722,6 +746,8 @@ class Qwen4ExpModel(nn.Module):
                 deepstack_embed = deepstack_input_embeds[
                     f"deepstack_input_embeds_{layer_idx}"
                 ]
+                if self.hc_sp:
+                    deepstack_embed = shard_tokens(deepstack_embed)
                 deepstack_embed = (
                     deepstack_embed.unsqueeze(-2)
                     .expand(
@@ -756,6 +782,11 @@ class Qwen4ExpModel(nn.Module):
         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
             hidden_states, block_output, injection
         )
+        if self.hc_sp:
+            num_tokens = positions.shape[-1]
+            sample_hidden_states = gather_tokens(sample_hidden_states, num_tokens)
+            if self._mtp_hidden_buffer is not None:
+                multi_hidden = gather_tokens(multi_hidden, num_tokens)
         if self._mtp_hidden_buffer is not None:
             # Capture the pre-final-mixer multi-stream hidden state
             # [T, hc_count*H] for the MTP drafter (zero extra compute:

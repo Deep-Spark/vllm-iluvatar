@@ -71,6 +71,9 @@ from vllm_iluvatar.ilu_util.arch import is_ivcore11
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     resolve_ep_rs_tp_ag_groups,
 )
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    PACKED_INT8_DECODE_MAX_TOKENS,
+)
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_moe_padding import (
     _gathered_router_padding,
 )
@@ -1506,8 +1509,8 @@ class IluMoERunner(MoERunner):
             and not envs.VLLM_MOE_SKIP_PADDING
             and isinstance(routed_tensor, torch.Tensor)
             and routed_tensor.dtype == torch.bfloat16
-            and 18 <= sum(sizes) <= 512
-            and all(18 <= s <= 512 for s in sizes)
+            and 18 <= sum(sizes) <= PACKED_INT8_DECODE_MAX_TOKENS
+            and all(18 <= s <= PACKED_INT8_DECODE_MAX_TOKENS for s in sizes)
             and getattr(self.routed_experts, "expert_map", None) is not None
             and self.routed_experts.custom_routing_function is None
             and not (input_ids is not None and self._ilu_router_reads_input_ids)

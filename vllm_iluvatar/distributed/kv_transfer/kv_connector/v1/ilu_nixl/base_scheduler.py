@@ -27,6 +27,11 @@ from vllm.v1.kv_cache_interface import CircularBufferSpec
 from ..ilu_nixl_common.dsv41 import resolve_dsv41_layout, validate_decode_pp_split
 from ..ilu_nixl_common.pd_handoff import pd_handoff_alignment, pd_keep_tokens
 from ..ilu_nixl_common.pool_directory import PoolDirectory
+from ..ilu_nixl_common.remote_decode import (
+    compute_batch_all_remote_decode,
+    discard_request_remote_decode,
+    record_request_remote_decode,
+)
 from ..ilu_nixl_common.types import resolve_remote_block_ids
 from .fp8_layout import use_fp8_ds_mla_wire_staging
 from .metadata import (
@@ -426,6 +431,19 @@ class IluNixlBaseConnectorScheduler(NixlBaseConnectorScheduler):
         request.max_tokens = 1
         params["_p_side_truncated"] = True
 
+    def _remote_decode_tracker(self) -> set[str]:
+        tracker = getattr(self, "_remote_decode_req_ids", None)
+        if not isinstance(tracker, set):
+            tracker = set()
+            self._remote_decode_req_ids = tracker
+        return tracker
+
+    def _record_remote_decode(self, request) -> None:
+        record_request_remote_decode(self._remote_decode_tracker(), request)
+
+    def _discard_remote_decode(self, request) -> None:
+        discard_request_remote_decode(self._remote_decode_tracker(), request)
+
     def on_new_request(self, request) -> None:
         params = request.kv_transfer_params
         if params is not None:
@@ -437,6 +455,9 @@ class IluNixlBaseConnectorScheduler(NixlBaseConnectorScheduler):
                 self, "_truncate_mamba_request_for_prefill"
             ):
                 self._truncate_mamba_request_for_prefill(request)
+        # Record skip-local-decode eligibility *after* prefill truncation so
+        # effective ``request.max_tokens`` reflects any backoff truncation.
+        self._record_remote_decode(request)
         if params is None or not params.get("do_remote_prefill"):
             return
 
@@ -688,6 +709,9 @@ class IluNixlBaseConnectorScheduler(NixlBaseConnectorScheduler):
         meta.scheduler_clock = time.perf_counter()
         meta.reqs_in_batch = self._reqs_in_batch
         meta.reqs_not_processed = self._reqs_not_processed
+        meta.all_remote_decode = compute_batch_all_remote_decode(
+            self._remote_decode_tracker(), scheduler_output
+        )
 
         if self._heartbeat_by_engine:
             now = time.perf_counter()

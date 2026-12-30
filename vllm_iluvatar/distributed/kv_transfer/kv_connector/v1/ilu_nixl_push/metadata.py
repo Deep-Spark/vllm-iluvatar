@@ -295,7 +295,7 @@ def compute_ilu_push_compatibility_hash(
     _, glm_factors = get_glm_kv_compatibility(vllm_config)
     if glm_factors:
         factors.update(glm_factors)
-    factors.update(format_factors())
+    factors.update(format_factors(vllm_config))
     return hash_factors(factors)
 
 
@@ -357,6 +357,7 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
         self.store_recovered_reqs: tuple[str, ...] = ()
         self.source_full_ready_receipts: dict[str, Any] = {}
         self.source_state_endpoints: dict[str, Any] = {}
+        self.all_remote_decode: bool = False
 
     def _add_new_req(
         self,

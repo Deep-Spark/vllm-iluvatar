@@ -127,6 +127,9 @@ def build_region_ids_by_group(
         group_region_ids: list[int] = []
         for layer_name in group.layer_names:
             group_region_ids.extend(layer_region_ids.get(layer_name, []))
+            scale_name = f"{layer_name}.kv_cache_scales"
+            if scale_name in layer_region_ids:
+                group_region_ids.extend(layer_region_ids[scale_name])
         region_ids_by_group.append(
             np.asarray(list(dict.fromkeys(group_region_ids)), dtype=np.int64)
         )

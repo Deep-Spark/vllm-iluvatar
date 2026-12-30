@@ -1196,6 +1196,16 @@ def test_packed_int8_decode_positive_path(monkeypatch):
     assert torch.equal(tw_out, torch.cat([local_tw, local_tw], dim=0))
     assert torch.equal(ti_out, torch.cat([local_ti, local_ti], dim=0))
 
+    # Boundary check: 512 < sum(sizes) <= 2048 stays enabled; > 2048 falls back.
+    assert (
+        runner._ilu_can_use_packed_int8_decode(x, None, [96] * 8, decode_only=True)
+        is True
+    )
+    assert (
+        runner._ilu_can_use_packed_int8_decode(x, None, [257] * 8, decode_only=True)
+        is False
+    )
+
 
 def test_fused_ep_combine_shared_experts_with_tp_reduce_skips_overlap_and_double_reduce(
     monkeypatch,

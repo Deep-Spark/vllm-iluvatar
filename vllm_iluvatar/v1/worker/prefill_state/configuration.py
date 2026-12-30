@@ -16,8 +16,6 @@ from typing import Any
 
 from vllm import envs
 
-from vllm_iluvatar import envs as ilu_envs
-
 SESSION_KEY = "_ilu_prefix_state_session"
 _NIXL_CONNECTORS = (
     "IluNixlPushConnector",
@@ -392,6 +390,9 @@ class PrefixGeometry:
 
     @classmethod
     def from_config(cls, config: Any) -> PrefixGeometry:
+        from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+            raw_main_kv_format_name,
+        )
         from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
             indexer_kv_dtype,
         )
@@ -412,7 +413,7 @@ class PrefixGeometry:
             hf.candidate_topk_blocks,
             tuple(i for i in hf.kv_source_layer_ids if hf.compress_ratios[i] > 1),
             width,
-            ilu_envs.VLLM_ILU_DS41_COMPRESSED_KV_FORMAT,
+            raw_main_kv_format_name(config),
         )
 
     def fields(self, n: int, ring_rows: dict[int, int] | None = None) -> dict:

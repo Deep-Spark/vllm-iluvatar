@@ -34,9 +34,11 @@ from vllm_iluvatar.models.glm5next.state_layout import encode_state_metadata
 from ..ilu_nixl_common.dsv41 import (
     resolve_indexer_kv_layout_name,
     resolve_main_kv_format_name,
+    resolve_quantized_kv_format,
     wire_dsv41_layout,
 )
 from ..ilu_nixl_common.fp8_hetero.wire_layout import subpage_ratio_for
+from ..ilu_nixl_common.memory_registration import validate_registered_allocation_alias
 from ..ilu_nixl_common.semantic_pairing import regions_by_id
 from ..ilu_nixl_common.virtual_packed_reg import (
     append_paired_scale_regions,
@@ -44,6 +46,8 @@ from ..ilu_nixl_common.virtual_packed_reg import (
     build_region_ids_by_group,
     exclusive_cumsum,
     is_virtual_packed_layout,
+    layer_specs_for_config,
+    layer_to_groups,
     transfer_groups_of,
     virtual_slot_desc,
 )
@@ -174,7 +178,9 @@ class RegistrationMixin:
             ),
         )
         main_kv_fmt = (
-            dsv41.main_kv_format if dsv41 is not None else resolve_main_kv_format_name()
+            dsv41.main_kv_format
+            if dsv41 is not None
+            else resolve_main_kv_format_name(getattr(self, "vllm_config", None))
         )
         idx_kv_layout = (
             dsv41.indexer_kv_layout
@@ -809,6 +815,351 @@ class RegistrationMixin:
             return
         super().initialize_host_xfer_buffer(kv_caches)
 
+    def _append_hybrid_compressed_scale_regions(
+        self,
+        active_kv_caches: dict[str, Any],
+        *,
+        kv_cache_scales: dict[str, torch.Tensor] | None = None,
+    ) -> None:
+        """Register and append compact quantized-KV scale regions on the non-packed path.
+
+        Hybrid Mamba+Attention models (e.g. GLM-5.3-Flash with 34 KDA + 12 MLA
+        layers) bypass virtual-packed registration. This helper registers the
+        shared compact FP16 scale storage once with NIXL, appends one dense FA
+        region per unique scale slice (preserving existing ``_ssm_region_indices``
+        and keeping all FA descriptors ahead of SSM descriptors), and rebuilds
+        local transfer handles.
+        """
+        from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+            is_quantized_main_spec,
+        )
+        from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
+            is_split_indexer_spec,
+        )
+
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        if kv_cache_config is None:
+            return
+        specs = layer_specs_for_config(kv_cache_config)
+        paired_layers = [
+            layer_name
+            for layer_name in active_kv_caches
+            if layer_name in specs
+            and (
+                is_quantized_main_spec(specs[layer_name])
+                or is_split_indexer_spec(specs[layer_name])
+            )
+        ]
+        if not paired_layers:
+            return
+        if self.use_host_buffer:
+            raise NotImplementedError(
+                "Hybrid compressed KV scale push does not support host transfer buffers"
+            )
+
+        compilation_cfg = getattr(self.vllm_config, "compilation_config", None)
+        forward_context = (
+            getattr(compilation_cfg, "static_forward_context", {})
+            if compilation_cfg is not None
+            else {}
+        )
+        logical_num_blocks = int(
+            getattr(self, "_logical_num_blocks", self.kv_cache_config.num_blocks)
+        )
+        physical_per_logical = max(
+            int(getattr(self, "_physical_blocks_per_logical_kv_block", 1) or 1), 1
+        )
+        if self.num_blocks != logical_num_blocks * physical_per_logical:
+            raise ValueError(
+                "Hybrid compressed KV scale registration block count mismatch: "
+                f"num_blocks={self.num_blocks}, logical={logical_num_blocks}, "
+                f"physical_per_logical={physical_per_logical}"
+            )
+
+        layer_groups = layer_to_groups(self.kv_cache_config)
+        base_addrs = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+        old_num_regions = len(base_addrs)
+        has_block_strides = (
+            isinstance(getattr(self, "block_stride_per_layer", None), list)
+            and len(self.block_stride_per_layer) == old_num_regions
+        )
+        has_region_num_blocks = (
+            isinstance(getattr(self, "region_num_blocks", None), list)
+            and len(self.region_num_blocks) == old_num_regions
+        )
+        has_region_group_ids = (
+            isinstance(getattr(self, "region_group_ids", None), list)
+            and len(self.region_group_ids) == old_num_regions
+        )
+        has_region_names = (
+            isinstance(getattr(self, "region_names", None), list)
+            and len(self.region_names) == old_num_regions
+        )
+        has_region_mem_types = (
+            isinstance(getattr(self, "region_mem_types", None), list)
+            and len(self.region_mem_types) == old_num_regions
+        )
+        has_region_is_mla = (
+            isinstance(getattr(self, "_region_is_mla", None), list)
+            and len(self._region_is_mla) == old_num_regions
+        )
+        has_region_members = (
+            isinstance(getattr(self, "region_members", None), list)
+            and len(self.region_members) == old_num_regions
+        )
+        xfer_names = list(getattr(self, "_transfer_layer_names", ()) or ())
+        xfer_rids = list(getattr(self, "_transfer_layer_region_indices", ()) or ())
+        xfer_gids = list(getattr(self, "_transfer_layer_group_ids", ()) or ())
+        has_xfer_layer_routing = bool(xfer_rids)
+
+        storage_regs: dict[tuple[str, int], tuple[int, int, int, str]] = {}
+        storage_sizes: dict[int, int] = {}
+        scale_slice_to_rid: dict[tuple[int, int, int], int] = {}
+        registered_scales: dict[str, torch.Tensor] = {}
+
+        for layer_name in paired_layers:
+            spec = specs[layer_name]
+            scales = (kv_cache_scales or {}).get(layer_name)
+            if scales is None and layer_name in forward_context:
+                scales = getattr(forward_context[layer_name], "kv_cache_scales", None)
+            if not isinstance(scales, torch.Tensor):
+                raise ValueError(
+                    f"{layer_name}: compressed KV push registration requires its scale plane"
+                )
+
+            scale_name = f"{layer_name}.kv_cache_scales"
+            storage = scales.untyped_storage()
+            storage_base = int(storage.data_ptr())
+            storage_nbytes = int(storage.nbytes())
+            if storage.device.type == "cpu":
+                backing_mem_type = "DRAM"
+                dev_id = 0
+            else:
+                backing_mem_type = self.nixl_memory_type
+                dev_id = (
+                    int(storage.device.index)
+                    if storage.device.index is not None
+                    else max(int(scales.get_device()), 0)
+                )
+            if backing_mem_type != self.nixl_memory_type:
+                raise NotImplementedError(
+                    "NixlPushConnector does not support mixed-memory KV caches "
+                    f"({scale_name}: scale={backing_mem_type}, "
+                    f"payload={self.nixl_memory_type})"
+                )
+
+            if is_quantized_main_spec(spec):
+                fmt = resolve_quantized_kv_format(spec.cache_dtype_str)
+                rows_per_page = fmt.rows_per_page(spec.head_size)
+                groups = fmt.scale_groups(spec.head_size)
+                scale_page_bytes = fmt.scale_page_bytes(spec.head_size)
+                if (
+                    scales.dtype is not torch.float16
+                    or scales.ndim != 3
+                    or tuple(scales.shape[1:]) != (rows_per_page, groups)
+                    or scales.stride(2) != 1
+                    or scales.stride(1) != groups
+                    or scales.stride(0) != rows_per_page * groups
+                    or scales.shape[0] % logical_num_blocks != 0
+                ):
+                    raise ValueError(
+                        f"{layer_name}: hybrid push requires dense FP16 scale plane "
+                        f"[N*k, {rows_per_page}, {groups}], got shape={tuple(scales.shape)} "
+                        f"stride={tuple(scales.stride())} dtype={scales.dtype}"
+                    )
+                kernel_blocks = scales.shape[0] // logical_num_blocks
+                logical_scale_bytes = kernel_blocks * scale_page_bytes
+                if logical_scale_bytes % physical_per_logical != 0:
+                    raise ValueError(
+                        f"{layer_name}: scale logical block ({logical_scale_bytes}B) "
+                        f"is not divisible by physical_per_logical={physical_per_logical}"
+                    )
+                phys_block_len = logical_scale_bytes // physical_per_logical
+                phys_block_stride = phys_block_len
+            else:
+                if (
+                    scales.dtype is not torch.float32
+                    or scales.ndim != 2
+                    or scales.stride(1) != 1
+                    or scales.stride(0) != scales.shape[1]
+                ):
+                    raise ValueError(
+                        f"{layer_name}: invalid hybrid split indexer scale geometry"
+                    )
+                total_bytes = scales.numel() * 4
+                if total_bytes % self.num_blocks != 0:
+                    raise ValueError(
+                        f"{layer_name}: indexer scale bytes ({total_bytes}) not divisible "
+                        f"by num_blocks={self.num_blocks}"
+                    )
+                phys_block_len = total_bytes // self.num_blocks
+                phys_block_stride = phys_block_len
+
+            scale_base_addr = int(scales.data_ptr())
+            view_offset = scale_base_addr - storage_base
+            if (
+                view_offset < 0
+                or view_offset + self.num_blocks * phys_block_stride > storage_nbytes
+            ):
+                raise ValueError(
+                    f"{scale_name}: scale descriptor span exceeds its backing storage"
+                )
+
+            if storage_base in storage_sizes:
+                validate_registered_allocation_alias(
+                    base_address=storage_base,
+                    registered_nbytes=storage_sizes[storage_base],
+                    expected_nbytes=storage_nbytes,
+                    layer_name=scale_name,
+                )
+            else:
+                storage_sizes[storage_base] = storage_nbytes
+                storage_regs[(backing_mem_type, storage_base)] = (
+                    storage_base,
+                    storage_nbytes,
+                    dev_id,
+                    "",
+                )
+
+            registered_scales[layer_name] = scales
+            slice_key = (scale_base_addr, phys_block_len, phys_block_stride)
+            scale_rid = scale_slice_to_rid.get(slice_key)
+            if scale_rid is None:
+                scale_rid = len(base_addrs)
+                scale_slice_to_rid[slice_key] = scale_rid
+                base_addrs.append(scale_base_addr)
+                self.block_len_per_layer.append(phys_block_len)
+                if has_block_strides:
+                    self.block_stride_per_layer.append(phys_block_stride)
+                if has_region_num_blocks:
+                    self.region_num_blocks.append(self.num_blocks)
+                if has_region_group_ids:
+                    gids = layer_groups.get(layer_name, [])
+                    self.region_group_ids.append(gids[0] if len(gids) == 1 else -1)
+                if has_region_names:
+                    self.region_names.append(scale_name)
+                if has_region_mem_types:
+                    self.region_mem_types.append(backing_mem_type)
+                if has_region_is_mla:
+                    self._region_is_mla.append(True)
+                if has_region_members:
+                    self.region_members.append([scale_name])
+                if has_xfer_layer_routing:
+                    gids = layer_groups.get(layer_name, [])
+                    xfer_names.append(scale_name)
+                    xfer_rids.append(scale_rid)
+                    xfer_gids.append(gids[0] if len(gids) == 1 else -1)
+            elif (
+                has_region_members and scale_name not in self.region_members[scale_rid]
+            ):
+                self.region_members[scale_rid].append(scale_name)
+
+            self.layer_region_ids[scale_name] = [scale_rid]
+
+        self._registered_scale_caches = registered_scales
+
+        regs_by_mem_type: dict[str, list[tuple[int, int, int, str]]] = {}
+        for (mem_type, _), entry in storage_regs.items():
+            regs_by_mem_type.setdefault(mem_type, []).append(entry)
+        for mem_type, entries in regs_by_mem_type.items():
+            descs = self.nixl_wrapper.get_reg_descs(entries, mem_type)
+            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+            self._registered_descs.append(descs)
+
+        self.num_regions = len(base_addrs)
+        if has_xfer_layer_routing:
+            self._transfer_layer_names = tuple(xfer_names)
+            self._transfer_layer_region_indices = tuple(xfer_rids)
+            self._transfer_layer_group_ids = tuple(xfer_gids)
+        if has_xfer_layer_routing and has_region_num_blocks:
+            self.num_descs = sum(self.region_num_blocks[i] for i in xfer_rids)
+        elif has_region_num_blocks:
+            self.num_descs = sum(self.region_num_blocks)
+        else:
+            self.num_descs = self.num_regions * self.num_blocks
+
+        if (
+            hasattr(self, "dst_region_num_blocks")
+            and self.engine_id in self.dst_region_num_blocks
+        ):
+            if has_region_num_blocks:
+                self.dst_region_num_blocks[self.engine_id] = list(
+                    self.region_num_blocks
+                )
+            if has_region_group_ids and hasattr(self, "dst_region_group_ids"):
+                self.dst_region_group_ids[self.engine_id] = list(self.region_group_ids)
+            if has_region_mem_types and hasattr(self, "dst_region_mem_types"):
+                self.dst_region_mem_types[self.engine_id] = list(self.region_mem_types)
+
+        old_handle = self.src_xfer_handles_by_block_size.pop(self.block_size, None)
+        if old_handle is not None:
+            self.nixl_wrapper.release_dlist_handle(old_handle)
+        (
+            self.src_xfer_handles_by_block_size[self.block_size],
+            self.src_blocks_data,
+        ) = self.register_local_xfer_handler(self.block_size)
+        if hasattr(self, "src_blocks_data_by_block_size"):
+            self.src_blocks_data_by_block_size[self.block_size] = self.src_blocks_data
+
+    def _filter_covered_kpool_tail_caches(
+        self, kv_caches: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        """Drop KpoolTailSpec views already covered by a co-located indexer cache.
+
+        Upstream ``NixlBaseConnectorWorker.register_kv_caches`` only recognizes
+        compressed indexer owners when ``block_stride > physical_page_size``
+        (logical-block views). Under compressed MLA (``i4g32``/``i8g64``), the
+        co-located kpool indexer cache is already stored in dense kernel-block
+        layout (``block_stride == physical_page_size``), so upstream misses the
+        owner match and fails trying to split the logical-block tail view.
+        """
+        from vllm.v1.kv_cache_interface import KpoolTailSpec, MLAAttentionSpec
+
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        if kv_cache_config is None:
+            return kv_caches
+        specs = layer_specs_for_config(kv_cache_config)
+        owners_by_ptr: dict[int, torch.Tensor] = {}
+        for layer_name, cache in kv_caches.items():
+            spec = specs.get(layer_name)
+            if (
+                isinstance(spec, MLAAttentionSpec)
+                and spec.tokens_per_state > 1
+                and isinstance(cache, torch.Tensor)
+                and cache.is_contiguous()
+            ):
+                owners_by_ptr.setdefault(int(cache.data_ptr()), cache)
+
+        if not owners_by_ptr:
+            return kv_caches
+
+        filtered: dict[str, torch.Tensor] = {}
+        for layer_name, cache in kv_caches.items():
+            spec = specs.get(layer_name)
+            if isinstance(spec, KpoolTailSpec) and isinstance(cache, torch.Tensor):
+                owner = owners_by_ptr.get(int(cache.data_ptr()))
+                if owner is not None:
+                    same_storage = (
+                        owner.untyped_storage().data_ptr()
+                        == cache.untyped_storage().data_ptr()
+                    )
+                    if cache.numel() == 0:
+                        tail_end = int(cache.data_ptr())
+                    else:
+                        max_elem = sum(
+                            (dim - 1) * stride
+                            for dim, stride in zip(cache.shape, cache.stride())
+                        )
+                        tail_end = (
+                            int(cache.data_ptr())
+                            + (max_elem + 1) * cache.element_size()
+                        )
+                    owner_end = int(owner.data_ptr()) + int(owner.nbytes)
+                    if same_storage and tail_end <= owner_end:
+                        continue
+            filtered[layer_name] = cache
+        return filtered
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -875,7 +1226,7 @@ class RegistrationMixin:
             self._start_push_writer()
             return
 
-        active_kv_caches = active_compute_caches
+        active_kv_caches = self._filter_covered_kpool_tail_caches(active_compute_caches)
 
         if self._is_packed_kv_cache(active_kv_caches):
             self._register_virtual_packed_kv_cache(
@@ -905,6 +1256,9 @@ class RegistrationMixin:
         self.layer_region_ids = getattr(
             self, "layer_region_ids", None
         ) or self._build_layer_region_ids_from_kv_caches(active_kv_caches)
+        self._append_hybrid_compressed_scale_regions(
+            active_kv_caches, kv_cache_scales=kv_cache_scales
+        )
         self._normalize_single_pp_split(self.layer_region_ids)
         self.region_ids_by_group = self._build_region_ids_by_group(
             self.layer_region_ids

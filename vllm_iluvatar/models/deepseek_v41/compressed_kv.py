@@ -16,11 +16,28 @@ import torch
 
 from vllm_iluvatar import envs
 from vllm_iluvatar.models.deepseek_v41.compressed_kv_restore import RestorePlanTracker
+from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+    CompressedKVPolicy,
+    has_model_identity,
+    register_compressed_kv_policy,
+    resolve_compressed_kv_format,
+    resolve_compressed_kv_policy,
+    resolve_raw_compressed_kv_format_name,
+    uses_compact_compressed_kv_for_config,
+)
+from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+    raw_generic_compressed_kv_format_name as raw_generic_compressed_kv_format_name,
+)
 
 PAYLOAD_PAGE_BYTES = 65536
 WORKSPACE_BYTES = 128 * 1024 * 1024
 PREFILL_WORKSPACE_BYTES = 512 * 1024 * 1024
 ENCODING_VERSION = 1
+
+
+def uses_compact_compressed_kv(vllm_config) -> bool:
+    """True when the matched model policy selects compact per-layer scale planes."""
+    return uses_compact_compressed_kv_for_config(vllm_config)
 
 
 def prefill_producer_for_config(vllm_config) -> bool:
@@ -30,7 +47,12 @@ def prefill_producer_for_config(vllm_config) -> bool:
 
 
 def workspace_bytes_for_config(vllm_config) -> int:
-    """Reserve one arena by PD role; standalone and decode retain the default."""
+    """Reserve one arena by PD role (512 MiB on prefill producer, 128 MiB on decode).
+
+    For GLM-5.3-Flash, prefill producers use the 512 MiB arena for active-block
+    BF16 dequantization feeding ``flash_mla_sparse_fwd(..., kpool=4)`` while
+    decode workers keep the compact 128 MiB arena for fused on-the-fly MLA.
+    """
     return (
         PREFILL_WORKSPACE_BYTES
         if prefill_producer_for_config(vllm_config)
@@ -38,14 +60,8 @@ def workspace_bytes_for_config(vllm_config) -> int:
     )
 
 
-def retained_mapper_bytes_for_config(vllm_config) -> int:
-    """Credit one retained int32 CI/length pair inside the worker total.
-
-    A family replaces the previous pair before mapping. Use configured token
-    and top-k bounds rather than current request lengths, and round each
-    tensor's logical allocation to 512 bytes. Graph reserved segments remain
-    part of the runner's separate capture-memory accounting.
-    """
+def _dsv41_retained_mapper_bytes(vllm_config) -> int:
+    """Credit one retained int32 CI/length pair for DeepSeek-V4.1 restore mappers."""
     model_config = vllm_config.model_config
     text_config = getattr(model_config, "hf_text_config", None)
     if text_config is None:
@@ -69,6 +85,19 @@ def retained_mapper_bytes_for_config(vllm_config) -> int:
     return sum(((size * 4 + 511) // 512) * 512 for size in (tokens * topk, tokens))
 
 
+def retained_mapper_bytes_for_config(vllm_config) -> int:
+    """Credit one retained int32 CI/length pair inside the worker total.
+
+    Delegates to the matched model's compressed-KV policy when available;
+    falls back to DeepSeek-V4.1 mapper accounting for bare configs lacking
+    model metadata.
+    """
+    policy = resolve_compressed_kv_policy(vllm_config)
+    if policy is not None and policy.retained_mapper_bytes is not None:
+        return policy.retained_mapper_bytes(vllm_config)
+    return _dsv41_retained_mapper_bytes(vllm_config)
+
+
 def _workspace_bytes(value: int) -> int:
     try:
         value = operator.index(value)
@@ -81,9 +110,41 @@ def _workspace_bytes(value: int) -> int:
     return value
 
 
+def _dsv41_raw_format_name(_vllm_config: Any = None) -> str:
+    """DeepSeek-V4.1 format priority: explicit generic env > legacy DS41 env."""
+    generic = (
+        str(getattr(envs, "VLLM_ILU_COMPRESSED_KV_FORMAT", "") or "").strip().lower()
+    )
+    if generic:
+        return generic
+    legacy = (
+        str(getattr(envs, "VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "none") or "")
+        .strip()
+        .lower()
+    )
+    return legacy or "none"
+
+
+def _validate_dsv41_compressed_kv_worker(vllm_config: Any) -> None:
+    if vllm_config.cache_config.cache_dtype != "bfloat16":
+        raise ValueError(
+            "DS41 compressed main KV requires --kv-cache-dtype bfloat16 for SWA"
+        )
+
+
+def raw_main_kv_format_name(vllm_config: Any = None) -> str:
+    """Resolve raw format string via the matched model policy (or DS41 fallback)."""
+    if vllm_config is not None and (
+        resolve_compressed_kv_policy(vllm_config) is not None
+        or has_model_identity(vllm_config)
+    ):
+        return resolve_raw_compressed_kv_format_name(vllm_config)
+    return _dsv41_raw_format_name(None)
+
+
 def main_kv_format():
-    """Resolve the opt-in format without changing the global SWA cache dtype."""
-    value = envs.VLLM_ILU_DS41_COMPRESSED_KV_FORMAT
+    """Resolve the opt-in DS41 format without changing the global SWA/KDA cache dtype."""
+    value = _dsv41_raw_format_name(None)
     if value == "none":
         return None
     from ixformer.inference.functions.models.deepseek_v41.kv.common.quantized_kv_format import (
@@ -93,7 +154,17 @@ def main_kv_format():
     return resolve_quant_format(value)
 
 
-def format_factors() -> dict[str, Any]:
+def main_kv_format_for_config(vllm_config: Any = None):
+    """Resolve the opt-in compressed KV format scoped to ``vllm_config``."""
+    if vllm_config is None or (
+        resolve_compressed_kv_policy(vllm_config) is None
+        and not has_model_identity(vllm_config)
+    ):
+        return main_kv_format()
+    return resolve_compressed_kv_format(vllm_config)
+
+
+def format_factors(vllm_config: Any = None) -> dict[str, Any]:
     from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_format_factors
 
     factors = dict(indexer_format_factors())
@@ -104,7 +175,7 @@ def format_factors() -> dict[str, Any]:
         and envs.VLLM_ILU_INDEXER_KV_DTYPE == "int8"
     ):
         factors["glm_indexer_kv_dtype"] = "int8_page_grouped_132b_v1"
-    fmt = main_kv_format()
+    fmt = main_kv_format_for_config(vllm_config)
     if fmt is None:
         return factors
     return {
@@ -214,6 +285,46 @@ class CacheBudget:
             prefill_producer,
         )
 
+    @classmethod
+    def create_compact(
+        cls,
+        available_bytes: int,
+        fmt,
+        head_dim: int = 512,
+        *,
+        workspace_bytes: int = WORKSPACE_BYTES,
+        retained_mapper_bytes: int = 0,
+        prefill_producer: bool = False,
+    ):
+        """Deduct only fixed workspace; exact compact scales are reserved in planner."""
+        workspace_bytes = _workspace_bytes(workspace_bytes)
+        if not isinstance(prefill_producer, bool):
+            raise ValueError("Compressed KV producer role must be a boolean")
+        try:
+            credit = operator.index(retained_mapper_bytes)
+        except TypeError as error:
+            raise ValueError(
+                "Compressed mapper credit must be a nonnegative integer"
+            ) from error
+        if isinstance(retained_mapper_bytes, bool) or credit < 0:
+            raise ValueError("Compressed mapper credit must be a nonnegative integer")
+        if credit >= workspace_bytes:
+            raise ValueError(
+                "Compressed mapper credit leaves no usable workspace arena"
+            )
+        scale_page_bytes = fmt.scale_page_bytes(head_dim)
+        remaining = available_bytes - workspace_bytes
+        if remaining < PAYLOAD_PAGE_BYTES + scale_page_bytes:
+            raise ValueError("Compressed KV budget cannot fit workspace and one page")
+        return cls(
+            available_bytes,
+            remaining,
+            scale_page_bytes,
+            workspace_bytes,
+            credit,
+            prefill_producer,
+        )
+
     def validate(self, payload_bytes: int, scale_bytes: int) -> None:
         required = payload_bytes + scale_bytes + self.workspace_bytes
         if required > self.total_bytes:
@@ -243,8 +354,191 @@ class ScaleLayout:
     placements: dict[str, ScalePlacement]
 
 
-def plan_scale_layout(config, fmt, head_dim: int = 512) -> ScaleLayout:
-    """Mirror physical payload page placement, including overlay aliases."""
+def _has_hybrid_state_specs(specs: dict[str, Any]) -> bool:
+    """Return True when the KV plan mixes non-MLA hybrid states (e.g. Mamba/KDA)."""
+    try:
+        from vllm.v1.kv_cache_interface import KpoolTailSpec, MambaSpec
+
+        hybrid_types = (MambaSpec, KpoolTailSpec)
+    except ImportError:
+        try:
+            from vllm.v1.kv_cache_interface import MambaSpec
+
+            hybrid_types = (MambaSpec,)
+        except ImportError:
+            return False
+    return any(isinstance(spec, hybrid_types) for spec in specs.values())
+
+
+def _payload_pool_bytes(config) -> int:
+    tensors = getattr(config, "kv_cache_tensors", ()) or ()
+    if not tensors:
+        raise ValueError("Compressed KV requires at least one payload allocation")
+    if any(getattr(tensor, "block_stride", 0) > 0 for tensor in tensors):
+        sizes = {tensor.size for tensor in tensors}
+        if len(sizes) != 1:
+            raise ValueError("Compressed KV requires one shared payload allocation")
+        return sizes.pop()
+    return sum(tensor.size for tensor in tensors)
+
+
+def plan_compact_scale_layout(config, fmt, head_dim: int = 512) -> ScaleLayout:
+    """Allocate compact dense FP16 scales only for quantized main MLA layers.
+
+    Unlike DSv4.1's pool-mirroring layout, hybrid models such as GLM-5.3-Flash
+    share the payload pool with Mamba/KDA and indexer caches whose pages are
+    neither 64 KiB aligned nor scale-bearing. Only unique physical quantized
+    MLA slices receive scale storage; aliased layers share the same slice.
+    """
+    if config.num_blocks <= 0:
+        raise ValueError("Compressed KV needs a positive physical block count")
+    payload_bytes = _payload_pool_bytes(config)
+    specs = layer_specs(config.kv_cache_groups)
+    rows = fmt.rows_per_page(head_dim)
+    groups = fmt.scale_groups(head_dim)
+    scale_page_elements = rows * groups
+
+    aliases: dict[tuple[int, int, int, int], ScalePlacement] = {}
+    placements: dict[str, ScalePlacement] = {}
+    elements = 0
+    dense_intervals_by_pool: dict[int, list[tuple[int, int]]] = {}
+    strided_intervals_by_pool: dict[int, list[tuple[int, int]]] = {}
+
+    for t_idx, tensor in enumerate(config.kv_cache_tensors):
+        members = getattr(tensor, "layers", None)
+        if members is None:
+            members = getattr(tensor, "shared_by", ())
+        layer_stride = getattr(tensor, "layer_stride", 0) or 0
+        tensor_block_stride = getattr(tensor, "block_stride", 0) or 0
+        tensor_offset = getattr(tensor, "offset", 0) or 0
+        pool_key = 0 if tensor_block_stride > 0 else t_idx + 1
+        for index, name in enumerate(members):
+            spec = specs.get(name)
+            if spec is None or not is_quantized_main_spec(spec):
+                continue
+            blocks_per_page = spec.page_size_bytes // PAYLOAD_PAGE_BYTES
+            storage_block = getattr(spec, "storage_block_size", None)
+            kernel_rows = (
+                spec.get_num_kernel_states(storage_block)
+                if storage_block is not None
+                else spec.num_states
+            )
+            if (
+                spec.cache_dtype_str != fmt.name
+                or spec.dtype is not torch.uint8
+                or spec.state_content_size_bytes != fmt.payload_bytes(head_dim)
+                or blocks_per_page < 1
+                or spec.page_size_bytes % PAYLOAD_PAGE_BYTES
+                or spec.num_states != rows * blocks_per_page
+                or kernel_rows != rows
+            ):
+                raise ValueError(
+                    f"{name}: incompatible compressed KV page geometry: {spec}"
+                )
+            offset = tensor_offset + index * layer_stride
+            block_stride = tensor_block_stride or spec.page_size_bytes
+            if block_stride < spec.page_size_bytes:
+                raise ValueError(f"{name}: overlapping compressed KV manager pages")
+            if blocks_per_page > 1 and block_stride != spec.page_size_bytes:
+                raise ValueError(
+                    f"{name}: compressed manager pages must be dense "
+                    "for kernel block splitting"
+                )
+            last = offset + (config.num_blocks - 1) * block_stride
+            if offset < 0 or last + spec.page_size_bytes > tensor.size:
+                raise ValueError(f"{name}: compressed payload exceeds its allocation")
+            alias_key = (pool_key, offset, block_stride, spec.page_size_bytes)
+            if alias_key not in aliases:
+                placement = ScalePlacement(
+                    offset_elements=elements,
+                    block_stride_elements=scale_page_elements,
+                    rows=rows,
+                    groups=groups,
+                    blocks_per_page=blocks_per_page,
+                )
+                aliases[alias_key] = placement
+                elements += config.num_blocks * blocks_per_page * scale_page_elements
+                if block_stride == spec.page_size_bytes:
+                    dense_intervals_by_pool.setdefault(pool_key, []).append(
+                        (offset, offset + config.num_blocks * spec.page_size_bytes)
+                    )
+                else:
+                    span_list = strided_intervals_by_pool.setdefault(pool_key, [])
+                    for b in range(config.num_blocks):
+                        start = offset + b * block_stride
+                        span_list.append((start, start + spec.page_size_bytes))
+            placements[name] = aliases[alias_key]
+
+    for pool_key in set(dense_intervals_by_pool) | set(strided_intervals_by_pool):
+        regions = sorted(
+            dense_intervals_by_pool.get(pool_key, [])
+            + strided_intervals_by_pool.get(pool_key, [])
+        )
+        if any(left[1] > right[0] for left, right in zip(regions, regions[1:])):
+            raise ValueError("Compressed KV payloads have unsupported partial aliases")
+
+    return ScaleLayout(payload_bytes, elements * 2, config.num_blocks, placements)
+
+
+def reserve_compact_scale_memory(original, vllm_config, specs, available):
+    """Two-pass budget reservation for compact compressed main KV (and split indexer).
+
+    Pass 1 runs the planner without allocating GPU memory to obtain exact
+    per-block payload and compact scale costs (accounting for hybrid Mamba/KDA
+    packing and physical aliases). Pass 2 replans with the exact payload budget
+    so ``payload_bytes + scale_bytes <= available``.
+    """
+    from vllm_iluvatar.models.deepseek_v41.indexer_kv import plan_indexer_scales
+
+    main_formats = {
+        spec.cache_dtype_str
+        for worker in specs
+        for spec in worker.values()
+        if is_quantized_main_spec(spec)
+    }
+    if not main_formats:
+        return original(vllm_config, specs, available)
+    if len(main_formats) > 1:
+        raise ValueError(f"Worker cannot mix main KV quant formats: {main_formats}")
+
+    from ixformer.inference.functions.models.deepseek_v41.kv.common.quantized_kv_format import (
+        resolve_quant_format,
+    )
+
+    fmt = resolve_quant_format(next(iter(main_formats)))
+    planned = original(vllm_config, specs, available)
+    reserved = []
+    for config, budget in zip(planned, available, strict=True):
+        if config.num_blocks <= 0:
+            reserved.append(budget)
+            continue
+        main_layout = plan_compact_scale_layout(config, fmt)
+        index_layout = plan_indexer_scales(config)
+        total_scales = main_layout.scale_bytes + index_layout.nbytes
+        if not total_scales:
+            reserved.append(budget)
+            continue
+        payload = main_layout.payload_bytes
+        if payload % config.num_blocks or total_scales % config.num_blocks:
+            raise ValueError(
+                "Compact compressed KV allocation must have integral per-block costs"
+            )
+        payload_per_block = payload // config.num_blocks
+        scales_per_block = total_scales // config.num_blocks
+        blocks = budget // (payload_per_block + scales_per_block)
+        reserved.append(blocks * payload_per_block)
+    return original(vllm_config, specs, reserved)
+
+
+def plan_scale_layout(
+    config, fmt, head_dim: int = 512, *, compact: bool | None = None
+) -> ScaleLayout:
+    """Mirror physical payload page placement, or allocate compact hybrid scales."""
+    specs = layer_specs(config.kv_cache_groups)
+    if compact is None:
+        compact = _has_hybrid_state_specs(specs)
+    if compact:
+        return plan_compact_scale_layout(config, fmt, head_dim=head_dim)
     if config.num_blocks <= 0:
         raise ValueError("Compressed KV needs a positive physical block count")
     sizes = {tensor.size for tensor in config.kv_cache_tensors}
@@ -253,7 +547,6 @@ def plan_scale_layout(config, fmt, head_dim: int = 512) -> ScaleLayout:
     payload_bytes = sizes.pop()
     if payload_bytes % (config.num_blocks * PAYLOAD_PAGE_BYTES):
         raise ValueError("Compressed KV payload pool is not a 64 KiB page pattern")
-    specs = layer_specs(config.kv_cache_groups)
     rows = fmt.rows_per_page(head_dim)
     groups = fmt.scale_groups(head_dim)
     scale_page_elements = rows * groups
@@ -613,3 +906,22 @@ class CompressedKVState:
         self.scale_storage = None
         self.workspace = None
         self._forward_context.clear()
+
+
+def _register_dsv41_compressed_kv_policy() -> None:
+    from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
+
+    register_compressed_kv_policy(
+        CompressedKVPolicy(
+            name="deepseek_v41",
+            matches=is_ilu_dsv41_config,
+            raw_format_name=_dsv41_raw_format_name,
+            resolve_format=lambda _cfg: main_kv_format(),
+            compact_scales=False,
+            validate_worker=_validate_dsv41_compressed_kv_worker,
+            retained_mapper_bytes=_dsv41_retained_mapper_bytes,
+        )
+    )
+
+
+_register_dsv41_compressed_kv_policy()

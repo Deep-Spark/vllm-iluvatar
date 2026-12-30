@@ -195,3 +195,22 @@ TOPOLOGY=decode_dp8 VLLM_ILU_MOE_AG_SHARED_OVERLAP=1 \
 | `VLLM_ILU_DSV41_ROUTER_{CORE,DEEP,MID}_{MIN_K,THRESH,LO,HI}` | `MIN_K=6, THRESH=0.0`（关闭） | 可选有损近似加速：开启三段 Router 剪枝后会改变参与计算的路由专家集合，需按需显式开启并单独评估精度；恢复默认值并重启即回到无损路径。 |
 
 配套依赖：`ds4.1f-iluvatar` `main`（`>= 479a2ad`，提供 `dsv41_kernels.ivcore11`）及支持 V4 / `swiglu_quant` 的 `ixmm`。注意：PR 评审记录中的 16× BI-V150S 满载组合对照对应 `BS2=1` 叠加 `VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK=1` 与 `VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN` 副本计划的组合无损配置，不代表仅开启默认子开关的单项收益。
+
+## GLM-5.3-Flash 压缩 KV 与 PD 优化（BI-V150S）
+
+GLM-5.3-Flash（`glm5next`）在 BI-V150S（`ivcore11`、V2 Runner、BF16 权重 / 在线 Block-FP8 转 W4A8）上支持分组压缩 MLA KV Cache（`i4g32` / `i8g64`）、紧凑混合页规划（KDA + 压缩 MLA 统一对齐）、Active-Block Prefill 反量化、原生 `kpool=4` 压缩 MLA Decode、高并发 `PACKED_INT8_DECODE`（上限 `512 -> 2048`）以及纯 PD `kv_producer` 按批次跳过无效草稿步。变更配置后需重启相关 worker 并重新捕图。
+
+### 环境变量、优先级与回退
+
+| 开关 | 默认值 | 生效条件、优先级与回退 |
+| --- | --- | --- |
+| `VLLM_ILU_COMPRESSED_KV_FORMAT` | 空（`""`） | 通用压缩 MLA KV 格式开关，支持空值、`none`、`i4g32`、`i8g64`（不区分大小写）。**模型隔离与优先级**：GLM-5.3-Flash **仅读取**本通用变量，绝不回退读取旧 DS4.1 变量 `VLLM_ILU_DS41_COMPRESSED_KV_FORMAT`；DeepSeek-V4.1 在本变量为空时保留对 `VLLM_ILU_DS41_COMPRESSED_KV_FORMAT` 的兼容回退，显式设置本变量（包括 `none`）时以本变量为准。设为 `none` 或清空并重启即回退默认 BF16 KV。不可与 `--kv-cache-dtype fp8`、`VLLM_ILU_GLM5_FP8_ATTN=1`、HiSparse 或旧版 `VLLM_ILU_*_QUANT_TYPE` 同时启用。 |
+| `VLLM_ILU_GLM5_COMPRESSED_PREFILL_DEQUANT` | `1` | 仅在 GLM-5.3-Flash 启用压缩 KV 时生效。Prefill 阶段仅反量化活跃唯一压缩 KV 块后调用原生 `flash_mla_sparse_fwd(kpool=4)`。设为 `0` 并重启可回退原生压缩 Prefill MLA 路径。 |
+| `VLLM_ILU_GLM5_COMPRESSED_DECODE_KPOOL4` | `1` | 仅在 GLM-5.3-Flash 启用压缩 KV 且运行期 `ixformer` 的 `quantized_sparse_mla` 支持 `kpool` 参数时生效；旧版 `ixformer` 自动回退至 `expand=True`。设为 `0` 并重启可强制回退 `expand=True`。 |
+| `VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS` | `1` | 仅在纯 PD `kv_producer`（`is_kv_producer=True` 且 `is_kv_consumer=False`）、配置了静态声明支持批次远端解码标记的 connector（`IluNixlPushConnector` / `IluNixlConnector` / `IluNixlPullConnector` 或包含它们的 `MultiConnector`），且调度器通过 `kv_connector_metadata` 确认本步全部在途请求均为 `do_remote_decode=True` 且截断后有效 `max_tokens <= 1`（`dp_size > 1` 时跨 DP rank 一致确认）时生效：保留 Step-0 MTP `_run_model` 写满 MTP KV Cache，跳过无用的草稿 LM-head 采样及 `1..K-1` 步自回归解码。未接入该能力的 connector 保留原有全步融合图且 DP 零新增集合通信；遇到纯本地请求、混合批次、有效 `max_tokens > 1` 或上限不明确的远端请求，均自动走原完整草稿采样与多步解码路径（包含 `draft_logits` 写入）。设为 `0` 并重启可完全关闭。 |
+
+### PD 传输约束与部署参考
+
+- **PD 传输约束**：多物理页压缩 KV（如 GLM-5.3-Flash `i4g32`/`i8g64` 混合页）的 PD 传输请使用 `IluNixlPushConnector`（同步注册并传输 payload 与 FP16 scale 平面）；不支持多物理页 scale 的非打包 `IluNixlConnector` / `IluNixlPullConnector` 普通 Pull 注册路径会在初始化阶段显式报 `NotImplementedError`。
+- **配套依赖**：`Dockerfile` 已将 `IXFORMER_COMMIT` 更新至 `70d6cfc839e07de6973f7e4650138e7dab6aa82e`（合入原生 `kpool=4` 压缩 MLA 与 64-CTA wave-cost split-K，保持 `ixinfer` / `ixmm` gitlink 不变）。
+- **可执行部署配置**：2P1D Mooncake + `IluNixlPushConnector` 部署脚本与说明见 llm-modelzoo PR #410（分支 `perf/glm53-flash-mooncake-i4g32` -> `vllm_v0.31.0`，目录 `ivcore11/GLM-5.3-Flash/w4a8/Mooncake/deploy`），适用配置为 2×`PP8TP1` Prefill + `TP2DP8EP16` Decode、BI-V150S 32 GiB、`VLLM_ILU_COMPRESSED_KV_FORMAT=i4g32`、`--mamba-ssm-cache-dtype bfloat16`、`MTP=5`。

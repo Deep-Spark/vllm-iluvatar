@@ -46,6 +46,8 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _is_only_decode,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    DECODE_INDEX_MAX_TOKENS,
+    PACKED_INT8_DECODE_MAX_TOKENS,
     expand_packed_routed_rows,
 )
 from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.base import (
@@ -1208,18 +1210,21 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
         layout = torch.empty(
             (layer.local_num_experts, 2), dtype=torch.int32, device=x.device
         )
-        src, _, weights, offsets, _, total = (
-            ixfops.moe_compute_token_index_ep_packed_for_decode(
-                topk_ids=topk_ids,
-                num_experts=layer.global_num_experts,
-                start_expert_id=start,
-                end_expert_id=end,
-                topk_weights=topk_weights,
-                dst_to_src=sorted_ids,
-                graph_safe=True,
-                group_layout=layout,
-                packed_to_expert_row=inverse,
-            )
+        index_op = (
+            ixfops.moe_compute_token_index_ep_packed_for_decode
+            if x.shape[0] <= DECODE_INDEX_MAX_TOKENS
+            else ixfops.moe_compute_token_index_ep_packed
+        )
+        src, _, weights, offsets, _, total = index_op(
+            topk_ids=topk_ids,
+            num_experts=layer.global_num_experts,
+            start_expert_id=start,
+            end_expert_id=end,
+            topk_weights=topk_weights,
+            dst_to_src=sorted_ids,
+            graph_safe=True,
+            group_layout=layout,
+            packed_to_expert_row=inverse,
         )
         if packed_hidden_size is not None:
             act, scales = expand_packed_routed_rows(
@@ -1317,7 +1322,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
             if (
                 run_decode
                 and getattr(layer, "_use_ixmm_decode", False)
-                and 0 < x.shape[0] <= 512
+                and 0 < x.shape[0] <= PACKED_INT8_DECODE_MAX_TOKENS
             ):
                 return self._apply_ep_packed_ixmm(
                     layer,

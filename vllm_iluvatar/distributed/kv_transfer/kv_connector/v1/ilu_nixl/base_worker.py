@@ -303,7 +303,9 @@ class IluNixlWorkerMixin(
         wire_staging = getattr(self, "fp8_wire_staging_enabled", False)
         # Wire staging exposes FP8 DS MLA pages to D; omit P-only compressed
         # / split-indexer factors so the hash matches D's native fp8 layout.
-        extra = {} if wire_staging else format_factors()
+        extra = (
+            {} if wire_staging else format_factors(getattr(self, "vllm_config", None))
+        )
         backend = (
             _SEMANTIC_COMPAT_BACKEND
             if not extra

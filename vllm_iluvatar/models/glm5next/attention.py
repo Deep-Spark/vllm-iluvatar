@@ -167,6 +167,13 @@ def glm5next_uses_compact_pool_indices(vllm_config: VllmConfig, kpool: int) -> b
         return False
     if kpool == 4 and glm5next_fp8_attn_enabled_for_config(vllm_config):
         return True
+    if kpool == 4:
+        from vllm_iluvatar.models.glm5next.compressed_kv import (
+            glm5next_compressed_mla_enabled_for_config,
+        )
+
+        if glm5next_compressed_mla_enabled_for_config(vllm_config):
+            return True
     if not (
         kpool == 4
         and vllm_config.cache_config.cache_dtype in ("auto", "bfloat16")
@@ -664,6 +671,20 @@ def _make_glm5next_indexer_classes():
         def get_builder_cls():
             return IluGlm5NextIndexerMetadataBuilder
 
+        @staticmethod
+        def get_supported_kernel_block_sizes(kv_cache_spec=None):
+            from vllm_iluvatar.models.glm5next.compressed_kv import (
+                glm5next_main_kv_format,
+            )
+
+            if glm5next_main_kv_format() is not None:
+                # Allow Group 0 negotiation with compressed MLA kernel page sizes
+                # (i8g64=128, i4g32=256) in addition to the default 64-token page.
+                return [64, 128, 256]
+            return IluDeepseekV32IndexerBackend.get_supported_kernel_block_sizes(
+                kv_cache_spec
+            )
+
     return IluGlm5NextIndexerMetadataBuilder, IluGlm5NextIndexerBackend
 
 
@@ -1158,6 +1179,22 @@ class IluGlm5NextMLAAttention(nn.Module):
         if self.fp8_attn:
             assert topk_indices_buffer is not None
             install_glm5next_fp8_mla(self.mla_attn.mla_attn, vllm_config)
+        else:
+            from vllm_iluvatar.models.glm5next.compressed_kv import (
+                glm5next_compressed_mla_enabled_for_config,
+                glm5next_main_kv_format,
+                install_glm5next_compressed_mla,
+            )
+
+            if self.is_v32 and glm5next_compressed_mla_enabled_for_config(
+                vllm_config, strict=True
+            ):
+                fmt = glm5next_main_kv_format()
+                assert fmt is not None
+                assert topk_indices_buffer is not None
+                install_glm5next_compressed_mla(
+                    self.mla_attn.mla_attn, vllm_config, fmt
+                )
 
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor

@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 from vllm import envs as vllm_envs
 from vllm.distributed import get_ep_group, get_tp_group
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     FusedTopKBiasRouter,
@@ -31,6 +32,7 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     GroupedTopKRouter,
 )
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 
 from vllm_iluvatar import envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore11
@@ -223,6 +225,7 @@ def _load_ixmm_ops() -> SimpleNamespace:
     import ixmm
     from ixmm import comm as ixmm_comm
     from ixmm.comm import dispatch_low_latency_v2 as dispatch_mod
+    from ixmm.comm import groupgemm_combine_token as _gct
     from ixmm.comm.dispatch_low_latency_v2 import (
         dispatch_low_latency_v2_init,
         dispatch_low_latency_v2_recv_a8i,
@@ -251,8 +254,19 @@ def _load_ixmm_ops() -> SimpleNamespace:
         router_gate_topk = None
         router_gate_topk_workspace_size = None
 
+    combine_v2 = getattr(_gct, "groupgemm_combine_token_v2_w4i_a8i_bf16", None)
+    combine_v2_ws = getattr(_gct, "groupgemm_combine_token_v2_workspace_size", None)
+    combine_v2_doc = getattr(combine_v2, "__doc__", "") or ""
+    combine_v2_supports_epilogue = (
+        (_supports_keyword(combine_v2, "shared_x") or "shared_x" in combine_v2_doc)
+        if combine_v2 is not None
+        else False
+    )
+    dispatch_mod_doc = getattr(dispatch_mod, "__doc__", "") or ""
+    compact_recv_slots = "min(E, topk)" in dispatch_mod_doc
     return SimpleNamespace(
         cuda_arch=getattr(ixmm, "__cuda_arch__", ""),
+        compact_recv_slots=compact_recv_slots,
         uid_size=uid_size,
         shmem_get_uid=ixmm_comm.shmem_get_uid,
         shmem_init=ixmm_comm.shmem_init,
@@ -273,6 +287,15 @@ def _load_ixmm_ops() -> SimpleNamespace:
         combine=groupgemm_combine_token_w4i_a8i_bf16,
         combine_supports_shared_x=_supports_keyword(
             groupgemm_combine_token_w4i_a8i_bf16, "shared_x"
+        ),
+        combine_v2_workspace_size=combine_v2_ws,
+        combine_v2=combine_v2,
+        combine_v2_supports_epilogue=combine_v2_supports_epilogue,
+        # Both split and fused dispatch v2 return rows in Combine v2
+        # order. Older bindings without this contract stay on Combine v1.
+        ordered_routes=(
+            "ascending source PE" in dispatch_mod_doc
+            and "token * topk + pick" in dispatch_mod_doc
         ),
         swiglu_quant=ixmm_swiglu_quant,
         router_gate_topk=router_gate_topk,
@@ -641,6 +664,35 @@ class IxmmLLRuntime:
         self.router_weights: torch.Tensor | None = None
         self.router_ids: torch.Tensor | None = None
         self.router_max_tokens = 0
+        self.use_combine_v2 = bool(
+            envs.VLLM_ILU_IXMM_COMBINE_V2
+            and getattr(self.ops, "combine_v2", None) is not None
+            and getattr(self.ops, "combine_v2_workspace_size", None) is not None
+            and getattr(self.ops, "ordered_routes", False)
+            and spec.ep_size in (1, 2, 4, 8, 16)
+            and spec.local_experts <= 64
+        )
+        self.recv_slot_count = (
+            min(spec.local_experts, spec.top_k)
+            if getattr(self.ops, "compact_recv_slots", False)
+            else spec.local_experts
+        )
+        self.shared_combine_v2_bytes = 0
+        self.shared_combine_v2_workspace: torch.Tensor | None = None
+        if self.use_combine_v2:
+            max_cap = max(valid_caps)
+            self.shared_combine_v2_bytes = int(
+                self.ops.combine_v2_workspace_size(
+                    self.recv_slot_count * spec.ep_size * max_cap,
+                    spec.hidden_size,
+                    spec.local_experts,
+                    spec.ep_size,
+                    max_cap,
+                    spec.top_k,
+                )
+            )
+            if self.shared_combine_v2_bytes <= 0:
+                raise ValueError("IXMM returned an empty Combine V2 workspace")
         self.sizes: dict[int, tuple[int, int]] = {}
         for tokens in valid_caps:
             dispatch_bytes = int(
@@ -652,15 +704,18 @@ class IxmmLLRuntime:
                     spec.top_k,
                 )
             )
-            combine_bytes = int(
-                self.ops.combine_workspace_size(
-                    spec.local_experts * spec.ep_size * tokens,
-                    spec.hidden_size,
-                    tokens,
-                    spec.top_k,
+            if self.use_combine_v2:
+                combine_bytes = 0
+            else:
+                combine_bytes = int(
+                    self.ops.combine_workspace_size(
+                        self.recv_slot_count * spec.ep_size * tokens,
+                        spec.hidden_size,
+                        tokens,
+                        spec.top_k,
+                    )
                 )
-            )
-            if dispatch_bytes <= 0 or combine_bytes <= 0:
+            if dispatch_bytes <= 0 or (not self.use_combine_v2 and combine_bytes <= 0):
                 raise ValueError("IXMM returned an empty communication workspace")
             self.sizes[tokens] = (dispatch_bytes, combine_bytes)
         self.buffers: dict[int, IxmmLLShapeBuffers] = {}
@@ -672,6 +727,7 @@ class IxmmLLRuntime:
         self.tp_workspace = None
         self.tp_out = None
         self.tp_team = None
+        self.shared_combine_v2_workspace = None
         self.router_workspace = None
         self.router_weights = None
         self.router_ids = None
@@ -679,12 +735,19 @@ class IxmmLLRuntime:
 
     @property
     def has_fused_tp1_shared(self) -> bool:
+        combine_epilogue = (
+            bool(getattr(self.ops, "combine_v2_supports_epilogue", False))
+            if self.use_combine_v2
+            else bool(getattr(self.ops, "combine_supports_shared_x", False))
+        )
         return (
             self.tp_size == 1
+            and bool(envs.VLLM_ILU_IXMM_LL_FUSED_DISPATCH_SHARED_FC1)
+            and bool(envs.VLLM_ILU_IXMM_LL_FUSED_RECV_SHARED_FC2)
             and getattr(self.ops, "fused_dispatch_send_fc1", None) is not None
             and getattr(self.ops, "fused_dispatch_recv_fc2", None) is not None
             and getattr(self.ops, "swiglu_quant", None) is not None
-            and bool(getattr(self.ops, "combine_supports_shared_x", False))
+            and combine_epilogue
         )
 
     @staticmethod
@@ -756,7 +819,7 @@ class IxmmLLRuntime:
         max_tokens = max(self.sizes)
         # Decode graphs run serially on this group. Scratch can overlap across
         # token buckets; dispatch/combine signal words stay private per bucket.
-        max_rows = spec.local_experts * spec.ep_size * max_tokens
+        max_rows = self.recv_slot_count * spec.ep_size * max_tokens
         fc1 = torch.empty(
             (max_rows, 2 * spec.intermediate_size),
             dtype=torch.bfloat16,
@@ -854,7 +917,7 @@ class IxmmLLRuntime:
 
         buckets: dict[int, _BucketLocalScratch] = {}
         for tokens in self.sizes:
-            rows = spec.local_experts * spec.ep_size * tokens
+            rows = self.recv_slot_count * spec.ep_size * tokens
             natural = torch.zeros(
                 (spec.local_experts, 3), dtype=torch.int32, device=dev
             )
@@ -988,6 +1051,57 @@ class IxmmLLRuntime:
         self.router_weights = local_ws.router_weights
         self.router_ids = local_ws.router_ids
         self.router_max_tokens = local_ws.router_max_tokens
+        if self.use_combine_v2 and self.shared_combine_v2_bytes > 0:
+            v2_alloc = self.shared_combine_v2_bytes + 8192
+            v2_addr, v2_storage = self._cache.alloc_symmetric_bytes(
+                group, v2_alloc, dev
+            )
+
+            def init_combine_v2():
+                offset = (-v2_addr) % 4096
+                ws = v2_storage[offset : offset + self.shared_combine_v2_bytes].view(
+                    torch.int8
+                )
+                ws.zero_()
+                if is_cuda:
+                    torch.cuda.current_stream(dev).synchronize()
+                self.shared_combine_v2_workspace = ws
+
+            _group_stage(
+                group, "combine v2 shared workspace", init_combine_v2, local=True
+            )
+            dist.barrier(group=group.cpu_group)
+            max_cap = max(self.sizes)
+            max_scratch = local_ws.buckets[max_cap]
+
+            def warmup_v2():
+                self.ops.combine_v2(
+                    max_scratch.act,
+                    max_scratch.act_scale,
+                    local_ws.warmup_w2,
+                    local_ws.warmup_w2_scale,
+                    max_scratch.hot,
+                    max_scratch.routes,
+                    max_scratch.empty_ids,
+                    max_scratch.empty_weights,
+                    max_scratch.out,
+                    self.shared_combine_v2_workspace,
+                )
+
+            _group_stage(group, "combine v2 warmup launch", warmup_v2)
+            if is_cuda:
+                _group_stage(
+                    group,
+                    "combine v2 warmup completion",
+                    lambda: torch.cuda.current_stream(dev).synchronize(),
+                )
+            if int(group.rank_in_group) == 0:
+                logger.info(
+                    "IXMM LL decode: Combine V2 active "
+                    "(shared_ws=%.2f MB, schedule=%s)",
+                    self.shared_combine_v2_bytes / (1024.0 * 1024.0),
+                    os.environ.get("IXMM_COMBINE_TOKEN_V2_SCHEDULE", "auto"),
+                )
         for tokens in self.sizes:
             self._initialize_bucket(tokens, dev, is_cuda, group, local_ws)
 
@@ -1084,11 +1198,15 @@ class IxmmLLRuntime:
 
         def make_buffers():
             offset = (-addr) % 4096
-            combine_offset = offset + ((dispatch_size + 4095) // 4096) * 4096
             dispatch = storage[offset : offset + dispatch_size].view(torch.int8)
-            combine = storage[combine_offset : combine_offset + combine_size].view(
-                torch.int8
-            )
+            if self.use_combine_v2:
+                assert self.shared_combine_v2_workspace is not None
+                combine = self.shared_combine_v2_workspace
+            else:
+                combine_offset = offset + ((dispatch_size + 4095) // 4096) * 4096
+                combine = storage[combine_offset : combine_offset + combine_size].view(
+                    torch.int8
+                )
             return IxmmLLShapeBuffers(
                 dispatch=dispatch,
                 combine=combine,
@@ -1115,36 +1233,48 @@ class IxmmLLRuntime:
             group, "dispatch_init", lambda: self.ops.dispatch_init(buf.dispatch)
         )
 
-        # Pre-warm Combine V1 outside CUDA Graph capture so its one-time
-        # wire cudaMemsetAsync and initial generation advance never enter a
-        # captured graph.
-        def warmup():
-            self.ops.combine(
-                buf.act,
-                buf.act_scale,
-                local_ws.warmup_w2,
-                local_ws.warmup_w2_scale,
-                buf.hot,
-                buf.routes,
-                scratch.empty_ids,
-                scratch.empty_weights,
-                buf.out,
-                buf.combine,
-            )
+        if not self.use_combine_v2:
+            # Pre-warm Combine V1 outside CUDA Graph capture so its one-time
+            # wire cudaMemsetAsync and initial generation advance never enter a
+            # captured graph.
+            def warmup():
+                self.ops.combine(
+                    buf.act,
+                    buf.act_scale,
+                    local_ws.warmup_w2,
+                    local_ws.warmup_w2_scale,
+                    buf.hot,
+                    buf.routes,
+                    scratch.empty_ids,
+                    scratch.empty_weights,
+                    buf.out,
+                    buf.combine,
+                )
 
-        _group_stage(group, "combine warmup launch", warmup)
-        if is_cuda:
-            # Every PE submitted the kernel before any PE waits on its barrier.
-            _group_stage(
-                group,
-                "combine warmup completion",
-                lambda: torch.cuda.current_stream(dev).synchronize(),
-            )
+            _group_stage(group, "combine warmup launch", warmup)
+            if is_cuda:
+                # Every PE submitted the kernel before any PE waits on its barrier.
+                _group_stage(
+                    group,
+                    "combine warmup completion",
+                    lambda: torch.cuda.current_stream(dev).synchronize(),
+                )
         self.buffers[tokens] = buf
 
-    def dispatch_send(self, x: torch.Tensor, ids: torch.Tensor) -> IxmmLLShapeBuffers:
+    def dispatch_send(
+        self,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        quant_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> IxmmLLShapeBuffers:
         buf = self.buffers[x.shape[0]]
-        self.ops.dispatch_send(x, buf.scale, ids, buf.dispatch, self.spec.local_experts)
+        if quant_input is not None:
+            q, scale = quant_input
+            self.ops.dispatch_send(q, scale, ids, buf.dispatch, self.spec.local_experts)
+        else:
+            self.ops.dispatch_send(
+                x, buf.scale, ids, buf.dispatch, self.spec.local_experts
+            )
         return buf
 
     def dispatch_recv(self, buf: IxmmLLShapeBuffers) -> None:
@@ -1209,6 +1339,21 @@ def _tail_pad_guard_error() -> str | None:
     return malloc_tail_pad_guard_error()
 
 
+def _model_ixmm_ll_decode_policy(model: Any) -> tuple[bool, bool]:
+    """Return ``(enabled, has_model_hook)`` for ``model``.
+
+    Models that declare ``use_ixmm_ll_decode`` (e.g. GLM-5.2/5.3) own their
+    enablement independently; other models read ``VLLM_ILU_V41_IXMM_LL_DECODE``
+    so a stray GLM switch cannot override an explicit V4.1 opt-out.
+    """
+    hook = getattr(type(model), "use_ixmm_ll_decode", None)
+    if hook is None:
+        hook = getattr(model, "use_ixmm_ll_decode", None)
+    if callable(hook):
+        return bool(hook()), True
+    return bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE), False
+
+
 def prepare_runtime(
     device: torch.device | str,
     group: Any,
@@ -1218,13 +1363,17 @@ def prepare_runtime(
     *,
     layer_error: str | None = None,
     sample_w2: SampleW2Arg = None,
+    enabled: bool | None = None,
 ) -> IxmmLLRuntime | None:
     """Collectively validate and initialize an ``IxmmLLRuntime`` on ``group``."""
     cache = _group_cache(group)
     if cache.group_enabled is False:
         return None
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    if enabled is None:
+        enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    else:
+        enabled = bool(enabled)
     if not enabled and (group.cpu_group is None or not dist.is_initialized()):
         return None
 
@@ -1266,6 +1415,9 @@ def prepare_runtime(
                 cached.sizes,
                 tp_size,
                 cached.tp_workspace_bytes,
+                cached.shared_combine_v2_bytes,
+                cached.recv_slot_count,
+                bool(envs.VLLM_ILU_IXMM_LL_EAGER),
             )
         except Exception as exc:  # noqa: BLE001
             reason = _format_exception(exc)
@@ -1283,6 +1435,9 @@ def prepare_runtime(
                 candidate.sizes,
                 tp_size,
                 candidate.tp_workspace_bytes,
+                candidate.shared_combine_v2_bytes,
+                candidate.recv_slot_count,
+                bool(envs.VLLM_ILU_IXMM_LL_EAGER),
             )
         except Exception as exc:  # noqa: BLE001
             reason = _format_exception(exc)
@@ -1379,6 +1534,7 @@ def refresh_model_decode_scales(model: torch.nn.Module) -> None:
         invalidate_v4_weight,
         is_v4_weight_stale,
         pack_w13_v4_inplace,
+        unswizzle_w4a8_4d,
         update_v4_weight_scale,
     )
 
@@ -1394,6 +1550,14 @@ def refresh_model_decode_scales(model: torch.nn.Module) -> None:
                     torch.mul(source, multiplier, out=target)
                 elif source.data_ptr() != target.data_ptr():
                     target.copy_(source)
+            layer_w2 = getattr(layer, "w2_weight", None)
+            if (
+                layer_w2 is not None
+                and state.weights.w2_weight.data_ptr() != layer_w2.data_ptr()
+                and layer_w2.ndim == 4
+                and state.weights.w2_weight.ndim == 3
+            ):
+                state.weights.w2_weight.copy_(unswizzle_w4a8_4d(layer_w2))
             if state.v4_packed:
                 w13 = state.weights.w13_weight
                 if is_v4_weight_stale(w13):
@@ -1435,6 +1599,8 @@ def maybe_prepare_layer(
     weights: MoEWeights,
     ep_group: Any | None = None,
     tp_group: Any | None = None,
+    *,
+    enabled: bool | None = None,
 ) -> IxmmLLLayerState | None:
     """Bind finalized W4A8 NN weights to an ``IxmmLLRuntime`` when enabled."""
     capacities = getattr(layer, _CAPACITIES_ATTR, None)
@@ -1446,7 +1612,10 @@ def maybe_prepare_layer(
     if cache.group_enabled is False:
         return None
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    if enabled is None:
+        enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    else:
+        enabled = bool(enabled)
     if not enabled and (active_ep.cpu_group is None or not dist.is_initialized()):
         return None
 
@@ -1478,6 +1647,7 @@ def maybe_prepare_layer(
         active_tp,
         layer_error=error,
         sample_w2=_sample_w2 if enabled and error is None else None,
+        enabled=enabled,
     )
     if runtime is None or ixmm_weights is None:
         return None
@@ -1791,8 +1961,10 @@ def run_routed_experts(
     shared_x: torch.Tensor | None = None,
     router_scale: float = 1.0,
     shared_scale: float = 1.0,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Delegate FC1 + SwiGLU quant to W4A8 compute; run fused FC2 + combine."""
+    use_v2 = bool(getattr(state.runtime, "use_combine_v2", False))
     act, act_scale = state.compute.run_ixmm_fc1_act_quant(
         buf.recv,
         buf.recv_scale,
@@ -1802,12 +1974,23 @@ def run_routed_experts(
         act_out=buf.act,
         act_scale_out=buf.act_scale,
     )
+    ops = state.runtime.ops
+    combine_fn = ops.combine_v2 if use_v2 else ops.combine
+    supports_epilogue = getattr(
+        ops,
+        "combine_v2_supports_epilogue" if use_v2 else "combine_supports_shared_x",
+        False,
+    )
+    out_buf = buf.out if out is None else out
     extra: dict[str, Any] = {}
-    if shared_x is not None:
-        extra["shared_x"] = shared_x
+    if supports_epilogue and (
+        shared_x is not None or router_scale != 1.0 or shared_scale != 1.0
+    ):
+        if shared_x is not None:
+            extra["shared_x"] = shared_x
         extra["router_scale"] = float(router_scale)
         extra["shared_scale"] = float(shared_scale)
-    state.runtime.ops.combine(
+    combine_fn(
         act,
         act_scale,
         state.weights.w2_weight,
@@ -1816,11 +1999,11 @@ def run_routed_experts(
         buf.routes,
         ids,
         topk_weights,
-        buf.out,
+        out_buf,
         buf.combine,
         **extra,
     )
-    return buf.out
+    return out_buf
 
 
 def _all_gather_tp_shards(
@@ -1874,6 +2057,7 @@ def forward(
     tp_group: Any,
     *,
     use_fused_ag_ar: bool = True,
+    dispatch_quant_input: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Overlap shared-expert compute with IXMM transit, then combine TP outputs."""
     runtime = state.runtime
@@ -1885,21 +2069,40 @@ def forward(
         hidden = torch.nn.functional.pad(hidden, (0, 0, 0, padding))
         ids = torch.nn.functional.pad(ids, (0, 0, 0, padding), value=-1)
         weights = torch.nn.functional.pad(weights, (0, 0, 0, padding))
+        if dispatch_quant_input is not None:
+            q_in, s_in = dispatch_quant_input
+            dispatch_quant_input = (
+                torch.nn.functional.pad(q_in, (0, 0, 0, padding)),
+                torch.nn.functional.pad(s_in, (0, padding), value=1.0),
+            )
 
     tp_world = int(tp_group.world_size)
-    # TP1 exact-bucket fused path (matches ixmm bench_dp_ep.py):
-    # dynamic_int8_quant -> fused_dispatch_send_shared_fc1 -> swiglu_quant
-    # -> fused_dispatch_recv_shared_fc2 -> V4 FC1 -> swiglu_quant
-    # -> combine_v1(hot_first, shared_x=shared_out).
+    # TP1 exact-bucket fused path:
+    # [pre-quantized INT8 or dynamic_int8_quant] -> fused_dispatch_send_shared_fc1
+    # -> ixmm swiglu_quant -> fused_dispatch_recv_shared_fc2 -> V4/V1 FC1
+    # -> swiglu_quant -> combine_v2/v1(hot_first, shared_x=shared_out).
+    can_use_prequant = (
+        dispatch_quant_input is not None
+        and isinstance(shared_input, tuple)
+        and dispatch_quant_input[0].dtype == torch.int8
+        and dispatch_quant_input[0].shape == hidden.shape
+        and dispatch_quant_input[0].is_contiguous()
+        and (dispatch_quant_input[0].data_ptr() & 15) == 0
+        and dispatch_quant_input[1].dtype == torch.float32
+        and dispatch_quant_input[1].numel() == capacity
+    )
+    can_use_bf16_same = (
+        isinstance(shared_input, torch.Tensor)
+        and shared_input.data_ptr() == hidden.data_ptr()
+        and shared_input.shape == hidden.shape
+        and shared_input.stride() == hidden.stride()
+    )
     if (
         tp_chunk_sizes is None
         and tp_world == 1
         and padding == 0
         and getattr(runtime, "has_fused_tp1_shared", False)
-        and isinstance(shared_input, torch.Tensor)
-        and shared_input.data_ptr() == hidden.data_ptr()
-        and shared_input.shape == hidden.shape
-        and shared_input.stride() == hidden.stride()
+        and (can_use_prequant or can_use_bf16_same)
     ):
         shared_params = _extract_w8a8_shared_params(
             shared_layer,
@@ -1917,13 +2120,19 @@ def forward(
                 and buf.shared_layout is not None
             ):
                 w_s13, s_s13, w_s2, s_s2, shared_limit = shared_params
-                hidden_contig = (
-                    hidden if hidden.is_contiguous() else hidden.contiguous()
-                )
-                ixf_ops.dynamic_scaled_int8_quant(buf.quant_a, hidden_contig, buf.scale)
+                if can_use_prequant and dispatch_quant_input is not None:
+                    q_send, s_send = dispatch_quant_input
+                else:
+                    hidden_contig = (
+                        hidden if hidden.is_contiguous() else hidden.contiguous()
+                    )
+                    ixf_ops.dynamic_scaled_int8_quant(
+                        buf.quant_a, hidden_contig, buf.scale
+                    )
+                    q_send, s_send = buf.quant_a, buf.scale
                 runtime.ops.fused_dispatch_send_fc1(
-                    buf.quant_a,
-                    buf.scale,
+                    q_send,
+                    s_send,
                     ids,
                     w_s13,
                     s_s13,
@@ -1963,25 +2172,34 @@ def forward(
                     shared_scale=1.0,
                 )
 
-    buffers = runtime.dispatch_send(hidden, ids)
+    buffers = (
+        runtime.dispatch_send(hidden, ids, quant_input=dispatch_quant_input)
+        if dispatch_quant_input is not None
+        else runtime.dispatch_send(hidden, ids)
+    )
     shared = shared_layer(shared_input)
     runtime.dispatch_recv(buffers)
 
-    if (
-        tp_chunk_sizes is None
-        and tp_world == 1
-        and padding == 0
-        and getattr(runtime.ops, "combine_supports_shared_x", False)
-    ):
-        return run_routed_experts(
-            buffers,
-            state,
-            ids,
-            weights,
-            shared_x=shared.contiguous(),
-            router_scale=routed_scale,
-            shared_scale=1.0,
+    combine_epilogue = (
+        bool(getattr(runtime.ops, "combine_v2_supports_epilogue", False))
+        if getattr(runtime, "use_combine_v2", False)
+        else bool(getattr(runtime.ops, "combine_supports_shared_x", False))
+    )
+    if tp_chunk_sizes is None and tp_world == 1 and combine_epilogue:
+        if padding == 0:
+            return run_routed_experts(
+                buffers,
+                state,
+                ids,
+                weights,
+                shared_x=shared.contiguous(),
+                router_scale=routed_scale,
+                shared_scale=1.0,
+            )
+        routed = run_routed_experts(
+            buffers, state, ids, weights, router_scale=float(routed_scale)
         )
+        return shared + routed[: shared.shape[0]]
 
     routed = run_routed_experts(buffers, state, ids, weights)
 
@@ -2037,64 +2255,105 @@ def forward(
     return shared + routed_local
 
 
-def select_ixmm_ll_decode(owner, hidden, local_tokens):
+def select_ixmm_ll_decode(owner, hidden, local_tokens, *, scatter: bool = False):
     state = get_layer_state(owner.experts.routed_experts)
     if (
         state is None
         or getattr(owner.experts, "shared_experts", None) is None
         or hidden.dtype != torch.bfloat16
-        or not torch.cuda.is_current_stream_capturing()
         or not owner._is_all_ranks_decode_only()
     ):
         return None
-    capacity = state.runtime.capacity_for(local_tokens)
+    capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
+        capacity = state.runtime.capacity_for(local_tokens)
+    else:
+        if not envs.VLLM_ILU_IXMM_LL_EAGER or should_skip_dp_coordination():
+            return None
+        # Eager fallback can retain unequal DP lengths. All PEs must select
+        # the same symmetric workspace or all fall back, even on overflow.
+        runtime = state.runtime
+        counts = getattr(
+            get_forward_context().dp_metadata, "num_tokens_across_dp_cpu", None
+        )
+        if (
+            counts is None
+            or counts.device.type != "cpu"
+            or counts.ndim != 1
+            or counts.numel() * runtime.tp_size != runtime.spec.ep_size
+        ):
+            return None
+        lengths = counts.tolist()
+        if not lengths or min(lengths) <= 0:
+            return None
+        shards = runtime.tp_size if scatter else 1
+        capacity = runtime.capacity_for((max(lengths) + shards - 1) // shards)
     if capacity is None:
         return None
     if capacity not in state.runtime.logged_capture_sizes:
         state.runtime.logged_capture_sizes.add(capacity)
         if get_ep_group().rank_in_group == 0:
             logger.info(
-                "Selected IXMM LL decode for graph capture (local capacity=%d)",
+                "Selected IXMM LL decode for %s (local capacity=%d, combine_v2=%s, fused_tp1=%s)",
+                "graph capture" if capturing else "eager decode",
                 capacity,
+                getattr(state.runtime, "use_combine_v2", False),
+                getattr(state.runtime, "has_fused_tp1_shared", False),
             )
     return state, capacity
 
 
-def prepare_model_decode(model, ep_group, tp_group):
+def prepare_model_decode(
+    model,
+    ep_group,
+    tp_group,
+    *,
+    extra_models=(),
+    enabled: bool | None = None,
+):
     """Agree the target layer list before any rank enters per-layer collectives."""
     from .ilu_fused_moe_ep import IluFusedMoEEP
 
     layers = {}
-    for name, owner in model.named_modules():
-        if not isinstance(owner, IluFusedMoEEP):
+    for idx, mod in enumerate((model, *extra_models)):
+        if mod is None:
             continue
-        runner = getattr(owner, "experts", None)
-        routed = getattr(runner, "routed_experts", None)
-        if not getattr(routed, _CAPACITIES_ATTR, ()):
-            continue
-        if getattr(runner, "shared_experts", None) is None:
-            continue
-        if runner.moe_config.in_dtype != torch.bfloat16:
-            continue
-        method = getattr(runner._quant_method, "old_quant_method", runner._quant_method)
-        compute = getattr(method, "_compute", None)
-        weights = getattr(method, "_runtime_weights", None)
-        if compute is not None and weights is not None:
-            layers[name] = (routed, compute, weights)
+        key_prefix = "" if idx == 0 else f"extra{idx}."
+        for name, owner in mod.named_modules():
+            if not isinstance(owner, IluFusedMoEEP):
+                continue
+            runner = getattr(owner, "experts", None)
+            routed = getattr(runner, "routed_experts", None)
+            if not getattr(routed, _CAPACITIES_ATTR, ()):
+                continue
+            if getattr(runner, "shared_experts", None) is None:
+                continue
+            if runner.moe_config.in_dtype != torch.bfloat16:
+                continue
+            method = getattr(
+                runner._quant_method, "old_quant_method", runner._quant_method
+            )
+            compute = getattr(method, "_compute", None)
+            weights = getattr(method, "_runtime_weights", None)
+            if compute is not None and weights is not None:
+                layers[f"{key_prefix}{name}"] = (routed, compute, weights)
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    if enabled is None:
+        model_enabled, pass_enabled = _model_ixmm_ll_decode_policy(model)
+    else:
+        model_enabled, pass_enabled = bool(enabled), True
     extra_vote_fn = getattr(model, "_ilu_decode_prepare_vote", None)
     if callable(extra_vote_fn):
-        vote: tuple = (enabled, tuple(sorted(layers)), extra_vote_fn())
+        vote: tuple = (model_enabled, tuple(sorted(layers)), extra_vote_fn())
     else:
-        vote = (enabled, tuple(sorted(layers)))
+        vote = (model_enabled, tuple(sorted(layers)))
     votes = [None] * int(ep_group.world_size)
     dist.all_gather_object(votes, vote, group=ep_group.cpu_group)
     if callable(extra_vote_fn):
         model._ilu_decode_prepare_votes = [
             v[2] if isinstance(v, tuple) and len(v) >= 3 else None for v in votes
         ]
-    if any(v[:2] != vote[:2] for v in votes) or not enabled or not layers:
+    if any(v[:2] != vote[:2] for v in votes) or not model_enabled or not layers:
         if any(v[0] for v in votes) and int(ep_group.rank_in_group) == 0:
             logger.warning(
                 "IXMM LL decode layer plan unavailable or inconsistent; "
@@ -2103,4 +2362,12 @@ def prepare_model_decode(model, ep_group, tp_group):
             )
         return
     for name in vote[1]:
-        maybe_prepare_layer(*layers[name], ep_group=ep_group, tp_group=tp_group)
+        if pass_enabled:
+            maybe_prepare_layer(
+                *layers[name],
+                ep_group=ep_group,
+                tp_group=tp_group,
+                enabled=model_enabled,
+            )
+        else:
+            maybe_prepare_layer(*layers[name], ep_group=ep_group, tp_group=tp_group)

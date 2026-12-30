@@ -848,6 +848,75 @@ loader 按 128 的倍数拼接。GLM-5.2 的 `q_lora_rank=2048`、`intermediate_
 所以 `row // 128` 的 scale 映射成立；不满足时 FP8 的
 `BlockQuantScaleParameter` 会先一步报错。
 
+#### 8.6.5 GLM FP8 的可选 W4A8 加载配置
+
+在 ivcore30 上加载 GLM-5.3 官方 FP8 权重时，将以下片段合入现有
+`--additional-config`，保留原有 MoE 和 KV 规则。
+
+```json
+{"ilu_compute":{"linear":{"fp8_backend":"w8a8_int8"}}}
+```
+
+只有 `IluFp8LinearMethod` 的 INT8 后处理会读取 Dense W4A8 投影名单。
+如果沿用 8.6.2 的 `ilu_quant` 配置，须从转换为
+`IluFp8ToW8A8Int8OnlineLinearMethod` 的规则中排除这些 Linear，否则仍执行 W8A8。
+名单按完整模块名后缀匹配，`proj` 不会匹配 `o_proj`。带 `bmm_geom` 的
+`kv_b_proj` 由 MLA 直接读取，即使列入名单也保留原吸收布局。
+其他未选中或尺寸不满足的层沿用原后端。
+
+以 ModelZoo 的 `ivcore30/GLM-5.3/pd_2p1d_agentx/start_decode.sh` 为例，
+`GLM53_D_*` 是部署脚本变量，插件不直接读取。复现 W4A8 组合时在 D 端
+原有环境设置之后、启动 worker 之前显式导出以下变量，并保证各 rank 一致。
+
+```bash
+export VLLM_ILU_GLM_DSA_PERF=1
+export VLLM_ILU_GLM_DENSE_W4A8_TARGETS=o_proj,q_b_proj
+export VLLM_ILU_GLM_DENSE_W4A8_GROUP_SIZE=0
+export VLLM_ILU_GLM_DENSE_W4A8_PANEL4D=1
+export VLLM_ILU_MOE_W4A8_PANEL4D=1
+export VLLM_ILU_MOE_W4A8_PANEL4D_INPLACE=1
+export VLLM_ILU_MOE_W4A8_PANEL4D_W13_ONLY=1
+export VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD=0
+export VLLM_ILU_GLM_TARGET_W4A8_LM_HEAD=1
+export VLLM_ILU_GLM_TARGET_W4A8_LM_HEAD_GROUP_SIZE=128
+export VLLM_ILU_GLM_MTP_W4A8_LM_HEAD=1
+export VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE=128
+export VLLM_ILU_SUPPRESS_W4A8_QUANT_LOG=0
+```
+
+加载日志中应同时出现 `Dense W4A8: converted`（核对投影名、`gs=0` 和
+`panel4d=True`）、`GLM Target selected W4A8HeadProxy` 和
+`GLM Draft selected W4A8 head`。核对支持面板布局的 MoE 层时，W13 应为四维，
+W2 应为三维。仅导出变量不能确认算子已命中。启用 IXMM LL Decode 时，
+还需核对 `Selected IXMM LL decode` 中的 `combine_v2` 和 `fused_tp1`。
+旧版镜像的组合性能不代表当前配置下的单项收益。
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `VLLM_ILU_GLM_DSA_PERF` | 0 | GLM 专属优化总开关，关闭时忽略下列 GLM 专属选项。通用 MoE 开关独立生效 |
+| `VLLM_ILU_GLM_DENSE_W4A8_TARGETS` | 空 | 逗号分隔的投影名，留空关闭 |
+| `VLLM_ILU_GLM_DENSE_W4A8_GROUP_SIZE` | 128 | 0 为逐通道，其余候选为 128、256、320、512，需要整除 K |
+| `VLLM_ILU_GLM_DENSE_W4A8_PANEL4D` | 1 | 仅为选中且满足面板布局条件的投影启用 |
+| `VLLM_ILU_GLM_TARGET_W4A8_LM_HEAD` | 0 | 启用后优先于 Target W8A8，保留原始词表权重；不可与 `VLLM_ILU_DP_VOCAB_GROUP_SIZE > 0` 同时启用 |
+| `VLLM_ILU_GLM_TARGET_W4A8_LM_HEAD_GROUP_SIZE` | 128 | 分组候选与 Dense 相同，非法组宽在加载时拒绝 |
+| `VLLM_ILU_MOE_W4A8_PANEL4D` | 0 | 对支持的 ivcore30 MoE NN 权重启用面板布局 |
+| `VLLM_ILU_MOE_W4A8_PANEL4D_INPLACE` | 0 | 逐专家转换以控制加载峰值，需要启用 MoE 面板布局 |
+| `VLLM_ILU_MOE_W4A8_PANEL4D_W13_ONLY` | 0 | 只转换 W13，保留融合 FC2 使用的 W2 三维布局 |
+| `VLLM_ILU_SUPPRESS_W4A8_QUANT_LOG` | 1 | 隐藏 Dense、Target、MTP 词表的转换成功信息及 IXMM 打包路由提示。设为 0 恢复上述提示。保留告警和异常 |
+
+Target 与 Draft 的 W4A8 词表头都要求本地 `N % 128 == 0`、`K % 64 == 0`。
+分组时还需 `K >= 256` 且组宽整除 K。词表 154880 在 TP4 和 TP8 下的
+本地行数分别为 38720 和 19360，均不满足 W4A8 要求。Draft 会根据原 FP8
+开关及本地形状回退到 FP8 或原始头。重载时保留注册的原始权重并原地刷新已选代理，
+需为原始权重和量化副本同时预留显存。
+
+切换布局前调整上述 `VLLM_ILU_*` 环境变量，重启进程、重新加载权重并重新捕图。
+原生 FP8 Indexer 的加载和执行共用同一判断，要求显式选择 FP8、
+ivcore30、128 维索引头和 64 维 RoPE。
+通信（IXMM LL Decode / 打包 INT8 分发 / RS 重叠）、FP8 Indexer 共享 logits 缓冲、
+大词表贪婪采样及 KV 回填调度的启用条件、组合限制与回退方式见
+[GLM 在 TG300 上的可选优化](../models/supported_models.md#glm-在-tg300-上的可选优化)。
+
 ## 9. 故障定位
 
 - `additional_config.ilu_quant requires ivcore30`：在 ivcore11 或无法识别架构

@@ -375,7 +375,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         scatter = tp > 1 and (VLLM_ILU_DEEPEP_USE_SCATTER or use_fused_ag_ar)
         rows = flat_hidden.shape[0]
         chunk = (rows + tp - 1) // tp if scatter else rows
-        ixmm = select_ixmm_ll_decode(self, flat_hidden, chunk)
+        ixmm = select_ixmm_ll_decode(self, flat_hidden, chunk, scatter=scatter)
         if ixmm is None:
             return super().forward_dp_ep_deep_ep(
                 hidden_states,

@@ -435,7 +435,20 @@ class IluWorker(Worker):
                     prepare_model_decode,
                 )
 
-                prepare_model_decode(model, get_ep_group(), get_tp_group())
+                # V4.1 DSpark votes independently in configure_prefix_reuse.
+                draft_model = None
+                if getattr(model, "ixmm_ll_include_draft", False) is True:
+                    speculator = getattr(self.model_runner, "speculator", None)
+                    draft_model = getattr(speculator, "model", None)
+                if draft_model is not None:
+                    prepare_model_decode(
+                        model,
+                        get_ep_group(),
+                        get_tp_group(),
+                        extra_models=(draft_model,),
+                    )
+                else:
+                    prepare_model_decode(model, get_ep_group(), get_tp_group())
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner

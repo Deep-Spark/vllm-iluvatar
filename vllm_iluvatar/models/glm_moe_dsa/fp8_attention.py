@@ -74,6 +74,7 @@ from vllm_iluvatar.models.glm_moe_dsa.attention import (
     IluGlmMoeDsaMLAAttention,
     IluGlmMoeDsaSparseMLA,
 )
+from vllm_iluvatar.models.glm_moe_dsa.perf import config as perf_config
 
 logger = init_logger(__name__)
 
@@ -365,5 +366,16 @@ class IluGlmMoeDsaFp8MLAAttention(IluGlmMoeDsaMLAAttention):
         if isinstance(
             getattr(self.kv_b_proj, "quant_method", None), IluGlmKVBProjW8A16Method
         ):
+            if perf_config.enabled() and perf_config.hy4_kv():
+                from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_glm_kv_b_w8a16 import (
+                    IluFp8ToGlmKVBProjW8A16Method,
+                )
+
+                if isinstance(
+                    self.kv_b_proj.quant_method, IluFp8ToGlmKVBProjW8A16Method
+                ):
+                    from .perf.hy4 import Hy4SparseMLA
+
+                    return Hy4SparseMLA
             return IluGlmMoeDsaSparseMLA
         return IluGlmMoeDsaFp8SparseMLA

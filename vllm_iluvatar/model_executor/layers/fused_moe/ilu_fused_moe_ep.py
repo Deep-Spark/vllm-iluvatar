@@ -669,7 +669,7 @@ class IluFusedMoEEP:
             and runner.shared_experts is not None
             and not runner.routed_experts.apply_router_weight_on_input
         ):
-            ixmm = select_ixmm_ll_decode(self, hidden_states, chunk)
+            ixmm = select_ixmm_ll_decode(self, hidden_states, chunk, scatter=scatter)
         if ixmm is None and moe_kernel is None:
             moe_kernel = self._get_forward_dp_ep_ll_moe_kernel()
             if moe_kernel is None:
@@ -1028,6 +1028,8 @@ class IluFusedMoEEP:
         tp_rank = get_tensor_model_parallel_rank()
         tp_chunk_sizes = None
         max_tp_chunk_size = None
+        shard_start = None
+        shard_end = None
         use_fused_ag_ar = enable_fused_ag_ar and VLLM_ILU_LL_FUSED_AG_AR
         if tp_size > 1 and (VLLM_ILU_DEEPEP_USE_SCATTER or use_fused_ag_ar):
             base_chunk_size = orig_num_tokens // tp_size
@@ -1059,6 +1061,20 @@ class IluFusedMoEEP:
             if ixmm is not None:
                 from .ilu_ixmm_ll_decode import forward
 
+                dispatch_quant_input = None
+                if shared_gate_up_input is not None:
+                    q_full, s_full, _ = shared_gate_up_input
+                    s_1d = s_full.reshape(-1)
+                    if shard_start is not None and shard_end is not None:
+                        q_shard = q_full[shard_start:shard_end]
+                        s_shard = s_1d[shard_start:shard_end]
+                    else:
+                        q_shard, s_shard = q_full, s_1d
+                    dispatch_quant_input = (
+                        q_shard if q_shard.is_contiguous() else q_shard.contiguous(),
+                        s_shard if s_shard.is_contiguous() else s_shard.contiguous(),
+                    )
+
                 state, capacity = ixmm
                 return forward(
                     state,
@@ -1072,6 +1088,7 @@ class IluFusedMoEEP:
                     tp_chunk_sizes,
                     get_tp_group(),
                     use_fused_ag_ar=use_fused_ag_ar,
+                    dispatch_quant_input=dispatch_quant_input,
                 )
             if (
                 getattr(self, "_ll_shared_dispatch_overlap_enabled", False)

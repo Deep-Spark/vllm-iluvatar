@@ -81,6 +81,8 @@
   `VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS` 默认 0，不额外限制捕图档位。
   生效条件和回退方式见[GLM 部署说明](docs/models/supported_models.md#glm-在-tg300-上的可选优化)。
 - DeepSeek-V4.1-Flash TG300 Push-PD `kv_consumer` 的 DSpark `flex-K` 支持范围扩展至 `(1, 2, 3, 4, 5)`（设置 `VLLM_ILU_DSV41_PD_DSPARK_FLEX_K=0` 可回退至固定 `k=5`）。
+- GLM-5.3（`glm_moe_dsa`）在 TG300 上扩展多项默认关闭的可选优化：IXMM LL Decode 扩展至 MTP Draft（需同时开启 `VLLM_ILU_GLM_DSA_PERF=1` 及 `VLLM_ILU_GLM_IXMM_LL_DECODE=1`并受 `VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS` 统一约束）与 Combine V2/Eager/融合共享专家回退开关（`VLLM_ILU_IXMM_COMBINE_V2`、`VLLM_ILU_IXMM_LL_EAGER`、`VLLM_ILU_IXMM_LL_FUSED_DISPATCH_SHARED_FC1`、`VLLM_ILU_IXMM_LL_FUSED_RECV_SHARED_FC2`），显式按 `VLLM_ILU_MOE_PACKED_INT8_DECODE=1` 隔离的 `ixmm_w4a8` 打包 INT8 路由分发，Target W8A8/W4A8 与 MTP Draft W4A8 `lm_head`（`VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD`、`VLLM_ILU_GLM_TARGET_W4A8_LM_HEAD`、`VLLM_ILU_GLM_MTP_W4A8_LM_HEAD` 及组宽开关；与 `VLLM_ILU_DP_VOCAB_GROUP_SIZE > 0` 互斥并在初始化阶段显式拒绝），HY4 FP8 `kv_b_proj`（`VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8`），模型生命周期托管的 FP8 Indexer 共享 Decode logits 缓冲（`VLLM_ILU_GLM_DSA_FP8_SHARED_LOGITS_BUF`，默认 0，开启时在 KV 预算探测前分配并随模型释放），MoE RS 共享专家重叠（`VLLM_ILU_MOE_RS_SHARED_OVERLAP`），大词表两阶段 Triton 贪婪采样（`VLLM_ILU_FAST_ARGMAX`），以及仅在 FCFS 策略与 `scheduler_reserve_full_isl=True` 下生效（支持 APC 只读前缀命中核算、自动跳过 `priority` 队列）的防饥饿 KV 回填调度开关（`VLLM_ILU_KV_BACKFILL_ENABLE` 及 `VLLM_ILU_KV_BACKFILL_{MAX_WAIT_S,MAX_SKIPS,MAX_SCAN,MAX_PROMOTE,MARGIN_FRAC}`）。详细启用条件、组合限制与回退见[GLM 部署说明](docs/models/supported_models.md#glm-在-tg300-上的可选优化)。
+- `VLLM_ILU_SUPPRESS_W4A8_QUANT_LOG` 同时控制 Dense/Target/MTP 词表 W4A8 转换提示与 IXMM W4A8 打包路由提示，默认隐藏（设为 `0` 恢复），保留运行时告警和错误。
 - DeepSeek V4.1 在 TG300 上支持异步 PP 打包传输，默认关闭。使用 V2
   eager、TP1、DP1、PP 大于 1 且关闭投机时，设置
   `VLLM_ILU_PP_SYNC_SENDRECV=0` 和 `VLLM_ILU_PP_PACKED_EXCHANGE=1`。
@@ -239,6 +241,10 @@
 - 修复 DeepSeek-V4.1 在 `DP8_SHARE_PREFILL_SCRATCH=1` 时，模型初始化读取未保存的 `vllm_config` 而失败的问题。
 - 修复 DP8 Offload Engram lookup 包装函数不接受 `uva_prefetch`，导致预取路径启动失败的问题。
 - DP8 快速 SwiGLU 钩子在 `torch.compile` 的 fullgraph 路径上不再读取张量地址，改为回退到原量化路径。Eager 路径的对齐检查保持不变。
+- GLM 专属策略由 `VLLM_ILU_GLM_DSA_PERF` 控制，默认关闭。Dense W4A8 排除 MLA 吸收投影，词表头按本地分片校验并保留重载所需的源参数。Eager LL 按全组统一档位执行或回退。
+  新增标准 `VLLM_ILU_*` 加载配置环境变量。默认隐藏 Dense 和词表 W4A8 转换成功日志，
+  可设 `VLLM_ILU_SUPPRESS_W4A8_QUANT_LOG=0` 恢复。
+  [配置与回退步骤](docs/guides/8-how-to-use-iluvatar-runtime-quant-via-additional-config.md)见第 8.6.5 节。
 - 修复 P/D 分离 Decode 路径将 Prefill 传输的 KV token 计入 `cached_tokens` 及 `vllm:prompt_tokens_cached` 的问题（`patch_pd_transfer_cached_tokens.py`）：仅在请求携带 `kv_transfer_params.do_remote_prefill=True` 时懒安装实例级统计钩子（对纯非 PD Decode 无额外整批遍历开销），使 API usage 与 `vllm:prompt_tokens_cached` 仅上报本地前缀命中，同时保留 `vllm:request_prefill_kv_computed_tokens`、普通与 Prefill 生产端（`do_remote_decode=True`）的 CPU/Mooncake offload 命中、上游 `remote_prefill_cached_tokens` 覆盖以及 `num_external_cached_tokens`/`num_computed_tokens` 统计。
 - 流式量化转换（FP8→W4A8 NN、load-time FP4、MXFP4）只在实际会走多线程
   迭代器时拒绝 `enable_multithread_load`。`auto` / `safetensors` / `pt` /

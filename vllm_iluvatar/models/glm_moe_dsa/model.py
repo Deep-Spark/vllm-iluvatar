@@ -114,6 +114,7 @@ from vllm_iluvatar.models.glm_moe_dsa.attention import (
     glm_dsa_layer_skip_topk,
     maybe_swap_fp8_indexer_weight,
 )
+from vllm_iluvatar.models.glm_moe_dsa.perf import config as perf_config
 from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
     make_hisparse_index_group_builder,
 )
@@ -315,8 +316,13 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
         # the same [num_experts, hidden_size] dimensions.
         self.gate.use_bf16_small_batch_gate = True
         if getattr(config, "topk_method", None) == "noaux_tc":
+            use_fp32_bias = is_ivcore30() and (
+                ilu_envs.VLLM_ILU_GLM_IXMM_LL_DECODE
+                or ilu_envs.VLLM_ILU_MOE_PACKED_INT8_DECODE
+            )
+            bias_dtype = torch.float32 if use_fp32_bias else None
             self.gate.e_score_correction_bias = nn.Parameter(
-                torch.empty(config.n_routed_experts)
+                torch.empty(config.n_routed_experts, dtype=bias_dtype)
             )
         else:
             self.gate.e_score_correction_bias = None
@@ -519,10 +525,16 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 and parallel_config.expert_placement_strategy == "linear"
                 and not parallel_config.use_ubatching
                 and not parallel_config.enable_eplb
-                and is_target_backbone_moe_layer(prefix, config)
                 and self.mlp.shared_experts is not None
             ):
                 ll_caps = decode_graph_token_capacities(vllm_config, self.mlp.tp_size)
+                if not is_target_backbone_moe_layer(prefix, config):
+                    if perf_config.enabled():
+                        from .perf.draft import draft_capacities
+
+                        ll_caps = draft_capacities(vllm_config, ll_caps)
+                    else:
+                        ll_caps = ()
                 max_ll_tokens = ilu_envs.VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS
                 if max_ll_tokens > 0:
                     ll_caps = tuple(c for c in ll_caps if c <= max_ll_tokens)
@@ -869,6 +881,14 @@ class IluGlmMoeDsaForCausalLM(nn.Module, SupportsPP):
     model_cls = IluGlmMoeDsaModel
     use_ixmm_ll_decode = staticmethod(_use_ixmm_ll_decode)
 
+    @property
+    def ixmm_ll_include_draft(self) -> bool:
+        if not perf_config.enabled():
+            return False
+        from .perf.draft import include_draft
+
+        return include_draft()
+
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
@@ -990,6 +1010,8 @@ def register_model() -> None:
     until the model is loaded.
     """
     from vllm import ModelRegistry
+
+    perf_config.register_scoped_envs()
 
     ModelRegistry.register_model(
         "IluGlmMoeDsaForCausalLM",

@@ -601,3 +601,178 @@ def test_install_accepts_autoregressive_mtp_subclass(harness, monkeypatch, tp_si
         runner.sample_tokens()
     assert controller.expected_projections == 4
     assert controller.heads[1] is proxy
+
+
+def test_target_only_autoregressive_all_busy_and_idle_ranks(monkeypatch):
+    """Target-only AutoRegressiveSpeculator aligns active and idle ranks."""
+
+    def original(processor, head, hidden, bias):
+        return F.linear(hidden, head.weight, bias)
+
+    monkeypatch.setattr(LogitsProcessor, "_apply_head", original)
+    weight = torch.arange(32, dtype=torch.float32).reshape(8, 4) / 16
+    head = SimpleNamespace(weight=weight)
+    processor = SimpleNamespace(head_dtype=None)
+    dp_sync = SimpleNamespace(num_reqs=2)
+
+    def make_rank():
+        projector = SimpleNamespace(
+            fp8_mtp=False, dummy=torch.zeros(1, 4), calls=[], capacity=24, capacities=[]
+        )
+
+        def project(hidden, current_weight, capacity=None):
+            cap = projector.capacity if capacity is None else capacity
+            projector.calls.append((hidden.clone(), current_weight))
+            projector.capacities.append(cap)
+            return F.linear(hidden, current_weight)
+
+        projector.project = project
+        controller = impl.DPVocabController(
+            projector,
+            head,
+            None,
+            per_request_bound=4,
+            dynamic_capacity_supported=True,
+        )
+        controller.enable_dynamic_capacity()
+        impl._enable_scoped_head_dispatch()
+
+        def head_call(hidden, bias=None):
+            return LogitsProcessor._apply_head(processor, head, hidden, bias)
+
+        sample = controller.wrap_sample(head_call)
+        propose = controller.wrap_propose(lambda hidden, **kwargs: hidden)
+        return SimpleNamespace(
+            controller=controller,
+            projector=projector,
+            sample=sample,
+            propose=propose,
+        )
+
+    # All-busy step across two ranks
+    r0, r1 = make_rank(), make_rank()
+    x0 = torch.ones(3, 4)
+    x1 = torch.ones(2, 4) * 2
+    for rank, x in ((r0, x0), (r1, x1)):
+        with rank.controller.pair(dp_sync):
+            out = rank.sample(x)
+            torch.testing.assert_close(out, F.linear(x, weight))
+            rank.propose(x, dp_sync=dp_sync, dummy_run=False)
+    assert len(r0.projector.calls) == 1
+    assert len(r1.projector.calls) == 1
+    assert r0.projector.capacities == [8]
+    assert r1.projector.capacities == [8]
+
+    # Active + idle mixed step: rank 0 active, rank 1 idle dummy_run=True
+    with r0.controller.pair(dp_sync):
+        out0 = r0.sample(x0)
+        torch.testing.assert_close(out0, F.linear(x0, weight))
+        r0.propose(x0, dp_sync=dp_sync, dummy_run=False)
+    r1.propose(x1, dp_sync=dp_sync, dummy_run=True)
+    assert len(r0.projector.calls) == 2
+    assert len(r1.projector.calls) == 2
+    assert r0.projector.capacities == [8, 8]
+    assert r1.projector.capacities == [8, 8]
+    assert not r0.controller.pending_target
+    assert not r1.controller.pending_target
+
+
+@pytest.mark.parametrize("head_kind", ["original", "w8a8", "w4a8", "outer_wrapper"])
+def test_install_dp_vocab_projection_uses_public_active_lm_head(monkeypatch, head_kind):
+    """DP vocab projection checks public active_lm_head for original/W8A8/W4A8."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+    from vllm_iluvatar.models.glm_moe_dsa.fp8_model import (
+        IluGlmMoeDsaFp8ForCausalLM,
+    )
+    from vllm_iluvatar.models.glm_moe_dsa.fp8_mtp import (
+        IluGlmMoeDsaFp8MTP,
+    )
+    from vllm_iluvatar.models.glm_moe_dsa.perf.projections import (
+        W4A8HeadProxy,
+        W8A8HeadProxy,
+    )
+
+    class _FakeProjection:
+        def __init__(self, weight, capacity, ranks, group_size, *, fp8_mtp=False):
+            self.capacity = capacity
+            self.fp8_mtp = fp8_mtp
+            self.dtype = weight.dtype
+            self.shard_rows = weight.shape[0] // group_size
+            self.dummy = torch.zeros(1, weight.shape[1], dtype=weight.dtype)
+
+        def project(self, hidden, weight, capacity=None):
+            return hidden
+
+    monkeypatch.setattr(impl, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(impl, "get_dp_group", lambda: SimpleNamespace(ranks=[0, 1]))
+    monkeypatch.setattr(impl, "DPVocabProjection", _FakeProjection)
+    monkeypatch.setattr(impl.torch.cuda, "synchronize", lambda: None)
+
+    base_head = SimpleNamespace(
+        weight=torch.zeros((8, 4), dtype=torch.bfloat16),
+        quant_method=UnquantizedEmbeddingMethod(),
+    )
+    glm_model = IluGlmMoeDsaFp8ForCausalLM.__new__(IluGlmMoeDsaFp8ForCausalLM)
+    torch.nn.Module.__init__(glm_model)
+    glm_model.lm_head = base_head
+    glm_model.logits_processor = SimpleNamespace(head_dtype=None)
+    glm_model._lm_head_proxy = None
+
+    if head_kind == "w8a8":
+        glm_model._lm_head_proxy = W8A8HeadProxy.__new__(W8A8HeadProxy)
+        assert glm_model.active_lm_head is glm_model._lm_head_proxy
+        target_model = glm_model
+    elif head_kind == "w4a8":
+        glm_model._lm_head_proxy = W4A8HeadProxy.__new__(W4A8HeadProxy)
+        assert glm_model.active_lm_head is glm_model._lm_head_proxy
+        target_model = glm_model
+    elif head_kind == "outer_wrapper":
+        target_model = SimpleNamespace(
+            language_model=glm_model,
+            active_lm_head=SimpleNamespace(weight=torch.zeros((8, 4))),
+        )
+    else:
+        assert glm_model.active_lm_head is base_head
+        target_model = glm_model
+
+    # Verify W4A8 draft proxy is never returned as an FP8 DP vocab draft head.
+    draft_mtp = IluGlmMoeDsaFp8MTP.__new__(IluGlmMoeDsaFp8MTP)
+    torch.nn.Module.__init__(draft_mtp)
+    draft_mtp.model = SimpleNamespace(
+        num_mtp_layers=1,
+        mtp_start_layer_idx=1,
+        layers={
+            "1": SimpleNamespace(_fp8_head_proxy=W4A8HeadProxy.__new__(W4A8HeadProxy))
+        },
+        logits_processor=SimpleNamespace(head_dtype=None),
+    )
+    assert draft_mtp.get_dp_vocab_fp8_head() is None
+
+    draft = MTPSpeculator.__new__(MTPSpeculator)
+    draft.num_speculative_steps = 3
+    draft.speculative_config = SimpleNamespace(enforce_eager=False)
+    draft.model = draft_mtp
+    draft.propose = lambda *args, **kwargs: None
+
+    runner = SimpleNamespace(
+        model=target_model,
+        speculator=draft,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        parallel_config=SimpleNamespace(distributed_executor_backend="mp"),
+        model_state=SimpleNamespace(num_new_sampled_tokens_per_step=1),
+        sample=lambda *args, **kwargs: None,
+        sample_tokens=lambda *args, **kwargs: None,
+        execute_model_state=None,
+    )
+    if head_kind == "original":
+        controller = impl.install_dp_vocab_projection(runner, group_size=2)
+        assert controller.heads == (base_head,)
+        assert controller.expected_projections == 1
+    else:
+        with pytest.raises(ValueError, match="incompatible with quantized or proxied"):
+            impl.install_dp_vocab_projection(runner, group_size=2)

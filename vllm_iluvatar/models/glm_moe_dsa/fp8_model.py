@@ -52,6 +52,7 @@ from vllm_iluvatar.models.glm_moe_dsa.model import (
     IluGlmMoeDsaModel,
     _fuse_norm_quant_enabled,
 )
+from vllm_iluvatar.models.glm_moe_dsa.perf import config as perf_config
 
 logger = init_logger(__name__)
 
@@ -184,6 +185,10 @@ class IluGlmMoeDsaFp8DecoderLayer(IluGlmMoeDsaDecoderLayer):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        if perf_config.enabled():
+            from .perf.projections import configure_dense_w4a8
+
+            configure_dense_w4a8(self)
         # Runtime conversion can produce a mix of INT8 and FP8 consumers.
         # The inherited INT8 path requires every consumer to accept the triple.
         consumers = {"fused_qkv_a_proj": self.self_attn.fused_qkv_a_proj}
@@ -319,6 +324,34 @@ class IluGlmMoeDsaFp8ForCausalLM(IluGlmMoeDsaForCausalLM):
     """Top-level causal-LM for the official GLM-5.2 FP8 weights."""
 
     model_cls = IluGlmMoeDsaFp8Model
+    _lm_head_proxy = None
+
+    def _ilu_post_weight_reload(self) -> None:
+        if perf_config.enabled() and (
+            perf_config.target_w4() or perf_config.target_w8()
+        ):
+            from .perf.projections import refresh_target
+
+            refresh_target(self)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = super().load_weights(weights)
+        self._ilu_post_weight_reload()
+        return loaded
+
+    @property
+    def active_lm_head(self) -> object:
+        """Return the LM head module actually invoked by ``compute_logits``."""
+        return self._lm_head_proxy or self.lm_head
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        proxy = self._lm_head_proxy
+        if proxy is not None and self.logits_processor.head_dtype in (
+            None,
+            hidden_states.dtype,
+        ):
+            return self.logits_processor(proxy, hidden_states)
+        return super().compute_logits(hidden_states)
 
 
 def register_model() -> None:

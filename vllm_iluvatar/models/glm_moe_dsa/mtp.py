@@ -68,6 +68,7 @@ from vllm_iluvatar.models.glm_moe_dsa.attention import (
 from vllm_iluvatar.models.glm_moe_dsa.model import (
     IluGlmMoeDsaDecoderLayer,
 )
+from vllm_iluvatar.models.glm_moe_dsa.perf import config as perf_config
 from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
     make_hisparse_index_group_builder,
 )
@@ -303,6 +304,13 @@ class IluGlmMoeDsaMTP(nn.Module, SupportsPP):
     """Top-level ilu GLM-5.2 W4A8 MTP draft model (``IluGlmMoeDsaMTPModel``)."""
 
     predictor_cls = IluGlmMoeDsaMultiTokenPredictor
+
+    def can_reuse_draft_attn_metadata(self) -> bool:
+        if not perf_config.enabled():
+            return False
+        from .perf.draft import can_reuse_metadata
+
+        return can_reuse_metadata(self.model)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

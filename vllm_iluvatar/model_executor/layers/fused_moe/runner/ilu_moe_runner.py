@@ -103,6 +103,7 @@ def _alloc_ixmm_router_gate_topk_workspace(
 
 
 class IluMoERunner(MoERunner):
+    _rs_shared_overlap_enabled: bool = False
     """Iluvatar override of the community MoERunner.
 
     Inherits all community behaviour and overrides only the methods whose
@@ -117,6 +118,7 @@ class IluMoERunner(MoERunner):
     def __init__(self, *args, routed_scaling_factor: float = 1.0, **kwargs):
         super().__init__(*args, routed_scaling_factor=routed_scaling_factor, **kwargs)
         self._ag_shared_overlap_enabled = envs.VLLM_ILU_MOE_AG_SHARED_OVERLAP
+        self._rs_shared_overlap_enabled = envs.VLLM_ILU_MOE_RS_SHARED_OVERLAP
         self._shared_routed_overlap_enabled = envs.VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP
         logger.info_once("Use Iluvatar MoERunner.")
 
@@ -633,6 +635,13 @@ class IluMoERunner(MoERunner):
             and self._shared_routed_overlap_enabled
             and not has_collective_dispatch
         )
+        rs_shared_overlap = (
+            schedule_shared
+            and self._rs_shared_overlap_enabled
+            and has_collective_dispatch
+            and self.moe_config.tp_size == 1
+            and not packed_int8
+        )
         precomputed_topk = None
         if gate_after_dispatch:
             router_logits = None
@@ -695,7 +704,7 @@ class IluMoERunner(MoERunner):
 
         with self._sequence_parallel_context():
             stream = None
-            if schedule_shared:
+            if schedule_shared and not rs_shared_overlap:
                 stream = self._shared_experts.begin_dispatch(
                     shared_experts_input,
                     overlap=(
@@ -721,7 +730,11 @@ class IluMoERunner(MoERunner):
             # the aux stream live through _apply_quant_method.
             shared_output = (
                 self._shared_experts.end_dispatch(stream)
-                if schedule_shared and not local_shared_routed_overlap
+                if (
+                    schedule_shared
+                    and not local_shared_routed_overlap
+                    and not rs_shared_overlap
+                )
                 else None
             )
             # All dispatch (including PCP) is complete before the deferred gate.
@@ -743,7 +756,9 @@ class IluMoERunner(MoERunner):
                     shared_experts_input=shared_experts_input,
                     input_ids=input_ids,
                     shared_output=shared_output,
-                    shared_experts_overlapping=local_shared_routed_overlap,
+                    shared_experts_overlapping=(
+                        local_shared_routed_overlap or rs_shared_overlap
+                    ),
                     precomputed_topk=precomputed_topk,
                     fuse_shared_output=(
                         shared_output is not None and not has_collective_dispatch
@@ -754,22 +769,54 @@ class IluMoERunner(MoERunner):
             if ag_rs:
                 logger.info_once(
                     "MoERunner phase=%s, gate_after_dispatch=%s, "
-                    "shared_overlap=%s, shared_routed_overlap=%s",
+                    "shared_overlap=%s, rs_shared_overlap=%s, "
+                    "shared_routed_overlap=%s",
                     "decode" if decode_only else "prefill/mixed",
                     gate_after_dispatch,
                     self._ag_shared_overlap_enabled,
+                    rs_shared_overlap,
                     local_shared_routed_overlap,
                 )
+            if rs_shared_overlap:
+                stream = self._shared_experts.begin_dispatch(
+                    shared_experts_input,
+                    overlap=True,
+                )
+                if stream is not None:
+                    if isinstance(shared_experts_input, tuple):
+                        for t in shared_experts_input:
+                            if isinstance(t, torch.Tensor):
+                                t.record_stream(stream)
+                    elif isinstance(shared_experts_input, torch.Tensor):
+                        shared_experts_input.record_stream(stream)
+                hidden_states = self._maybe_combine(None, hidden_states)
+                shared_output = self._shared_experts.end_dispatch(stream)
+                return shared_output, hidden_states
             return self._maybe_combine(shared_output, hidden_states)
+
+    def _wants_decode_packed_int8_routed_dispatch(self) -> bool:
+        return (
+            envs.VLLM_ILU_MOE_PACKED_INT8_DECODE
+            and getattr(
+                self._quant_method,
+                "supports_decode_packed_int8_routed_dispatch",
+                False,
+            )
+            is True
+        )
 
     def _can_pack_fp8_dispatch(self, input_ids) -> bool:
         # Collective choice uses replicated configuration and DP metadata.
-        return (
+        supports_fp8 = (
             envs.VLLM_ILU_MOE_DECODE_PREQUANT_FP8
             and getattr(
                 self._quant_method, "supports_decode_packed_fp8_dispatch", False
             )
             is True
+        )
+        supports_int8 = self._wants_decode_packed_int8_routed_dispatch()
+        return (
+            (supports_fp8 or supports_int8)
             and self.moe_config.pcp_size == 1
             and self.moe_config.tp_size == 1
             and not self.moe_config.is_sequence_parallel
@@ -786,6 +833,8 @@ class IluMoERunner(MoERunner):
         self,
         hidden_states: torch.Tensor,
         topk_indices_dtype: torch.dtype | None = torch.int32,
+        topk_weights_out: torch.Tensor | None = None,
+        topk_ids_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Fuse GateLinear (BF16xBF16->FP32) + TopK via ixmm.router_gate_topk."""
         if not ilu_envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK or getattr(
@@ -891,11 +940,23 @@ class IluMoERunner(MoERunner):
         ws = _alloc_ixmm_router_gate_topk_workspace(
             hidden_states.device, m, num_experts, k
         )
-        topk_weights = torch.empty(
-            (m, top_k), dtype=torch.float32, device=hidden_states.device
+        use_out = (
+            topk_weights_out is not None
+            and topk_ids_out is not None
+            and topk_weights_out.shape == (m, top_k)
+            and topk_ids_out.shape == (m, top_k)
         )
-        topk_ids = torch.empty(
-            (m, top_k), dtype=torch.int32, device=hidden_states.device
+        topk_weights = (
+            topk_weights_out
+            if use_out
+            else torch.empty(
+                (m, top_k), dtype=torch.float32, device=hidden_states.device
+            )
+        )
+        topk_ids = (
+            topk_ids_out
+            if use_out
+            else torch.empty((m, top_k), dtype=torch.int32, device=hidden_states.device)
         )
         ixmm.router_gate_topk(
             hidden_states,
@@ -945,10 +1006,12 @@ class IluMoERunner(MoERunner):
             and shared_experts_input.data_ptr() == hidden_states.data_ptr()
             and shared_experts_input.shape == hidden_states.shape
         )
+        is_int8_routed = self._wants_decode_packed_int8_routed_dispatch()
+        payload_dtype = torch.int8 if is_int8_routed else torch.float8_e4m3fn
         router_top_k = int(getattr(self.router, "top_k", 0))
         pre_pack = (
-            lookup_moe_post_ln_pack(hidden_states)
-            if router_top_k > 0 and hasattr(ixfops, "moe_ep_pack_fp8_meta_only")
+            lookup_moe_post_ln_pack(hidden_states, expected_pack_dtype=payload_dtype)
+            if router_top_k > 0
             else None
         )
         if (
@@ -969,15 +1032,71 @@ class IluMoERunner(MoERunner):
             )
 
             stream = None
+            pack_local = None
+            q_sh = None
+            s_sh = None
+
+            def _quant_pack_local_int8(k: int) -> torch.Tensor:
+                pack_row_bytes = ((hidden_size + 16 + 8 * k + 63) // 64) * 64
+                buf = torch.empty(
+                    (int(hidden_states.shape[0]), pack_row_bytes),
+                    dtype=torch.int8,
+                    device=hidden_states.device,
+                )
+                q_i8, s_i8 = ixfops.scaled_int8_quant(hidden_states)
+                buf[:, :hidden_size].copy_(q_i8)
+                buf[:, hidden_size : hidden_size + 4].view(torch.float32).copy_(
+                    s_i8.reshape(-1, 1)
+                )
+                return buf
+
             if pre_pack is not None:
                 pack_local, q_sh, s_sh = pre_pack
+            elif is_int8_routed and router_top_k > 0:
+                pack_local = _quant_pack_local_int8(router_top_k)
+
+            # Direct strided write of router_gate_topk metadata into pack_local
+            # eliminates moe_ep_pack_fp8_meta_only for both FP8 and INT8 decode.
+            direct_pack_tw = None
+            direct_pack_ti = None
+            if (
+                pack_local is not None
+                and router_top_k > 0
+                and hidden_states.is_cuda
+                and pack_local.is_contiguous()
+                and (pack_local.shape[1] & 3) == 0
+                and ((hidden_size + 16) & 3) == 0
+                and pack_local.shape[1] >= hidden_size + 16 + 8 * router_top_k
+            ):
+                meta_w_off = hidden_size + 16
+                meta_i_off = meta_w_off + 4 * router_top_k
+                direct_pack_tw = pack_local[
+                    :, meta_w_off : meta_w_off + 4 * router_top_k
+                ].view(torch.float32)
+                direct_pack_ti = pack_local[
+                    :, meta_i_off : meta_i_off + 4 * router_top_k
+                ].view(torch.int32)
 
             fused_route = self._try_fused_router_gate_topk(
-                hidden_states, topk_indices_dtype=torch.int32
+                hidden_states,
+                topk_indices_dtype=torch.int32,
+                topk_weights_out=direct_pack_tw,
+                topk_ids_out=direct_pack_ti,
+            )
+            direct_packed = (
+                fused_route is not None
+                and direct_pack_tw is not None
+                and fused_route[0].data_ptr() == direct_pack_tw.data_ptr()
+                and fused_route[1].data_ptr() == direct_pack_ti.data_ptr()
             )
             if fused_route is not None:
                 local_tw, local_ti = fused_route
-                logger.info_once("MoERunner fused router_gate_topk=True (ixmm)")
+                if direct_packed:
+                    logger.info_once(
+                        "MoERunner fused router_gate_topk=True direct-into-pack_local (ixmm)"
+                    )
+                else:
+                    logger.info_once("MoERunner fused router_gate_topk=True (ixmm)")
             else:
                 local_logits, _ = self.gate(hidden_states)
                 local_tw, local_ti = self.router.select_experts(
@@ -988,10 +1107,17 @@ class IluMoERunner(MoERunner):
                 )
             top_k = int(local_ti.shape[1])
 
-            if (
-                pre_pack is not None
+            if direct_packed:
+                pass
+            elif (
+                pack_local is not None
                 and pack_local.shape[1] >= hidden_size + 16 + 8 * top_k
             ):
+                ixfops.moe_ep_pack_fp8_meta_only(
+                    pack_local, local_tw, local_ti, hidden_size
+                )
+            elif is_int8_routed:
+                pack_local = _quant_pack_local_int8(top_k)
                 ixfops.moe_ep_pack_fp8_meta_only(
                     pack_local, local_tw, local_ti, hidden_size
                 )
@@ -1029,11 +1155,15 @@ class IluMoERunner(MoERunner):
                 del q_sh, s_sh
 
             compute_backend = getattr(self._quant_method, "_compute", None)
+            backend_name = (
+                getattr(compute_backend, "name", "")
+                if compute_backend is not None
+                else ""
+            )
             use_fused_unpack = (
                 ilu_envs.VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND
                 and hasattr(ixfops, "moe_ep_unpack_index_expand_fp8")
-                and compute_backend is not None
-                and getattr(compute_backend, "name", "") == "ixmm_fp4fp8"
+                and backend_name in ("ixmm_fp4fp8", "ixmm_w4a8")
                 and getattr(compute_backend, "local_num_experts", 999) <= 32
                 and gathered_pack.shape[0] <= 4096
                 and (hidden_size % 16) == 0
@@ -1067,7 +1197,7 @@ class IluMoERunner(MoERunner):
                     (m_glob, top_k), dtype=torch.int32, device=gathered_pack.device
                 )
                 packed_arg = (
-                    gathered_pack.view(torch.float8_e4m3fn),
+                    gathered_pack.view(payload_dtype),
                     hidden_size,
                     compute_dtype,
                     PackedSharedResidual(
@@ -1091,9 +1221,12 @@ class IluMoERunner(MoERunner):
                     hidden_size,
                     top_k,
                     compute_dtype,
+                    payload_dtype=payload_dtype,
                 )
             logger.info_once(
-                "MoERunner phase=decode, decode_packed_fp8=True, shared_overlap=%s, defer_shared_join=%s, fused_unpack=%s, fold_shared=%s",
+                "MoERunner phase=decode, decode_packed=%s, direct_router_pack=%s, shared_overlap=%s, defer_shared_join=%s, fused_unpack=%s, fold_shared=%s",
+                "int8" if is_int8_routed else "fp8",
+                direct_packed,
                 self._ag_shared_overlap_enabled,
                 defer_shared_join,
                 use_fused_unpack,

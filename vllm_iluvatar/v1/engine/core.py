@@ -162,15 +162,20 @@ class DPPrefillSyncState:
     sync_ready_replay: bool = False
     rearm_after_admission: bool = False
     coalesce_steps: int = 2
+    initial_coalesce_s: float = 0.0
     partial_steps: int = 0
     force_throttle: bool = False
+    coalesce_exhausted_while_waiting: bool = False
+    last_coalesce_wave: int | None = None
     sync_tensor: torch.Tensor | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.enabled:
             import torch
 
-            counters = 3 if self.rearm_after_admission else 2
+            counters = (
+                3 if (self.rearm_after_admission or self.initial_coalesce_s > 0) else 2
+            )
             self.sync_tensor = torch.empty(counters, dtype=torch.int32, device="cpu")
         else:
             self.sync_tensor = None
@@ -341,6 +346,7 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
                 sync_group=_clone_dp_process_group(self.dp_group, self.dp_store),
                 sync_ready_replay=envs.VLLM_ILU_DP_SYNC_READY_REPLAY,
                 rearm_after_admission=envs.VLLM_ILU_DP_PREFILL_REARM,
+                initial_coalesce_s=envs.VLLM_ILU_DP_PREFILL_COALESCE_MS / 1000,
             )
         prefill_sync_state = self._ilu_dp_prefill_sync_state
         waiting = False
@@ -350,38 +356,150 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
         )
         self.scheduler._ilu_ready_replay_throttle = False
         if sync_active:
-            waiting, running_decode = _local_prefill_state(
-                self.scheduler,
-                prefill_sync_state.sync_ready_replay,
-            )
             state = prefill_sync_state.sync_tensor
             assert state is not None
-            state[0] = int(waiting)
-            state[1] = int(running_decode)
-            if prefill_sync_state.rearm_after_admission:
-                state[2] = int(
-                    any(request.is_prefill_chunk for request in self.scheduler.running)
+            track_continuing = state.numel() >= 3
+
+            def _sync_votes() -> tuple[bool, bool, int, int, int]:
+                w, rd = _local_prefill_state(
+                    self.scheduler,
+                    prefill_sync_state.sync_ready_replay,
                 )
-            dist.all_reduce(
-                state,
-                op=dist.ReduceOp.SUM,
-                group=prefill_sync_state.sync_group,
-            )
-            values = state.tolist()
-            ready_ranks, decode_ranks = values[:2]
-            continuing_ranks = 0
-            admission_allowed = True
-            if prefill_sync_state.rearm_after_admission:
-                continuing_ranks = int(values[2])
-                if community_should_throttle is not None:
-                    admission_allowed = not community_should_throttle(self)
-            prefill_sync_state.update(
+                state[0] = int(w)
+                state[1] = int(rd)
+                if track_continuing:
+                    state[2] = int(
+                        any(
+                            request.is_prefill_chunk
+                            for request in self.scheduler.running
+                        )
+                    )
+                dist.all_reduce(
+                    state,
+                    op=dist.ReduceOp.SUM,
+                    group=prefill_sync_state.sync_group,
+                )
+                vals = state.tolist()
+                return (
+                    w,
+                    rd,
+                    vals[0],
+                    vals[1],
+                    (int(vals[2]) if track_continuing else 0),
+                )
+
+            (
+                waiting,
+                running_decode,
                 ready_ranks,
                 decode_ranks,
-                self.dp_size,
-                continuing_ranks=continuing_ranks,
-                admission_allowed=admission_allowed,
+                continuing_ranks,
+            ) = _sync_votes()
+
+            cur_wave = getattr(self, "current_wave", None)
+            if (
+                ready_ranks == 0
+                or decode_ranks > 0
+                or continuing_ranks > 0
+                or (
+                    cur_wave is not None
+                    and prefill_sync_state.last_coalesce_wave is not None
+                    and cur_wave != prefill_sync_state.last_coalesce_wave
+                )
+            ):
+                prefill_sync_state.coalesce_exhausted_while_waiting = False
+
+            upstream_throttled = (
+                community_should_throttle(self)
+                if community_should_throttle is not None
+                and (
+                    prefill_sync_state.rearm_after_admission
+                    or prefill_sync_state.initial_coalesce_s > 0
+                )
+                else False
             )
+            coalesce_allowed = not upstream_throttled
+            admission_allowed = (
+                not upstream_throttled
+                if prefill_sync_state.rearm_after_admission
+                else True
+            )
+
+            # Opt-in bounded idle-to-prefill burst coalescing: when waking from
+            # idle and admission is allowed with only a subset of DP ranks
+            # populated, poll in fixed-count synchronized CPU slices (avoiding
+            # GPU dummy passes) until all DP ranks receive a request or the
+            # budget elapses.
+            coalesced_initial_burst = False
+            if (
+                prefill_sync_state.initial_coalesce_s > 0
+                and coalesce_allowed
+                and not prefill_sync_state.coalesce_exhausted_while_waiting
+                and decode_ranks == 0
+                and continuing_ranks == 0
+                and 0 < ready_ranks < self.dp_size
+                and hasattr(self, "input_queue")
+            ):
+                coalesced_initial_burst = True
+                budget_us = max(
+                    1, int(round(prefill_sync_state.initial_coalesce_s * 1_000_000))
+                )
+                full_rounds, rem_us = divmod(budget_us, 10_000)
+                round_slices = [0.010] * full_rounds
+                if rem_us > 0 or not round_slices:
+                    round_slices.append(rem_us / 1_000_000.0)
+                for slice_s in round_slices:
+                    if not waiting:
+                        try:
+                            req = self.input_queue.get(timeout=slice_s)
+                        except queue.Empty:
+                            pass
+                        else:
+                            self._handle_client_request(*req)
+                    else:
+                        time.sleep(slice_s)
+                    while True:
+                        try:
+                            req = self.input_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        self._handle_client_request(*req)
+                    (
+                        waiting,
+                        running_decode,
+                        ready_ranks,
+                        decode_ranks,
+                        continuing_ranks,
+                    ) = _sync_votes()
+                    if (
+                        ready_ranks >= self.dp_size
+                        or ready_ranks == 0
+                        or decode_ranks > 0
+                        or continuing_ranks > 0
+                    ):
+                        break
+                if decode_ranks == 0 and continuing_ranks == 0 and ready_ranks > 0:
+                    prefill_sync_state.coalesce_exhausted_while_waiting = True
+                    prefill_sync_state.last_coalesce_wave = cur_wave
+
+            if (
+                coalesced_initial_burst
+                and decode_ranks == 0
+                and continuing_ranks == 0
+                and 0 < ready_ranks < self.dp_size
+            ):
+                # Already spent the full initial_coalesce_s budget waiting for
+                # peers; admit immediately without burning extra dummy steps.
+                prefill_sync_state.partial_steps = 0
+                prefill_sync_state.force_throttle = False
+            else:
+                prefill_sync_state.update(
+                    ready_ranks,
+                    decode_ranks,
+                    self.dp_size,
+                    continuing_ranks=continuing_ranks,
+                    admission_allowed=admission_allowed,
+                )
             # Preserve the globally agreed replay gate despite local capacity heuristics.
             self.scheduler._ilu_ready_replay_throttle = (
                 prefill_sync_state.sync_ready_replay

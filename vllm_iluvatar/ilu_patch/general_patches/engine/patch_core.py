@@ -4,8 +4,9 @@
 Corresponds to: vllm/v1/engine/core.py at 341bf7d4.
 EngineCore.step_with_batch_queue bounds initial PP admission waits when
 VLLM_ILU_PP_PREFILL_COALESCE_MS is positive. DPEngineCoreProc synchronizes
-prefills only with VLLM_ILU_DP_ENABLE_SYNC_PREFILLS and a positive
-VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS. Check all enabled methods before binding.
+prefills only with VLLM_ILU_DP_ENABLE_SYNC_PREFILLS and either a positive
+VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS or VLLM_ILU_DP_PREFILL_COALESCE_MS.
+Check all enabled methods before binding.
 Remove each wrapper when upstream provides equivalent scheduling.
 """
 
@@ -88,7 +89,10 @@ def _apply() -> None:
 
     coalesce_ms = envs.VLLM_ILU_PP_PREFILL_COALESCE_MS
     replacement_wait_ms = envs.VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS
-    sync_dp = envs.VLLM_ILU_DP_ENABLE_SYNC_PREFILLS and replacement_wait_ms > 0
+    dp_coalesce_ms = envs.VLLM_ILU_DP_PREFILL_COALESCE_MS
+    sync_dp = envs.VLLM_ILU_DP_ENABLE_SYNC_PREFILLS and (
+        replacement_wait_ms > 0 or dp_coalesce_ms > 0
+    )
     if coalesce_ms <= 0 and not sync_dp:
         return
 
@@ -130,9 +134,11 @@ def _apply() -> None:
             setattr(DPEngineCoreProc, name, method)
         logger.info(
             "Enabled ILU synchronized DP prefills: max_defer_steps=%d, "
-            "max_replacement_wait_ms=%g, rearm_after_admission=%s.",
+            "max_replacement_wait_ms=%g, initial_coalesce_ms=%g, "
+            "rearm_after_admission=%s.",
             max_defer_steps,
             replacement_wait_ms,
+            dp_coalesce_ms,
             rearm,
         )
 

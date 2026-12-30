@@ -84,7 +84,17 @@ from .kernels import enter_region_fused
 from .layout import GlmLoopLayout, remap_glm_loop_weight_name
 from .loop_pipeline import (
     current_loop_subring_chunks,
+    is_pp2_dp_1f1b_statically_eligible,
+    make_subring_dp_metadata,
+    normalize_pp2_1f1b_cfg_chunks,
+    pp2_pack_state,
+    pp2_recv_tensor,
+    pp2_send_tensor,
+    pp2_swap_tensors,
+    pp2_unpack_state,
+    resolve_dp_1f1b_chunks,
     slice_attn_metadata_for_subring,
+    split_dp_microbatch_ranges,
     split_subring_token_ranges,
 )
 from .pp_plan import GlmLoopPPPlan, build_glm_loop_pp_plan
@@ -125,6 +135,11 @@ class GlmLoopMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, hidden):
+        if isinstance(hidden, tuple):
+            if hidden[0].shape[0] == 0:
+                return hidden[0].new_empty((0, hidden[0].shape[1]), dtype=hidden[2])
+        elif hidden.shape[0] == 0:
+            return hidden.new_empty((0, hidden.shape[1]))
         gate_up = unquantized_linear(self.gate_up_proj, hidden)
         if isinstance(hidden, tuple):
             is_cuda = hidden[0].is_cuda
@@ -240,6 +255,13 @@ class GlmLoopMoE(nn.Module, IluFusedMoEEP):
             if config.n_shared_experts
             else None
         )
+        enable_eplb = bool(getattr(parallel_config, "enable_eplb", False))
+        eplb_cfg = getattr(parallel_config, "eplb_config", None)
+        num_redundant_experts = (
+            int(getattr(eplb_cfg, "num_redundant_experts", 0))
+            if enable_eplb and eplb_cfg is not None
+            else 0
+        )
         self.experts = FusedMoEFactory(
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_tok,
@@ -254,6 +276,8 @@ class GlmLoopMoE(nn.Module, IluFusedMoEEP):
             scoring_func=config.scoring_func,
             routed_scaling_factor=config.routed_scaling_factor,
             e_score_correction_bias=self.gate.e_score_correction_bias,
+            enable_eplb=enable_eplb,
+            num_redundant_experts=num_redundant_experts,
             router_logits_dtype=torch.float32,
             gate=self.gate,
             shared_experts=self.shared_experts,
@@ -403,6 +427,10 @@ class GlmLoopDecoderLayer(nn.Module):
         )
 
     def forward(self, hidden, residual, step, extra_add=None):
+        if hidden.shape[0] == 0:
+            if self.is_moe:
+                hidden = self.mlp(hidden)
+            return hidden, residual
         h_fp8_registered = False
         h_prequant_refs = None
         if (
@@ -720,6 +748,13 @@ class GlmLoopModel(nn.Module):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         self.config = config
+        parallel_config = vllm_config.parallel_config
+        eplb_cfg = getattr(parallel_config, "eplb_config", None)
+        self.num_redundant_experts = (
+            int(getattr(eplb_cfg, "num_redundant_experts", 0))
+            if getattr(parallel_config, "enable_eplb", False) and eplb_cfg is not None
+            else 0
+        )
         self.layout = layout = GlmLoopLayout.from_config(config)
         pp_rank, pp_size = _resolve_pp_rank_and_size(vllm_config)
         self.pp_plan: GlmLoopPPPlan = build_glm_loop_pp_plan(
@@ -728,6 +763,9 @@ class GlmLoopModel(nn.Module):
             pp_rank=pp_rank,
             pp_size=pp_size,
             partition_str=vllm_envs.VLLM_PP_LAYER_PARTITION,
+        )
+        self._pp2_dp_1f1b_static_ok = is_pp2_dp_1f1b_statically_eligible(
+            vllm_config, self.pp_plan
         )
         # Create an isolated sibling device group for multi-stage loopback
         # (last_loop_rank -> first_loop_rank). Every PP rank invokes
@@ -896,7 +934,8 @@ class GlmLoopModel(nn.Module):
                     else None
                 )
                 assert state is not None
-                hidden = _enter_region(hidden, residual, state, gate)
+                if hidden.shape[0] > 0:
+                    hidden = _enter_region(hidden, residual, state, gate)
                 residual = None
             next_slot = slot_list[idx + 1] if (idx + 1) < len(slot_list) else None
             defer_shared = (
@@ -906,6 +945,7 @@ class GlmLoopModel(nn.Module):
                     and layer.mlp._uses_forward_dp_ep()
                 )
                 and hidden.is_cuda
+                and hidden.shape[0] > 0
                 and hidden.dtype == torch.bfloat16
                 and next_slot is not None
                 and (
@@ -1418,6 +1458,277 @@ class GlmLoopModel(nn.Module):
         finally:
             fwd_ctx.attn_metadata = orig_attn_metadata
 
+    def _forward_pp2_1f1b(
+        self,
+        subring_chunks: int,
+        num_tokens: int,
+        hidden: torch.Tensor,
+        step: GlmLoopAttentionStep,
+    ) -> torch.Tensor | IntermediateTensors:
+        """2-stage Looped-PP K-microbatch 1F1B schedule (DP >= 1).
+
+        Overlaps S0 (prelude + cycle-0 first half, e.g. 38L) against S1
+        (cycle-0 second half + cycle-1 second half + coda, e.g. 40L) with
+        full-duplex ``batch_isend_irecv`` packed state transfers, while keeping
+        all DP ranks in exact lockstep by resolving ``K`` from shared
+        ``dp_metadata`` and swapping both ``attn_metadata`` and ``dp_metadata``
+        per microbatch.
+        """
+        plan = self.pp_plan
+        pp_group = get_pp_group()
+        pg = pp_group.device_group
+        peer = pp_group.ranks[1 - plan.pp_rank]
+        fwd_ctx = get_forward_context()
+        orig_attn_metadata = fwd_ctx.attn_metadata
+        orig_dp_metadata = fwd_ctx.dp_metadata
+        assert orig_attn_metadata is None or isinstance(orig_attn_metadata, dict)
+
+        c1a_slots = plan.prelude_slots + plan.cycle0_slots
+        c1b_slots = plan.cycle0_slots
+        c2a_slots = plan.later_cycle_slots(1)
+        c2b_slots = plan.later_cycle_slots(1) + plan.coda_slots
+
+        if orig_dp_metadata is not None:
+            raw_dp = orig_dp_metadata.num_tokens_across_dp_cpu
+            dp_sizes = (
+                raw_dp.tolist() if isinstance(raw_dp, torch.Tensor) else list(raw_dp)
+            )
+            cfg_k = normalize_pp2_1f1b_cfg_chunks()
+            k = resolve_dp_1f1b_chunks(
+                dp_sizes,
+                cfg_k,
+                int(ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS),
+                is_capturing=hidden.is_cuda
+                and torch.cuda.is_current_stream_capturing(),
+            )
+        else:
+            dp_sizes = [num_tokens]
+            k = max(1, subring_chunks)
+
+        bounds = split_dp_microbatch_ranges(num_tokens, k, align=64)
+        all_dp_bounds = [
+            split_dp_microbatch_ranges(int(n), k, align=64) for n in dp_sizes
+        ]
+        chunk_dp_mds = [
+            orig_dp_metadata
+            if (orig_dp_metadata is None or k == 1)
+            else make_subring_dp_metadata(
+                orig_dp_metadata,
+                [b_dp[m][1] - b_dp[m][0] for b_dp in all_dp_bounds],
+            )
+            for m in range(k)
+        ]
+        chunk_mds = [
+            None
+            if orig_attn_metadata is None
+            else (
+                orig_attn_metadata
+                if k == 1
+                else slice_attn_metadata_for_subring(orig_attn_metadata, a, b)
+            )
+            for a, b in bounds
+        ]
+        chunk_steps = [
+            step if k == 1 else self._make_subring_step(step, a, b) for a, b in bounds
+        ]
+
+        h_dim = self.config.hidden_size
+        state_cols = 3 * h_dim + 1
+        dtype = hidden.dtype
+        device = hidden.device
+
+        def _len(idx: int) -> int:
+            return bounds[idx][1] - bounds[idx][0]
+
+        def _send_cross_topk(m_idx: int) -> None:
+            if not plan.sends_topk or self._exit_topk_buffer is None:
+                return
+            a, b = bounds[m_idx]
+            if b > a:
+                pp2_send_tensor(self._exit_topk_buffer[a:b], peer, pg)
+
+        def _recv_cross_topk(m_idx: int) -> None:
+            if not plan.recvs_topk or self._entry_topk_buffer is None:
+                return
+            a, b = bounds[m_idx]
+            if b > a:
+                rx = pp2_recv_tensor(
+                    (b - a, self.config.index_topk), torch.int32, device, peer, pg
+                )
+                self._entry_topk_buffer[a:b].copy_(rx)
+
+        def _bind_mb(m_idx: int) -> None:
+            fwd_ctx.attn_metadata = chunk_mds[m_idx]
+            if orig_dp_metadata is not None:
+                fwd_ctx.dp_metadata = chunk_dp_mds[m_idx]
+
+        def _run_s0_c1a(m_idx: int) -> torch.Tensor:
+            a, b = bounds[m_idx]
+            _bind_mb(m_idx)
+            st = GlmLoopRegionState()
+            h_out, r_out = self._run_slot_sequence(
+                c1a_slots,
+                hidden[a:b].contiguous(),
+                None,
+                chunk_steps[m_idx],
+                st,
+                handle_region_boundaries=True,
+            )
+            return pp2_pack_state(h_out, r_out, st.cycle_input, st.beta)
+
+        def _run_s0_c2a(m_idx: int, rx_packed: torch.Tensor) -> torch.Tensor:
+            _bind_mb(m_idx)
+            h_in, r_in, ci, bt = pp2_unpack_state(rx_packed, h_dim)
+            st = GlmLoopRegionState(cycle_input=ci, beta=bt)
+            h_out, r_out = self._run_slot_sequence(
+                c2a_slots,
+                h_in,
+                r_in,
+                chunk_steps[m_idx],
+                st,
+                handle_region_boundaries=True,
+            )
+            return pp2_pack_state(h_out, r_out, st.cycle_input, st.beta)
+
+        def _run_s1_c1b(m_idx: int, rx_packed: torch.Tensor) -> torch.Tensor:
+            _bind_mb(m_idx)
+            h_in, r_in, ci, bt = pp2_unpack_state(rx_packed, h_dim)
+            st = GlmLoopRegionState(cycle_input=ci, beta=bt)
+            h_out, r_out = self._run_slot_sequence(
+                c1b_slots,
+                h_in,
+                r_in,
+                chunk_steps[m_idx],
+                st,
+                handle_region_boundaries=False,
+            )
+            return pp2_pack_state(h_out, r_out, st.cycle_input, st.beta)
+
+        out_full = (
+            torch.empty((num_tokens, h_dim), dtype=dtype, device=device)
+            if plan.pp_rank == 1
+            else None
+        )
+
+        def _run_s1_c2b(m_idx: int, rx_packed: torch.Tensor) -> None:
+            assert out_full is not None
+            a, b = bounds[m_idx]
+            _bind_mb(m_idx)
+            h_in, r_in, ci, bt = pp2_unpack_state(rx_packed, h_dim)
+            st = GlmLoopRegionState(cycle_input=ci, beta=bt)
+            h_out, r_out = self._run_slot_sequence(
+                c2b_slots,
+                h_in,
+                r_in,
+                chunk_steps[m_idx],
+                st,
+                handle_region_boundaries=True,
+            )
+            if b > a:
+                if self.layout.first_coda_slot == self.layout.effective_layers:
+                    h_out = _enter_region(h_out, r_out, st, None)
+                    out_full[a:b].copy_(self.norm(h_out))
+                elif r_out is None:
+                    out_full[a:b].copy_(self.norm(h_out))
+                else:
+                    out_full[a:b].copy_(self.norm(h_out, r_out)[0])
+
+        logger.info_once(
+            "GLM-Loop 2-stage Looped-PP 1F1B active (pp_rank=%d, K=%d, dp_size=%d)",
+            plan.pp_rank,
+            k,
+            len(dp_sizes),
+        )
+        try:
+            if k == 1:
+                n0 = _len(0)
+                if plan.pp_rank == 0:
+                    tx0 = _run_s0_c1a(0)
+                    pp2_send_tensor(tx0, peer, pg)
+                    _send_cross_topk(0)
+                    rx0 = pp2_recv_tensor((n0, state_cols), dtype, device, peer, pg)
+                    tx1 = _run_s0_c2a(0, rx0)
+                    pp2_send_tensor(tx1, peer, pg)
+                    _send_cross_topk(0)
+                else:
+                    rx0 = pp2_recv_tensor((n0, state_cols), dtype, device, peer, pg)
+                    _recv_cross_topk(0)
+                    tx0 = _run_s1_c1b(0, rx0)
+                    pp2_send_tensor(tx0, peer, pg)
+                    rx1 = pp2_recv_tensor((n0, state_cols), dtype, device, peer, pg)
+                    _recv_cross_topk(0)
+                    _run_s1_c2b(0, rx1)
+            elif plan.pp_rank == 0:
+                tx = _run_s0_c1a(0)
+                pp2_send_tensor(tx, peer, pg)
+                _send_cross_topk(0)
+
+                tx_c1 = _run_s0_c1a(1)
+                rx_c1b = pp2_swap_tensors(tx_c1, (_len(0), state_cols), dtype, peer, pg)
+                _send_cross_topk(1)
+
+                for m in range(1, k - 1):
+                    tx_c2 = _run_s0_c2a(m - 1, rx_c1b)
+                    rx_c1b = pp2_swap_tensors(
+                        tx_c2, (_len(m), state_cols), dtype, peer, pg
+                    )
+                    _send_cross_topk(m - 1)
+                    tx_next = _run_s0_c1a(m + 1)
+                    pp2_send_tensor(tx_next, peer, pg)
+                    _send_cross_topk(m + 1)
+
+                tx_c2_prev = _run_s0_c2a(k - 2, rx_c1b)
+                rx_last = pp2_swap_tensors(
+                    tx_c2_prev, (_len(k - 1), state_cols), dtype, peer, pg
+                )
+                _send_cross_topk(k - 2)
+                tx_c2_last = _run_s0_c2a(k - 1, rx_last)
+                pp2_send_tensor(tx_c2_last, peer, pg)
+                _send_cross_topk(k - 1)
+            else:
+                rx_c1a = pp2_recv_tensor((_len(0), state_cols), dtype, device, peer, pg)
+                _recv_cross_topk(0)
+
+                tx_c1b = _run_s1_c1b(0, rx_c1a)
+                rx_c1a = pp2_swap_tensors(
+                    tx_c1b, (_len(1), state_cols), dtype, peer, pg
+                )
+                _recv_cross_topk(1)
+
+                for m in range(1, k - 1):
+                    tx_c1b = _run_s1_c1b(m, rx_c1a)
+                    rx_c2a = pp2_swap_tensors(
+                        tx_c1b, (_len(m - 1), state_cols), dtype, peer, pg
+                    )
+                    _recv_cross_topk(m - 1)
+                    _run_s1_c2b(m - 1, rx_c2a)
+                    rx_c1a = pp2_recv_tensor(
+                        (_len(m + 1), state_cols), dtype, device, peer, pg
+                    )
+                    _recv_cross_topk(m + 1)
+
+                tx_last = _run_s1_c1b(k - 1, rx_c1a)
+                rx_c2_prev = pp2_swap_tensors(
+                    tx_last, (_len(k - 2), state_cols), dtype, peer, pg
+                )
+                _recv_cross_topk(k - 2)
+                _run_s1_c2b(k - 2, rx_c2_prev)
+                rx_c2_last = pp2_recv_tensor(
+                    (_len(k - 1), state_cols), dtype, device, peer, pg
+                )
+                _recv_cross_topk(k - 1)
+                _run_s1_c2b(k - 1, rx_c2_last)
+        finally:
+            fwd_ctx.attn_metadata = orig_attn_metadata
+            fwd_ctx.dp_metadata = orig_dp_metadata
+
+        if plan.pp_rank == 0:
+            return IntermediateTensors(
+                {"hidden_states": hidden[:0], "residual": hidden[:0]}
+            )
+        assert out_full is not None
+        return out_full
+
     def forward(
         self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
     ):
@@ -1499,12 +1810,29 @@ class GlmLoopModel(nn.Module):
                 )
             )
         )
+        is_capturing_no_break = not use_breakable_loop and is_in_cudagraph_capture()
+        fwd_ctx = get_forward_context() if is_forward_context_available() else None
         is_dummy = (
-            not is_forward_context_available()
-            or get_forward_context().attn_metadata is None
-            or (not use_breakable_loop and is_in_cudagraph_capture())
+            fwd_ctx is None or fwd_ctx.attn_metadata is None or is_capturing_no_break
         )
         subring_chunks = current_loop_subring_chunks()
+        dp_1f1b_active = (
+            self._pp2_dp_1f1b_static_ok
+            and not use_breakable_loop
+            and not is_capturing_no_break
+            and fwd_ctx is not None
+            and fwd_ctx.dp_metadata is not None
+        )
+        use_pp2_1f1b = dp_1f1b_active or (
+            plan.pp_size == 2
+            and self.layout.cycles == 2
+            and not is_dummy
+            and not use_breakable_loop
+            and subring_chunks >= 2
+            and int(ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS) >= 2
+        )
+        if use_pp2_1f1b:
+            return self._forward_pp2_1f1b(subring_chunks, num_tokens, hidden, step)
         if subring_chunks >= 2 and not is_dummy and not use_breakable_loop:
             return self._forward_multi_stage_subring_pipelined(
                 subring_chunks, num_tokens, hidden, residual, step
@@ -1725,7 +2053,12 @@ class GlmLoopModel(nn.Module):
         raise RuntimeError("Unreachable loop exit in GlmLoopModel.forward")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        return load_decoder_weights(self, weights, self.config.n_routed_experts)
+        return load_decoder_weights(
+            self,
+            weights,
+            self.config.n_routed_experts,
+            num_redundant_experts=self.num_redundant_experts,
+        )
 
 
 _PACKED = {
@@ -1734,18 +2067,24 @@ _PACKED = {
 }
 
 
-def load_decoder_weights(module, weights, num_experts):
+def load_decoder_weights(module, weights, num_experts, *, num_redundant_experts=0):
     params = dict(module.named_parameters())
-    expert_mapping = {
-        weight_part.removeprefix("experts.").removesuffix("."): (
-            param_part,
-            expert_id,
-            shard_id,
-        )
-        for param_part, weight_part, expert_id, shard_id in fused_moe_make_expert_params_mapping(
-            module, "gate_proj", "down_proj", "up_proj", num_experts
-        )
-    }
+    expert_mapping: dict[str, list[tuple[str, int, str]]] = {}
+    for (
+        param_part,
+        weight_part,
+        expert_id,
+        shard_id,
+    ) in fused_moe_make_expert_params_mapping(
+        module,
+        "gate_proj",
+        "down_proj",
+        "up_proj",
+        num_experts,
+        num_redundant_experts=num_redundant_experts,
+    ):
+        key = weight_part.removeprefix("experts.").removesuffix(".")
+        expert_mapping.setdefault(key, []).append((param_part, expert_id, shard_id))
     loaded = set()
 
     def resolve_param(mapped: str) -> str | None:
@@ -1762,19 +2101,19 @@ def load_decoder_weights(module, weights, num_experts):
         return None
 
     def load_expert(prefix, key, suffix, tensor):
-        param_part, expert_id, shard_id = expert_mapping[key]
-        raw_mapped = f"{prefix}.mlp.{param_part}{suffix}"
-        mapped = resolve_param(raw_mapped) or raw_mapped
-        param = params[mapped]
-        if param.weight_loader(
-            param,
-            tensor,
-            mapped,
-            shard_id=shard_id,
-            expert_id=expert_id,
-            return_success=True,
-        ):
-            loaded.add(mapped)
+        for param_part, expert_id, shard_id in expert_mapping[key]:
+            raw_mapped = f"{prefix}.mlp.{param_part}{suffix}"
+            mapped = resolve_param(raw_mapped) or raw_mapped
+            param = params[mapped]
+            if param.weight_loader(
+                param,
+                tensor,
+                mapped,
+                shard_id=shard_id,
+                expert_id=expert_id,
+                return_success=True,
+            ):
+                loaded.add(mapped)
 
     for name, value in weights:
         if name.endswith("rotary_emb.inv_freq"):
@@ -1793,7 +2132,7 @@ def load_decoder_weights(module, weights, num_experts):
             projection, _, suffix = expert_name.partition(".")
             if projection == "gate_up_proj":
                 suffix = suffix or "weight"
-                param_part = expert_mapping["0.gate_proj"][0]
+                param_part = expert_mapping["0.gate_proj"][0][0]
                 raw_scale = f"{expert_prefix}.mlp.{param_part}{suffix}"
                 scale_key = resolve_param(raw_scale) or raw_scale
                 dim = getattr(params[scale_key], "shard_dim", 0)
@@ -1942,7 +2281,12 @@ class GlmLoopForCausalLM(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEMode
 
     def get_expert_mapping(self):
         return fused_moe_make_expert_params_mapping(
-            self, "gate_proj", "down_proj", "up_proj", self.config.n_routed_experts
+            self,
+            "gate_proj",
+            "down_proj",
+            "up_proj",
+            self.config.n_routed_experts,
+            num_redundant_experts=self.num_redundant_experts,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

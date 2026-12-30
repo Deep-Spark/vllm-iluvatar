@@ -122,10 +122,9 @@ class IluMoERunner(MoERunner):
 
         # Read here rather than in forward: the thread-local VllmConfig is not
         # guaranteed to be set during CUDA graph capture.
-        self._ilu_elastic_ep = bool(
-            get_current_vllm_config().parallel_config.enable_elastic_ep
-        )
-        if self._ilu_elastic_ep:
+        _par_cfg = get_current_vllm_config().parallel_config
+        self._ilu_elastic_ep = bool(_par_cfg.enable_elastic_ep)
+        if self._ilu_elastic_ep or bool(_par_cfg.enable_eplb):
             from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_elastic_ep import (  # noqa: E501
                 install_ilu_elastic_ep_patches,
             )
@@ -595,6 +594,9 @@ class IluMoERunner(MoERunner):
             and not gate_owns_gather_policy
         )
         gate_after_dispatch = dispatch_before_gate or phase_gate_after_dispatch
+        zero_local_tokens = (
+            isinstance(hidden_states, torch.Tensor) and hidden_states.shape[0] == 0
+        )
         schedule_shared = (
             ag_rs and self._shared_experts is not None and not self._fse_fuse_gate
         )
@@ -639,7 +641,27 @@ class IluMoERunner(MoERunner):
         elif self.gate is not None:
             if self._fse_fuse_gate:
                 self._maybe_fuse_gate_weights()
-                router_logits = F.linear(hidden_states, self._combined_gate_weight)
+                if zero_local_tokens:
+                    router_logits = hidden_states.new_empty(
+                        (0, int(self._combined_gate_weight.shape[0])),
+                        dtype=hidden_states.dtype,
+                    )
+                else:
+                    router_logits = F.linear(hidden_states, self._combined_gate_weight)
+            elif zero_local_tokens:
+                gate_w = getattr(self.gate, "weight", None)
+                if isinstance(gate_w, torch.Tensor):
+                    raw_out_dtype = getattr(self.gate, "out_dtype", None)
+                    gate_out_dtype = (
+                        raw_out_dtype
+                        if isinstance(raw_out_dtype, torch.dtype)
+                        else hidden_states.dtype
+                    )
+                    router_logits = hidden_states.new_empty(
+                        (0, int(gate_w.shape[0])), dtype=gate_out_dtype
+                    )
+                else:
+                    router_logits, _ = self.gate(hidden_states)
             else:
                 if (
                     not has_collective_dispatch

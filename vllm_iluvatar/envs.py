@@ -616,6 +616,8 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_LOOP_UNION_G4: str = "off"
     VLLM_ILU_GLM_LOOP_UNION_G6: str = "auto"
     VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE: bool = True
+    VLLM_ILU_GLM_LOOP_SUBRING_DP: bool = False
+    VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS: int = 0
     VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS: int = 1024
     VLLM_ILU_FUSE_INDEXER_WK_WP: bool = True
     VLLM_ILU_GLM_LOOP_1K_PREPARE: bool = True
@@ -653,6 +655,7 @@ if TYPE_CHECKING:
     VLLM_ILU_DP_PREFILL_REARM: bool = True
     VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS: int = 8
     VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS: float = 0.0
+    VLLM_ILU_DP_PREFILL_COALESCE_MS: float = 0.0
     VLLM_ILU_PP_PREFILL_COALESCE_MS: float = 0.0
     VLLM_ILU_PP_MAX_CONCURRENT_BATCHES: int = 0
     VLLM_ILU_PP_DECODE_MICROBATCH: bool = True
@@ -1252,6 +1255,12 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_MOE_EP_LL_MOE_ALGO": _str_reader(
         "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV", upper=True
     ),
+    "VLLM_ILU_DP_PREFILL_COALESCE_MS": _float_reader(
+        "VLLM_ILU_DP_PREFILL_COALESCE_MS",
+        0.0,
+        minimum=0.0,
+        raise_error=True,
+    ),
     "VLLM_ILU_PP_PREFILL_COALESCE_MS": _float_reader(
         "VLLM_ILU_PP_PREFILL_COALESCE_MS", 0.0, minimum=0.0, raise_error=True
     ),
@@ -1388,6 +1397,10 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE": _bool_reader(
         "VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE", "1"
+    ),
+    "VLLM_ILU_GLM_LOOP_SUBRING_DP": _bool_reader("VLLM_ILU_GLM_LOOP_SUBRING_DP", "0"),
+    "VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS": _int_reader(
+        "VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS", 0, minimum=0
     ),
     "VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS": _int_reader(
         "VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS", "1024"

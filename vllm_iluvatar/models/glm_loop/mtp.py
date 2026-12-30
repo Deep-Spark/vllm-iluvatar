@@ -649,7 +649,19 @@ class GlmLoopMTPModel(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEModel):
                     if self.model.layers[layer].shared_head.head is not None:
                         yield f"model.layers.{layer}.shared_head.head.weight", lm_head
 
-        return load_decoder_weights(self, draft_weights(), self.config.n_routed_experts)
+        num_redundant = getattr(self, "num_redundant_experts", 0)
+        if num_redundant > 0:
+            return load_decoder_weights(
+                self,
+                draft_weights(),
+                self.config.n_routed_experts,
+                num_redundant_experts=num_redundant,
+            )
+        return load_decoder_weights(
+            self,
+            draft_weights(),
+            self.config.n_routed_experts,
+        )
 
 
 def register_model():

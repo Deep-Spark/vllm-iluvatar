@@ -202,6 +202,15 @@ def test_pp_decode_microbatch_patch_fingerprints_and_queue(monkeypatch):
             use_v2_model_runner=True,
         )
         assert VllmConfig.max_concurrent_batches.fget(fake_cfg_sync) == 2
+
+        fake_cfg_sync_dp8 = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=2, data_parallel_size=8
+            ),
+            scheduler_config=SimpleNamespace(async_scheduling=False),
+            use_v2_model_runner=True,
+        )
+        assert VllmConfig.max_concurrent_batches.fget(fake_cfg_sync_dp8) == 1
         assert AsyncScheduler.__init__ is not inspect.unwrap(orig_sched_init)
         assert PPHandler.__init__ is not inspect.unwrap(orig_pp["__init__"])
     finally:

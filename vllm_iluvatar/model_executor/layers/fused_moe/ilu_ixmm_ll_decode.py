@@ -269,6 +269,10 @@ def _load_ixmm_ops() -> SimpleNamespace:
         shmem_alloc=ixmm_comm.shmem_alloc,
         shmem_free=ixmm_comm.shmem_free,
         nvshmem_host=getattr(ixmm_comm, "nvshmem_host", None),
+        team_split_strided=getattr(ixmm_comm, "team_split_strided", None),
+        team_destroy=getattr(ixmm_comm, "team_destroy", None),
+        init_team=getattr(ixmm_comm, "init_team", None),
+        reset_team=getattr(ixmm_comm, "reset_team", None),
         dispatch_workspace_size=dispatch_low_latency_v2_workspace_size,
         dispatch_init=dispatch_low_latency_v2_init,
         dispatch_send=dispatch_low_latency_v2_send_a8i,
@@ -357,6 +361,7 @@ class _IxmmLLGroupCache:
     abort_session: bool = False
     allocated_ptrs: list[int] = field(default_factory=list)
     tp_teams: dict[int, int] = field(default_factory=dict)
+    managed_tp_teams: set[int] = field(default_factory=set)
     devices: set[torch.device] = field(default_factory=set)
     runtimes: dict[tuple[Any, ...], IxmmLLRuntime] = field(default_factory=dict)
     warned_problems: set[str] = field(default_factory=set)
@@ -481,41 +486,55 @@ class _IxmmLLGroupCache:
         if tp_size in self.tp_teams:
             return self.tp_teams[tp_size]
 
+        managed_split = None
         split_fn = None
-        can_split = False
+        can_managed = False
+        can_native = False
         if is_cuda and self.ops is not None:
+            managed_split = getattr(self.ops, "team_split_strided", None)
             host_loader = getattr(self.ops, "nvshmem_host", None)
+            nvshmem_ready = self.shmem_initialized
             if host_loader is not None:
                 try:
                     lib = host_loader()
-                    split_fn = lib.nvshmem_team_split_strided
                     status_fn = lib.nvshmemx_init_status
                     status_fn.restype = ctypes.c_int
                     status_fn.argtypes = []
-                    can_split = status_fn() >= 2
+                    nvshmem_ready = status_fn() >= 2
+                    split_fn = getattr(lib, "nvshmem_team_split_strided", None)
+                    can_native = nvshmem_ready and split_fn is not None
                 except (AttributeError, OSError, RuntimeError):
-                    can_split = False
+                    nvshmem_ready = False
+                    can_native = False
+            can_managed = managed_split is not None and nvshmem_ready
 
+        vote: str | bool = "managed" if can_managed else bool(can_native)
         control = getattr(group, "cpu_group", None)
         if control is not None and dist.is_initialized():
-            votes: list[bool | None] = [None] * ep_size
-            dist.all_gather_object(votes, can_split, group=control)
-            all_can_split = all(bool(v) for v in votes)
+            votes: list[Any] = [None] * ep_size
+            dist.all_gather_object(votes, vote, group=control)
         else:
-            all_can_split = can_split
-        if not all_can_split or split_fn is None:
+            votes = [vote]
+
+        use_managed = all(v == "managed" for v in votes) and managed_split is not None
+        use_native = (
+            not use_managed and all(bool(v) for v in votes) and split_fn is not None
+        )
+        if not use_managed and not use_native:
             return None
 
-        split_fn.restype = ctypes.c_int
-        split_fn.argtypes = [
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_long,
-            ctypes.POINTER(ctypes.c_int),
-        ]
+        if use_native:
+            assert split_fn is not None
+            split_fn.restype = ctypes.c_int
+            split_fn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_long,
+                ctypes.POINTER(ctypes.c_int),
+            ]
         ep_rank = int(group.rank_in_group)
         tp_start = (ep_rank // tp_size) * tp_size
         for dev in self.devices:
@@ -524,30 +543,49 @@ class _IxmmLLGroupCache:
 
         local_team: int | None = None
         for first in range(0, ep_size, tp_size):
+            if use_managed:
+                assert managed_split is not None
 
-            def _split_one(start_pe: int = first) -> int | None:
-                team = ctypes.c_int(-1)
-                rc = split_fn(0, start_pe, 1, tp_size, None, 0, ctypes.byref(team))
-                if rc != 0:
-                    raise RuntimeError(
-                        f"nvshmem_team_split_strided(first={start_pe}, "
-                        f"size={tp_size}) returned {rc}"
-                    )
-                if start_pe == tp_start:
-                    if team.value <= 0:
+                def _split_one(start_pe: int = first) -> int | None:
+                    team_id = int(managed_split(0, start_pe, 1, tp_size))
+                    if start_pe == tp_start:
+                        if team_id <= 0:
+                            raise RuntimeError(
+                                "ixmm_comm_team_split_strided returned invalid "
+                                f"team {team_id}"
+                            )
+                        return team_id
+                    return None
+
+                stage_name = f"ixmm_comm_team_split_strided(first={first})"
+            else:
+                assert split_fn is not None
+
+                def _split_one(start_pe: int = first) -> int | None:
+                    team = ctypes.c_int(-1)
+                    rc = split_fn(0, start_pe, 1, tp_size, None, 0, ctypes.byref(team))
+                    if rc != 0:
                         raise RuntimeError(
-                            "nvshmem_team_split_strided returned invalid team "
-                            f"{team.value}"
+                            f"nvshmem_team_split_strided(first={start_pe}, "
+                            f"size={tp_size}) returned {rc}"
                         )
-                    return int(team.value)
-                return None
+                    if start_pe == tp_start:
+                        if team.value <= 0:
+                            raise RuntimeError(
+                                "nvshmem_team_split_strided returned invalid team "
+                                f"{team.value}"
+                            )
+                        return int(team.value)
+                    return None
+
+                stage_name = f"nvshmem_team_split_strided(first={first})"
 
             # Vote after every TEAM_WORLD split round so no peer enters the next
             # NVSHMEM collective when another rank fails; only a uniform failure
             # on the very first round leaves zero created teams and is recoverable.
             round_team = _group_stage(
                 group,
-                f"nvshmem_team_split_strided(first={first})",
+                stage_name,
                 _split_one,
                 recoverable=(first == 0),
             )
@@ -555,27 +593,47 @@ class _IxmmLLGroupCache:
                 local_team = round_team
 
         assert local_team is not None
+        if use_managed:
+            self.managed_tp_teams.add(tp_size)
+        else:
+            init_team_fn = getattr(self.ops, "init_team", None)
+            if init_team_fn is not None:
+                _group_stage(
+                    group,
+                    f"ixmm_comm_init_team(tp_size={tp_size})",
+                    lambda team_id=int(local_team): init_team_fn(team_id),
+                )
         self.tp_teams[tp_size] = int(local_team)
         return int(local_team)
 
     def _destroy_tp_teams(self) -> None:
         if not self.tp_teams or self.abort_session or self.ops is None:
             self.tp_teams.clear()
+            self.managed_tp_teams.clear()
             return
+        managed_destroy = getattr(self.ops, "team_destroy", None)
+        reset_team_fn = getattr(self.ops, "reset_team", None)
         host_loader = getattr(self.ops, "nvshmem_host", None)
-        if host_loader is None:
-            self.tp_teams.clear()
-            return
+        native_destroy = None
         try:
-            lib = host_loader()
-            destroy_fn = lib.nvshmem_team_destroy
-            destroy_fn.restype = None
-            destroy_fn.argtypes = [ctypes.c_int]
-            for team in reversed(list(self.tp_teams.values())):
-                if team > 0:
-                    destroy_fn(team)
+            for tp_size, team in reversed(list(self.tp_teams.items())):
+                if team <= 0:
+                    continue
+                if tp_size in self.managed_tp_teams and managed_destroy is not None:
+                    managed_destroy(team)
+                    continue
+                if reset_team_fn is not None:
+                    reset_team_fn(team)
+                if native_destroy is None and host_loader is not None:
+                    lib = host_loader()
+                    native_destroy = lib.nvshmem_team_destroy
+                    native_destroy.restype = None
+                    native_destroy.argtypes = [ctypes.c_int]
+                if native_destroy is not None:
+                    native_destroy(team)
         finally:
             self.tp_teams.clear()
+            self.managed_tp_teams.clear()
 
     def free_allocations_from(self, start: int, group: Any | None) -> None:
         """Drain pending device work before collectively releasing this suffix."""

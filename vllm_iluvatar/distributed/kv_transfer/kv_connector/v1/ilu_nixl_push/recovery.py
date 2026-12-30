@@ -28,6 +28,12 @@ from ..ilu_nixl_common.types import encode_push_reg_wire, parse_push_notif
 from .chunk_tracker import RegistrationKey, registration_key
 from .handshake import is_nixl_peer_invalid_error
 from .lifecycle import RemoteSessionState
+from .write_recovery import (
+    WRITE_RETRY_REASON,
+    WriteFailureReason,
+    split_typed_status,
+    write_recovery_enabled,
+)
 
 logger = init_logger(__name__)
 REG_ACK = b"PUSH_REG_ACK:"
@@ -55,7 +61,11 @@ def recovery_config(config):
     get = getattr(config, "get_from_extra_config", None)
     if not callable(get):
         get = getattr(config, "kv_connector_extra_config", {}).get
-    count = int(get("push_registration_max_retries", 0))
+    raw_count = get("push_registration_max_retries", None)
+    if raw_count is None:
+        count = 2 if write_recovery_enabled(config) else 0
+    else:
+        count = int(raw_count)
     interval = float(get("push_registration_retry_interval_s", 1.0))
     if count < 0 or not math.isfinite(interval) or interval <= 0:
         raise ValueError("Invalid push registration retry count or interval")
@@ -87,6 +97,14 @@ class Registration:
     terminal_queued: bool = False
     rehandshaking: bool = False
     unproven_logged: bool = False
+    write_generation: int = 0
+    write_recovery_enabled: bool = False
+    has_recovery_scope: bool = False
+    retry_requested: bool = False
+    retry_dispatched: bool = False
+    retry_rejected: bool = False
+    failed_reason: str = ""
+    settled_expires: float = math.inf
 
     @property
     def missing(self):
@@ -194,6 +212,16 @@ class RegistrationRecovery:
         self.inbox = queue.SimpleQueue()
         self.terminals = queue.SimpleQueue()
         self.safety = queue.SimpleQueue()
+        self.retry_requests = queue.SimpleQueue()
+        self.retry_failures = queue.SimpleQueue()
+        self.recv_settled = queue.SimpleQueue()
+        self.recv_failed = queue.SimpleQueue()
+        self.staging_states = queue.SimpleQueue()
+        self.write_recovery_peers: dict[str, bool] = {}
+        self._retried_reqs: OrderedDict[str, float] = OrderedDict()
+        self._rejected_retries: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._settled_epochs: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._isolated_epochs: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._lock = threading.RLock()
         self.active: dict[str, str] = {}
         # The elected PP/TP sender may publish before a follower's local
@@ -202,16 +230,33 @@ class RegistrationRecovery:
         self._early_engines: dict[str, str] = {}
         self._early_count = 0
         self._preactivation: OrderedDict[tuple, tuple] = OrderedDict()
+        self._prestart_retry_epochs: dict[str, str] = {}
         self._unpublished: dict[str, str] = {}
         self._deadlines: dict[str, float] = {}
+        self._recovery_scoped: dict[str, str] = {}
+        self._aborted_epochs: dict[str, str] = {}
         self._relay_executor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="nixl-push-relay"
         )
         self._relay_slots = threading.BoundedSemaphore(MAX_RELAY_JOBS)
         self.next_tick = math.inf
 
-    def activate(self, rid, epoch, deadline, *, shared=False, engine_id=None):
+    def peer_supports_write_recovery(self, engine: str) -> bool:
+        return bool(self.write_recovery_peers.get(engine, False))
+
+    def activate(
+        self,
+        rid,
+        epoch,
+        deadline,
+        *,
+        shared=False,
+        engine_id=None,
+        retry_generation=False,
+        has_recovery_scope=False,
+    ):
         with self._lock:
+            self._prestart_retry_epochs.pop(rid, None)
             if self.active.get(rid) != epoch:
                 self._abandon_early(rid)
                 if shared:
@@ -231,9 +276,60 @@ class RegistrationRecovery:
             elif self.active.get(rid) != epoch:
                 self._unpublished[rid] = epoch
             self.active[rid] = epoch
-            self._deadlines[rid] = deadline
+            if has_recovery_scope:
+                if (
+                    len(self._recovery_scoped) >= MAX_RECORDS
+                    and rid not in self._recovery_scoped
+                ):
+                    for stale_rid in [
+                        k for k in self._recovery_scoped if k not in self.active
+                    ]:
+                        self._recovery_scoped.pop(stale_rid, None)
+                    if len(self._recovery_scoped) >= MAX_RECORDS:
+                        self._recovery_scoped.pop(next(iter(self._recovery_scoped)))
+                self._recovery_scoped[rid] = epoch
+            else:
+                self._recovery_scoped.pop(rid, None)
+            if self._aborted_epochs.get(rid) not in (None, epoch):
+                self._aborted_epochs.pop(rid, None)
+            if retry_generation and rid in self._deadlines:
+                # One logical request keeps its original deadline.
+                self._deadlines[rid] = min(self._deadlines[rid], deadline)
+            else:
+                self._deadlines[rid] = deadline
             if self._preactivation:
                 self._promote_preactivation(rid, epoch, self._early_engines.get(rid))
+
+    def _clear_epoch_aux_locked(self, rid: str, epoch: str) -> tuple[bool, bool, bool]:
+        """Clear per-epoch auxiliary flags only when they match ``epoch``.
+
+        Caller must hold ``self._lock``. Never deletes entries belonging to a
+        newer generation for ``rid``.
+        """
+        scoped = self._recovery_scoped.get(rid) == epoch
+        if scoped:
+            self._recovery_scoped.pop(rid, None)
+        aborted = self._aborted_epochs.get(rid) == epoch
+        if aborted:
+            self._aborted_epochs.pop(rid, None)
+        unpublished = self._unpublished.get(rid) == epoch
+        if unpublished:
+            self._unpublished.pop(rid, None)
+        return scoped, aborted, unpublished
+
+    def _record_aborted_epoch_locked(self, rid: str, epoch: str) -> None:
+        if len(self._aborted_epochs) >= MAX_RECORDS and rid not in self._aborted_epochs:
+            for stale_rid in [k for k in self._aborted_epochs if k not in self.active]:
+                self._aborted_epochs.pop(stale_rid, None)
+            if len(self._aborted_epochs) >= MAX_RECORDS:
+                self._aborted_epochs.pop(next(iter(self._aborted_epochs)))
+        self._aborted_epochs[rid] = epoch
+
+    def mark_aborted(self, rid: str) -> None:
+        with self._lock:
+            epoch = self.active.get(rid)
+            if epoch:
+                self._record_aborted_epoch_locked(rid, epoch)
 
     def _expire_preactivation(self, now):
         while (
@@ -244,6 +340,11 @@ class RegistrationRecovery:
     def _quarantine_tagged(self, parsed, notif, source, epoch, engine):
         # Until a local allocation exists a notification can neither confirm
         # completion nor create a registration. Never infer a legacy epoch.
+        status = (
+            split_typed_status(parsed.status)[0]
+            if isinstance(parsed.status, str)
+            else ""
+        )
         if (
             not self.limit
             or not isinstance(source, bytes)
@@ -254,7 +355,7 @@ class RegistrationRecovery:
             or any(c not in "0123456789abcdef" for c in epoch)
             or parsed.src_pp is None
             or parsed.src_tp is None
-            or parsed.status not in _RESULT_PRIORITY
+            or status not in _RESULT_PRIORITY
             or len(notif) + len(source) > 8192
         ):
             return
@@ -276,7 +377,7 @@ class RegistrationRecovery:
             parsed.src_tp,
         )
         previous = self._preactivation.get(key)
-        priority = _RESULT_PRIORITY[parsed.status]
+        priority = _RESULT_PRIORITY[status]
         if previous is not None:
             if priority >= previous[1]:
                 return
@@ -393,10 +494,15 @@ class RegistrationRecovery:
     ):
         rid = parsed.req_id
         bucket = self._early_results.get(rid)
+        status = (
+            split_typed_status(parsed.status)[0]
+            if isinstance(parsed.status, str)
+            else ""
+        )
         if (
             bucket is None
             or source is None
-            or parsed.status not in _RESULT_PRIORITY
+            or status not in _RESULT_PRIORITY
             or time.perf_counter() >= self._deadlines[rid]
         ):
             return
@@ -445,7 +551,7 @@ class RegistrationRecovery:
             parsed.src_pp,
             parsed.src_tp,
         )
-        priority = _RESULT_PRIORITY[parsed.status]
+        priority = _RESULT_PRIORITY[status]
         previous = bucket.get(key)
         if previous is None:
             if self._early_count >= MAX_RECORDS:
@@ -489,6 +595,8 @@ class RegistrationRecovery:
             )
 
     def shutdown(self):
+        with self._lock:
+            self._prestart_retry_epochs.clear()
         self._relay_executor.shutdown(wait=False, cancel_futures=True)
 
     def enqueue(self, kind, value):
@@ -559,10 +667,22 @@ class RegistrationRecovery:
         epoch = self._allocation_epoch(data)
         if data.get("cancel_active_recv"):
             state = self.pending.get(rid)
+            if epoch and (
+                self.active.get(rid) == epoch
+                or (state is not None and state.epoch == epoch)
+            ):
+                self._record_aborted_epoch_locked(rid, epoch)
             if state is not None and epoch == state.epoch:
+                if (state.retry_requested and state.retry_dispatched) or state.settled:
+                    self.w._failed_recv_reqs.put(rid)
+                    return True
                 self.cancel(state, "scheduler")
                 return True
-            if epoch and self.active.get(rid) == epoch and state is None:
+            if (
+                epoch
+                and self.active.get(rid) == epoch
+                and (state is None or state.epoch != epoch)
+            ):
                 self._legacy_waiting.pop(rid, None)
                 self._deadlines[rid] = -math.inf
             return epoch is not None
@@ -574,11 +694,24 @@ class RegistrationRecovery:
             )
             return True
         previous = self.pending.get(rid)
+        successor = bool(
+            previous is not None
+            and previous.settled
+            and previous.retry_requested
+            and previous.retry_dispatched
+            and previous.write_generation == 0
+            and previous.epoch != epoch
+            and int(data.get("write_generation", 0) or 0)
+            == previous.write_generation + 1
+        )
         if previous is not None and not (
-            previous.rehandshaking
-            and previous.epoch == epoch
-            and not previous.cancelling
-            and not previous.settled
+            successor
+            or (
+                previous.rehandshaking
+                and previous.epoch == epoch
+                and not previous.cancelling
+                and not previous.settled
+            )
         ):
             return True
         if rid in self._legacy_waiting:
@@ -615,6 +748,14 @@ class RegistrationRecovery:
             self.w._failed_recv_reqs.put(rid)
             return True
         source_free = expected_writers is not None and not expected_writers
+        if int(data.get("write_generation", 0) or 0) > 0 and not tagged_results:
+            logger.error(
+                "Reject retry generation without reliable registration req=%s epoch=%s",
+                rid,
+                epoch,
+            )
+            self.w._failed_recv_reqs.put(rid)
+            return True
         writers = (
             {rank for rank in targets if caps[rank]}
             if tagged_results
@@ -662,6 +803,11 @@ class RegistrationRecovery:
         wire = self._registration_wire(data, reliable)
         if self.active.get(rid) != epoch or now >= deadline:
             return True
+        write_recovery_enabled = bool(
+            tagged_results
+            and getattr(self.w, "_write_recovery_enabled", False)
+            and self.peer_supports_write_recovery(engine)
+        )
         if source_free:
             self._unpublished.pop(rid, None)
             self._take_early(rid)
@@ -677,12 +823,32 @@ class RegistrationRecovery:
                 reliable,
                 send_ranks,
                 expected_writers=frozenset(),
+                tagged_results=tagged_results,
+                write_generation=int(data.get("write_generation", 0) or 0),
+                write_recovery_enabled=write_recovery_enabled,
+                has_recovery_scope=(self._recovery_scoped.get(rid) == epoch),
             )
             state.settled = True
+            self._record_settled_epoch(rid, epoch, now)
             if previous is not None:
-                self._unbind_legacy(previous)
+                if successor:
+                    previous.settled_expires = now + max(
+                        float(getattr(self.w, "_max_lease_duration", 0.0) or 0.0),
+                        float(
+                            getattr(self.w, "_push_registration_timeout", 0.0) or 0.0
+                        ),
+                    )
+                    self.draining[rid, previous.epoch] = previous
+                    self.pending.pop(rid, None)
+                    self.next_tick = min(self.next_tick, previous.settled_expires)
+                else:
+                    self._unbind_legacy(previous)
             self.pending[rid] = state
-            self._queue_terminal(state, False)
+            if self._multi_d_gen0_sync_required(state):
+                rank = int(getattr(self.w, "_worker_global_rank", 0) or 0)
+                self.recv_settled.put((rid, epoch, rank))
+            else:
+                self._queue_terminal(state, False)
             return True
         expected_frozen = (
             frozenset(expected_writers) if expected_writers is not None else None
@@ -700,9 +866,22 @@ class RegistrationRecovery:
             send_ranks,
             expected_writers=expected_frozen,
             tagged_results=tagged_results,
+            write_generation=int(data.get("write_generation", 0) or 0),
+            write_recovery_enabled=write_recovery_enabled,
+            has_recovery_scope=(self._recovery_scoped.get(rid) == epoch),
         )
         if previous is not None:
-            self._unbind_legacy(previous)
+            if successor:
+                # Keep the drained predecessor bounded for late messages.
+                previous.settled_expires = now + max(
+                    float(getattr(self.w, "_max_lease_duration", 0.0) or 0.0),
+                    float(getattr(self.w, "_push_registration_timeout", 0.0) or 0.0),
+                )
+                self.draining[rid, previous.epoch] = previous
+                self.pending.pop(rid, None)
+                self.next_tick = min(self.next_tick, previous.settled_expires)
+            else:
+                self._unbind_legacy(previous)
         if not tagged_results:
             # Independent workers cannot queue a shared publication: the
             # leader could time out without sending while followers are
@@ -840,15 +1019,15 @@ class RegistrationRecovery:
         cancelling = state.cancelling
         wire_sequenced = state.tagged_results if cancelling else state.reliable
         if cancelling:
-            wire = self._registration_wire(
-                dict(
-                    data,
-                    local_block_ids=(),
-                    notify_release_only=True,
-                    cancel_active_recv=True,
-                ),
-                wire_sequenced,
+            cancel_data = dict(
+                data,
+                local_block_ids=(),
+                notify_release_only=True,
+                cancel_active_recv=True,
             )
+            if state.retry_requested:
+                cancel_data["write_retry_drain"] = True
+            wire = self._registration_wire(cancel_data, wire_sequenced)
         generation = state.generation
         relay = wire_sequenced and state.attempts == self.limit
         stats = w._push_obs_stats()
@@ -953,8 +1132,140 @@ class RegistrationRecovery:
             state.next_send = math.inf
             self.next_tick = min(self.next_tick, state.drain_deadline)
 
+    def _retry_window(self) -> float:
+        return max(
+            float(getattr(self.w, "_max_lease_duration", 0.0) or 0.0),
+            float(getattr(self.w, "_push_registration_timeout", 0.0) or 0.0),
+        )
+
+    def _expire_retried_reqs(self, now: float) -> None:
+        while self._retried_reqs:
+            rid, expires = next(iter(self._retried_reqs.items()))
+            if expires > now:
+                break
+            self._retried_reqs.pop(rid)
+        if len(self._retried_reqs) > MAX_RECORDS:
+            for rid in list(self._retried_reqs)[
+                : len(self._retried_reqs) - MAX_RECORDS
+            ]:
+                self._retried_reqs.pop(rid, None)
+        for table in (self._settled_epochs, self._isolated_epochs):
+            while table:
+                key, expires = next(iter(table.items()))
+                if expires > now:
+                    break
+                table.pop(key)
+            while len(table) > MAX_RECORDS:
+                table.popitem(last=False)
+
+    def _record_drain_epoch(self, table, rid, epoch, now):
+        if not rid or not epoch:
+            return
+        key = (str(rid), str(epoch))
+        expires = now + self._retry_window()
+        table[key] = expires
+        table.move_to_end(key)
+        while len(table) > MAX_RECORDS:
+            table.popitem(last=False)
+        self.next_tick = min(self.next_tick, expires)
+
+    def _record_settled_epoch(self, rid, epoch, now):
+        self._isolated_epochs.pop((str(rid), str(epoch)), None)
+        self._record_drain_epoch(self._settled_epochs, rid, epoch, now)
+
+    def _record_isolated_epoch(self, rid, epoch, now):
+        if (str(rid), str(epoch)) not in self._settled_epochs:
+            self._record_drain_epoch(self._isolated_epochs, rid, epoch, now)
+
+    def write_drain_state(self, rid: str, epoch: str) -> str:
+        """Local D-side proof state for one failed WRITE generation."""
+        rid = str(rid or "")
+        epoch = str(epoch or "")
+        if not rid or not epoch:
+            return "unproven"
+        with self._lock:
+            now = time.perf_counter()
+            self._expire_retried_reqs(now)
+            state = self.pending.get(rid)
+            if state is not None and state.epoch == epoch:
+                return "terminated" if state.settled else "unproven"
+            draining = self.draining.get((rid, epoch))
+            if draining is not None and draining.settled:
+                return "terminated"
+            if (rid, epoch) in self._settled_epochs:
+                return "terminated"
+            if (rid, epoch) in self._isolated_epochs:
+                return "isolated"
+            return "unproven"
+
+    def fence_unpublished(self, rid: str, epoch: str) -> bool:
+        """Atomically fence an active unpublished epoch so _start() cannot send it."""
+        rid = str(rid or "")
+        epoch = str(epoch or "")
+        if not rid or not epoch:
+            return False
+        with self._lock:
+            state = self.pending.get(rid)
+            if state is not None and state.epoch == epoch:
+                return False
+            if self.active.get(rid) != epoch or self._unpublished.get(rid) != epoch:
+                return False
+            self._legacy_waiting.pop(rid, None)
+            self._deadlines[rid] = -math.inf
+            self._unpublished.pop(rid, None)
+            self._record_settled_epoch(rid, epoch, time.perf_counter())
+            return True
+
+    def is_drain_unproven_terminal(self, rid: str, epoch: str) -> bool:
+        """Return True when (rid, epoch) permanently timed out unproven."""
+        rid = str(rid or "")
+        epoch = str(epoch or "")
+        if not rid or not epoch:
+            return False
+        with self._lock:
+            state = self.pending.get(rid)
+            if state is not None and state.epoch == epoch:
+                return bool(state.unproven_logged and not state.settled)
+            draining = self.draining.get((rid, epoch))
+            if draining is not None:
+                return bool(draining.unproven_logged and not draining.settled)
+            return False
+
+    def _dispatch_retry_or_fail(self, state, now: float) -> None:
+        rid, epoch = state.data["request_id"], state.epoch
+        if (
+            not state.retry_requested
+            or state.write_generation != 0
+            or rid in self._retried_reqs
+            or now >= state.deadline
+            or self.active.get(rid) != epoch
+            or self.pending.get(rid) is not state
+        ):
+            state.retry_requested = False
+            if not state.retry_dispatched:
+                self.retry_failures.put(
+                    (rid, epoch, WriteFailureReason.RETRY_EXHAUSTED.value)
+                )
+            self._queue_terminal(state, True)
+            return
+        state.retry_dispatched = True
+        self._retried_reqs[rid] = now + self._retry_window()
+        rank = int(getattr(self.w, "_worker_global_rank", 0) or 0)
+        self.retry_requests.put((rid, epoch, rank))
+        logger.warning(
+            "PUSH_REG drained, minting one bounded retry generation %s",
+            state.snapshot(),
+        )
+
     def _tick(self, now):
         self.next_tick = math.inf
+        self._expire_retried_reqs(now)
+        for key, state in list(self.draining.items()):
+            if state.settled:
+                if state.settled_expires <= now:
+                    self.draining.pop(key, None)
+                else:
+                    self.next_tick = min(self.next_tick, state.settled_expires)
         for state in (*self.pending.values(), *self.draining.values()):
             if state.settled:
                 continue
@@ -977,6 +1288,16 @@ class RegistrationRecovery:
                     )
                     state.unproven_logged = True
                     state.next_send = math.inf
+                    if state.retry_requested and not state.retry_dispatched:
+                        state.retry_requested = False
+                        self.retry_failures.put(
+                            (
+                                state.data["request_id"],
+                                state.epoch,
+                                WriteFailureReason.DRAIN_UNPROVEN.value,
+                            )
+                        )
+                        self._queue_terminal(state, True)
                 continue
             if now >= state.next_send:
                 if state.cancelling:
@@ -1034,31 +1355,233 @@ class RegistrationRecovery:
                 wake = min(wake, self._legacy_expiry[0][0])
             return None if math.isinf(wake) else max(0.0, wake - now)
 
+    def _record_rejected_retry(self, rid: str, epoch: str) -> None:
+        key = (rid, epoch)
+        self._rejected_retries[key] = time.perf_counter()
+        self._rejected_retries.move_to_end(key)
+        while len(self._rejected_retries) > MAX_RECORDS:
+            self._rejected_retries.popitem(last=False)
+
+    def _expected_d_ranks(self) -> int:
+        return int(getattr(self.w, "world_size", 1) or 1) * int(
+            getattr(self.w, "pp_world_size", 1) or 1
+        )
+
+    def reject_retry(self, rid, epoch, reason=""):
+        with self._lock:
+            state = self.pending.get(rid)
+            reject_reason = reason or WriteFailureReason.RETRY_EXHAUSTED.value
+            if state is None:
+                if (
+                    self.active.get(rid) != epoch
+                    and self._prestart_retry_epochs.get(rid) != epoch
+                ):
+                    logger.debug(
+                        "PUSH_REG reject write retry ignored req=%s epoch=%s "
+                        "state=missing reason=%s",
+                        rid,
+                        epoch,
+                        reason,
+                    )
+                    return False
+                # Sibling D rank was activated for this epoch (e.g., waiting on
+                # handshake) before _start() ran, or already joined the pre-start
+                # retry barrier awaiting Gen 1. Poison the deadline so any late
+                # _start() is dropped by registration_current(), record rejection
+                # to suppress recv_failed echo in finished(), and fail locally
+                # immediately instead of waiting for 480s timeout.
+                self._prestart_retry_epochs.pop(rid, None)
+                self._legacy_waiting.pop(rid, None)
+                self._deadlines[rid] = -math.inf
+                self._record_rejected_retry(rid, epoch)
+                self.retry_failures.put((rid, epoch, reject_reason))
+                self.w._failed_recv_reqs.put(rid)
+                logger.warning(
+                    "PUSH_REG reject write retry (pre-start) req=%s epoch=%s reason=%s",
+                    rid,
+                    epoch,
+                    reject_reason,
+                )
+                return True
+            if state.epoch != epoch:
+                logger.debug(
+                    "PUSH_REG reject write retry ignored req=%s epoch=%s "
+                    "state=epoch_mismatch reason=%s",
+                    rid,
+                    epoch,
+                    reason,
+                )
+                return False
+            state.retry_rejected = True
+            self._record_rejected_retry(rid, epoch)
+            if state.settled:
+                self.pending.pop(rid, None)
+                self._deadlines.pop(rid, None)
+                if self.active.get(rid) == epoch:
+                    self.active.pop(rid, None)
+                self._clear_epoch_aux_locked(rid, epoch)
+            else:
+                # Keep pending/active intact so finished(rid, failed=True)
+                # isolates in-flight DMA into draining until cancel ACK arrives.
+                state.retry_requested = False
+                self.cancel(state, reject_reason)
+            self.retry_failures.put((rid, epoch, reject_reason))
+            self.w._failed_recv_reqs.put(rid)
+            logger.warning(
+                "PUSH_REG reject write retry req=%s epoch=%s reason=%s "
+                "write_generation=%s settled=%s",
+                rid,
+                epoch,
+                reject_reason,
+                state.write_generation,
+                state.settled,
+            )
+            return True
+
+    def commit_recv(self, rid, epoch):
+        with self._lock:
+            state = self.pending.get(rid)
+            if (
+                state is None
+                or state.epoch != epoch
+                or not state.settled
+                or state.cancelling
+                or state.retry_requested
+                or state.detached
+            ):
+                return False
+            self._queue_terminal(state, False)
+            return True
+
+    def sync_write_retry(self, rid, epoch):
+        with self._lock:
+            state = self.pending.get(rid)
+            if state is None:
+                if self.active.get(rid) != epoch:
+                    return False
+                now = time.perf_counter()
+                deadline = self._deadlines.get(rid, math.inf)
+                # Pre-start sibling D rank (e.g., still waiting on handshake):
+                # remove E0 from active so late _start(E0) cannot publish it,
+                # while preserving _deadlines[rid] for Gen 1 activation so
+                # activate(rid, E1, T1, retry_generation=True) inherits
+                # min(T0, T1) instead of -inf.
+                self._legacy_waiting.pop(rid, None)
+                self.active.pop(rid, None)
+                if (
+                    self._unpublished.get(rid) == epoch
+                    and rid not in self._retried_reqs
+                    and now < deadline
+                ):
+                    self._unpublished.pop(rid, None)
+                    if (
+                        len(self._prestart_retry_epochs) >= MAX_RECORDS
+                        and rid not in self._prestart_retry_epochs
+                    ):
+                        self._prestart_retry_epochs.pop(
+                            next(iter(self._prestart_retry_epochs))
+                        )
+                    self._prestart_retry_epochs[rid] = epoch
+                    self._record_settled_epoch(rid, epoch, now)
+                    self._retried_reqs[rid] = now + self._retry_window()
+                    rank = int(getattr(self.w, "_worker_global_rank", 0) or 0)
+                    self.retry_requests.put((rid, epoch, rank))
+                    return True
+                self._prestart_retry_epochs.pop(rid, None)
+                self._unpublished.pop(rid, None)
+                self._deadlines[rid] = -math.inf
+                self.retry_failures.put(
+                    (rid, epoch, WriteFailureReason.RETRY_EXHAUSTED.value)
+                )
+                self.w._failed_recv_reqs.put(rid)
+                return False
+            if state.epoch != epoch or state.write_generation != 0 or state.detached:
+                return False
+            if state.retry_dispatched:
+                return True
+            if state.settled and not state.cancelling:
+                state.retry_requested = True
+                self._dispatch_retry_or_fail(state, time.perf_counter())
+                return True
+            if not state.settled and not state.cancelling:
+                state.retry_requested = True
+                self.cancel(state, "peer rank WRITE retry")
+                return True
+            return False
+
     def finished(self, rid, failed):
         with self._lock:
+            self._prestart_retry_epochs.pop(rid, None)
             epoch = self.active.pop(rid, None)
             self._abandon_early(rid)
             self._deadlines.pop(rid, None)
             if epoch is None:
                 return
-            unpublished = self._unpublished.pop(rid, None) == epoch
+            scoped, aborted, unpublished = self._clear_epoch_aux_locked(rid, epoch)
             self._legacy_waiting.pop(rid, None)
             state = self.pending.get(rid)
+            now = time.perf_counter()
             if state is None or state.epoch != epoch:
-                if failed and not unpublished:
+                old_state = self.pending.pop(rid, None) if state is not None else None
+                if old_state is not None:
+                    if old_state.settled:
+                        self._record_settled_epoch(rid, old_state.epoch, now)
+                        self._retire_legacy(old_state)
+                    elif failed:
+                        logger.error(
+                            "PUSH_REG isolate superseded pending DMA %s",
+                            old_state.snapshot(),
+                        )
+                        self.safety.put((rid, old_state.epoch, False))
+                        self._record_isolated_epoch(rid, old_state.epoch, now)
+                        old_state.detached = True
+                        self.draining[rid, old_state.epoch] = old_state
+                        self.next_tick = min(self.next_tick, now)
+                        self.w._push_writer_wake.set()
+                    else:
+                        self._retire_legacy(old_state)
+                if unpublished:
+                    self._record_settled_epoch(rid, epoch, now)
+                elif failed:
                     self.safety.put((rid, epoch, False))
+                    self._record_isolated_epoch(rid, epoch, now)
+                if (
+                    failed
+                    and state is None
+                    and scoped
+                    and not aborted
+                    and getattr(self.w, "_write_recovery_enabled", False)
+                    and self.limit > 0
+                    and self._expected_d_ranks() > 1
+                    and (rid, epoch) not in self._rejected_retries
+                ):
+                    rank = int(getattr(self.w, "_worker_global_rank", 0) or 0)
+                    self.recv_failed.put((rid, epoch, rank))
                 return
             self.pending.pop(rid)
+            if (
+                failed
+                and not aborted
+                and self._multi_d_gen0_sync_required(state)
+                and not state.terminal_queued
+                and not state.retry_rejected
+            ):
+                rank = int(getattr(self.w, "_worker_global_rank", 0) or 0)
+                self.recv_failed.put((rid, epoch, rank))
             if unpublished:
+                self._record_settled_epoch(rid, epoch, now)
                 self._unbind_legacy(state)
             elif failed and not state.settled:
                 logger.error("PUSH_REG isolate pending DMA %s", state.snapshot())
                 self.safety.put((rid, epoch, False))
+                self._record_isolated_epoch(rid, epoch, now)
                 state.detached = True
                 self.draining[rid, epoch] = state
                 self.next_tick = min(self.next_tick, time.perf_counter())
                 self.w._push_writer_wake.set()
             else:
+                if state.settled:
+                    self._record_settled_epoch(rid, epoch, now)
                 self._retire_legacy(state)
 
     def _legacy_full(self):
@@ -1152,6 +1675,16 @@ class RegistrationRecovery:
                 or state.data["remote_engine_id"] != eid
                 or not self._original_session(state)
             ):
+                logger.debug(
+                    "PUSH_REG late/settled result dropped req=%s epoch=%s eid=%s "
+                    "kind=%s state=%s settled=%s",
+                    rid,
+                    epoch,
+                    eid,
+                    "ack" if tagged_ack else "result",
+                    "missing" if state is None else "present",
+                    state.settled if state is not None else "",
+                )
                 return True
             if tagged_ack:
                 if (
@@ -1191,6 +1724,12 @@ class RegistrationRecovery:
             # main poller dispatch anything that is not a scoped D result.
             return parsed.req_id in self.active
         if state.settled or not self._original_session(state):
+            logger.debug(
+                "PUSH_REG late legacy result dropped req=%s epoch=%s settled=%s",
+                parsed.req_id,
+                state.epoch,
+                state.settled,
+            )
             return True
         (rank,) = (
             key for key in state.writers if _agent_key(state.targets[key]) == source
@@ -1208,19 +1747,63 @@ class RegistrationRecovery:
         self._consume_result(state, rank, parsed)
         return True
 
+    def _multi_d_gen0_sync_required(self, state) -> bool:
+        if not (
+            state.write_recovery_enabled
+            and state.has_recovery_scope
+            and state.tagged_results
+            and state.write_generation == 0
+        ):
+            return False
+        return self._expected_d_ranks() > 1
+
     def _queue_terminal(self, state, failed):
         if not state.detached and not state.terminal_queued:
             state.terminal_queued = True
             self.terminals.put((state, failed))
+            rid = state.data["request_id"]
+            if (
+                failed
+                and self._aborted_epochs.get(rid) != state.epoch
+                and self._multi_d_gen0_sync_required(state)
+            ):
+                rank = int(getattr(self.w, "_worker_global_rank", 0) or 0)
+                self.recv_failed.put((rid, state.epoch, rank))
 
     def _consume_result(self, state, rank, parsed):
         if rank not in state.writers:
             self.w._push_obs_stats().duplicate_notifs_ignored += 1
             return
         rid, epoch = state.data["request_id"], state.epoch
+        status, reason = split_typed_status(parsed.status)
         if not state.cancelling and time.perf_counter() >= state.deadline:
             self.cancel(state, "receive deadline")
-        if parsed.status == "ERR":
+        if status == "ERR":
+            state.failed_reason = reason
+            if reason and reason != WRITE_RETRY_REASON and state.write_recovery_enabled:
+                self.retry_failures.put((rid, epoch, reason))
+            retryable = (
+                reason == WRITE_RETRY_REASON
+                and state.write_recovery_enabled
+                and state.write_generation == 0
+                and not state.cancelling
+                and not state.settled
+                and not state.detached
+                and time.perf_counter() < state.deadline
+            )
+            logger.warning(
+                "PUSH_REG WRITE error req=%s epoch=%s rank=%d status=%s "
+                "reason=%s retryable=%s write_generation=%s",
+                rid,
+                epoch,
+                rank,
+                parsed.status,
+                reason,
+                retryable,
+                state.write_generation,
+            )
+            if retryable:
+                state.retry_requested = True
             self.cancel(state, "WRITE error")
             if not state.tagged_results:
                 self._queue_terminal(state, True)
@@ -1235,13 +1818,23 @@ class RegistrationRecovery:
             topology_ok = parsed.tp_size == tp and parsed.pp_producers * max(
                 tp // self.w.world_size, 1
             ) == len(state.writers)
-        if parsed.status == "CANCEL" and not state.cancelling:
+        if status == "CANCEL" and not state.cancelling:
             if topology_ok:
                 self.cancel(state, "producer aborted", skip=(rank,))
             else:
                 self.cancel(state, "producer topology mismatch")
                 return
-        if state.settled or parsed.status != ("CANCEL" if state.cancelling else "OK"):
+        if state.settled or status != ("CANCEL" if state.cancelling else "OK"):
+            logger.debug(
+                "PUSH_REG late result dropped req=%s epoch=%s rank=%d "
+                "status=%s settled=%s cancelling=%s",
+                rid,
+                epoch,
+                rank,
+                parsed.status,
+                state.settled,
+                state.cancelling,
+            )
             return
         if not topology_ok:
             self.cancel(state, "producer topology mismatch")
@@ -1251,15 +1844,20 @@ class RegistrationRecovery:
             self.w._push_obs_stats().duplicate_notifs_ignored += 1
             return
         seen.add(rank)
-        logger.debug(
-            "PUSH_REG %s req=%s epoch=%s rank=%d", parsed.status, rid, epoch, rank
-        )
+        logger.debug("PUSH_REG %s req=%s epoch=%s rank=%d", status, rid, epoch, rank)
         if seen == state.writers:
             state.settled = True
+            now = time.perf_counter()
+            self._record_settled_epoch(rid, epoch, now)
             if state.detached:
                 self.draining.pop((rid, epoch), None)
                 self._retire_legacy(state)
                 self.safety.put((rid, epoch, True))
+            elif state.retry_requested:
+                self._dispatch_retry_or_fail(state, time.perf_counter())
+            elif not state.cancelling and self._multi_d_gen0_sync_required(state):
+                rank = int(getattr(self.w, "_worker_global_rank", 0) or 0)
+                self.recv_settled.put((rid, epoch, rank))
             else:
                 self._queue_terminal(state, state.cancelling)
 

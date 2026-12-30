@@ -266,6 +266,9 @@ class RegistrationMixin:
             supports_sequenced_registration_ack=bool(
                 getattr(getattr(self, "_recovery", None), "limit", 0)
             ),
+            supports_write_recovery=bool(
+                getattr(self, "_write_recovery_enabled", False)
+            ),
             registration_writer=not (
                 getattr(self, "_empty_producer_rank", False)
                 and self._is_predictable_empty_producer()

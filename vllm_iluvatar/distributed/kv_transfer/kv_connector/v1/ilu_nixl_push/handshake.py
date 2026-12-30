@@ -938,6 +938,18 @@ class HandshakeMixin:
             if recovery is not None:
                 capabilities = recovery.peers.setdefault(engine_id, {})
                 writers = recovery.peer_writers.setdefault(engine_id, set())
+                supports_write_recovery = bool(
+                    getattr(self, "_write_recovery_enabled", False)
+                    and fetched_ranks
+                    and all(
+                        getattr(meta, "supports_write_recovery", False)
+                        for _, _, _, meta in fetched_ranks
+                    )
+                )
+                if supports_write_recovery:
+                    recovery.write_recovery_peers[engine_id] = True
+                else:
+                    recovery.write_recovery_peers.pop(engine_id, None)
                 for key, _, _, meta in fetched_ranks:
                     writer = getattr(meta, "registration_writer", True)
                     if getattr(meta, "supports_sequenced_registration_ack", False):

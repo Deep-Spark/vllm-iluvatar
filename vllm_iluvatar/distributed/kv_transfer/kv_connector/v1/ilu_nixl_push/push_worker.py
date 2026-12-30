@@ -44,6 +44,9 @@ from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+import vllm_iluvatar
+from vllm_iluvatar.version import format_identity
+
 from ..ilu_nixl_common.dsv41 import (
     evaluate_pre_quorum,
     expected_producer_coordinates,
@@ -112,6 +115,14 @@ from .metadata import (
 from .progress import PushWriterWake, ucx_progress
 from .recovery import REG_RELAY, RegistrationRecovery
 from .registration import RegistrationMixin
+from .write_recovery import (
+    recovery_router_url,
+    redact_router_url,
+    typed_error_status,
+    write_recovery_enabled,
+    write_recovery_topology_supported,
+)
+from .write_recovery_worker_controller import WriteRecoveryWorkerController
 from .xfer_plan import (
     CompiledXferPlan,
     align_push_group_blocks,
@@ -131,6 +142,8 @@ class DecodeCancellation:
     drained: bool = False
     draining: bool = False
     fenced_pending: bool = False
+    retry_generation: bool = False
+    producer: str | None = None
 
 
 def _infer_pp_split(vllm_config) -> str:
@@ -360,6 +373,12 @@ class IluNixlPushConnectorWorkerMixin(
         # behaviour) stranded every block on ``kv_lease_duration``.
         self._send_done_pending: dict[str, float] = {}
         self._send_done_pending_lock = threading.Lock()
+        # Generation-scoped send failure markers (req_id -> failed epoch),
+        # protected by ``_sending_transfers_lock``. Prevents later chunks of a
+        # failed generation from submitting even after get_transfer_results()
+        # drains ``_send_failures``, while allowing a new retry/recovery
+        # generation to start clean without inheriting old failures.
+        self._failed_send_epochs: dict[str, str | None] = {}
         # Per-request absolute hard deadline for P-side KV leases, so a decoder
         # that keeps heartbeating cannot pin producer blocks forever, while
         # defaulting safely above ``push_registration_timeout + kv_lease_duration``.
@@ -402,6 +421,7 @@ class IluNixlPushConnectorWorkerMixin(
         self._aborted_req_tombstones: dict[str, tuple[float, bool, bool]] = {}
         self._cancelled_d_regs: dict[RegistrationKey, DecodeCancellation] = {}
         self._aborted_inflight_sends: set[str] = set()
+        self._aborted_stage_inflight_chunk: dict[str, bool] = {}
         self._cancel_ack_inflight_sends: set[str] = set()
         self._draining_d_cancels: dict[str, DecodeCancellation] = {}
         self._aborted_recv_reqs: set[str] = set()
@@ -472,6 +492,7 @@ class IluNixlPushConnectorWorkerMixin(
         self._chunk_current: set[tuple[str, int]] = set()
         self._chunk_inbox: queue.Queue[_ChunkBulkTask] = queue.Queue()
         self._chunk_deferred: list[_ChunkBulkTask] = []
+        self._chunk_draining_reqs: set[str] = set()
         self._chunk_open: set[str] = set()
         self._chunk_registrations: dict[str, dict[str, Any]] = {}
         self._store_recovery_cancelled_producers: set[str] = set()
@@ -481,7 +502,51 @@ class IluNixlPushConnectorWorkerMixin(
         self._store_recovery_reqs: set[str] = set()
         self._write_submitted_reqs: set[str] = set()
         self._store_recovery_signals_lock = threading.Lock()
+        self._staging_counts_lock = threading.Lock()
+        self._stage_active: dict[str, int] = {}
+        self._chunk_queued: dict[str, int] = {}
+        self._write_recovery_enabled = write_recovery_enabled(
+            self.kv_transfer_config
+        ) and write_recovery_topology_supported(
+            getattr(self, "vllm_config", vllm_config)
+        )
+        self._wr = WriteRecoveryWorkerController(
+            self, enabled=self._write_recovery_enabled
+        )
         self._ensure_req_indices()
+
+        topology_supported = write_recovery_topology_supported(
+            getattr(self, "vllm_config", vllm_config)
+        )
+        recovery_cfg_enabled = write_recovery_enabled(self.kv_transfer_config)
+        kv_role = getattr(self.kv_transfer_config, "kv_role", None) or (
+            "kv_consumer" if self._is_consumer_role else "kv_producer"
+        )
+        logger.info(
+            "ilu_nixl_push worker startup version=%s path=%s kv_role=%s "
+            "enable_preoutput_recovery_cfg=%s write_recovery_enabled=%s "
+            "topology_supported=%s recovery_router_url=%s "
+            "push_registration_max_retries=%s host_staging_producer=%s",
+            format_identity(),
+            vllm_iluvatar.__file__,
+            kv_role,
+            recovery_cfg_enabled,
+            self._write_recovery_enabled,
+            topology_supported,
+            redact_router_url(recovery_router_url(self.kv_transfer_config)),
+            int(getattr(self._recovery, "limit", 0) or 0),
+            self._host_staging_producer,
+        )
+        if recovery_cfg_enabled and not topology_supported:
+            logger.warning(
+                "WRITE recovery disabled by topology (PCP/DCP > 1) "
+                "kv_role=%s enable_preoutput_recovery_cfg=%s "
+                "write_recovery_enabled=%s topology_supported=%s",
+                kv_role,
+                recovery_cfg_enabled,
+                self._write_recovery_enabled,
+                topology_supported,
+            )
 
     def _record_store_recovery_cancelled(self, *req_ids: str | None) -> None:
         self._record_store_recovery_signal(
@@ -620,6 +685,12 @@ class IluNixlPushConnectorWorkerMixin(
             unsubmitted.clear()
         return out_cancelled, out_expired, out_unsubmitted
 
+    # --- Bounded pre-output WRITE recovery (delegated to WriteRecoveryWorkerController) --- #
+
+    def request_staging_safe_state(self, req_id: str) -> dict[str, Any]:
+        """Read-only Host Staging ownership/safe-completion query for PREFILL."""
+        return self._wr.request_staging_safe_state(req_id)
+
     def _push_obs_stats(self) -> PushObservabilityStats:
         stats = getattr(self, "_obs_stats", None)
         if stats is None:
@@ -651,6 +722,28 @@ class IluNixlPushConnectorWorkerMixin(
             return
         self._ensure_req_indices()
         self._set_store_recovery_reqs(getattr(metadata, "store_recovered_reqs", ()))
+        wr = getattr(self, "_wr", None)
+        if wr is not None:
+            scopes = getattr(metadata, "write_recovery_scopes", None)
+            if isinstance(scopes, dict) and scopes:
+                wr.remember_scopes(scopes)
+            scoped_reqs = getattr(metadata, "write_recovery_scoped_reqs", ()) or ()
+            if scoped_reqs:
+                wr.remember_scoped_reqs(scoped_reqs)
+            for rid in getattr(metadata, "store_recovery_reset_reqs", ()) or ():
+                wr.reset_store_recovery(rid)
+            for rid in getattr(metadata, "store_recovery_blocked_reqs", ()) or ():
+                wr.mark_store_recovery_blocked(rid)
+            probe_fences = getattr(metadata, "store_recovery_probe_fences", None) or {}
+            for rid in getattr(metadata, "store_recovery_probes", ()) or ():
+                fence = (
+                    probe_fences.get(rid, 0) if isinstance(probe_fences, dict) else 0
+                )
+                wr.probe_store_recovery(rid, fence)
+            for item in getattr(metadata, "write_recovery_evidence_probes", ()) or ():
+                if isinstance(item, (tuple, list)) and len(item) == 2:
+                    wr.probe_failed_epoch(item[0], item[1])
+        release_reqs = getattr(metadata, "write_recovery_release_reqs", ()) or ()
         with self._chunk_lock:
             for rid, peer in getattr(metadata, "producer_peers", {}).items():
                 if rid not in self._stopped_producers:
@@ -706,8 +799,48 @@ class IluNixlPushConnectorWorkerMixin(
                         deadline,
                         shared=self._registration_has_other_sender(reg),
                         engine_id=reg.get("remote_engine_id"),
+                        retry_generation=bool(
+                            int(reg.get("write_generation", 0) or 0) > 0
+                        ),
+                        has_recovery_scope=(wr is not None and wr.has_scope(rid)),
                     )
+            for rid in getattr(metadata, "aborted_recv_reqs", ()) or ():
+                mark_aborted = getattr(recovery, "mark_aborted", None)
+                if callable(mark_aborted):
+                    mark_aborted(rid)
+        retry_rejections = getattr(metadata, "write_retry_rejections", ()) or ()
+        if retry_rejections and recovery is not None:
+            for rid, epoch, reason in retry_rejections:
+                recovery.reject_retry(rid, epoch, reason)
+        retry_syncs = getattr(metadata, "write_retry_sync_reqs", ()) or ()
+        if retry_syncs and recovery is not None:
+            for rid, epoch in retry_syncs:
+                recovery.sync_write_retry(rid, epoch)
+        recv_commits = getattr(metadata, "write_recv_commit_reqs", ()) or ()
+        if recv_commits and recovery is not None:
+            for rid, epoch in recv_commits:
+                recovery.commit_recv(rid, epoch)
         super().start_load_kv(metadata)
+        if release_reqs:
+            now_rel = time.perf_counter()
+            with self._sending_transfers_lock:
+                for rid in release_reqs:
+                    self._send_failures.discard(rid)
+            evict_only: list[str] = []
+            with self._send_done_pending_lock:
+                for rid in release_reqs:
+                    if rid in self._reqs_to_send or rid in self._reqs_to_process:
+                        self._send_done_pending.setdefault(rid, now_rel)
+                    else:
+                        evict_only.append(rid)
+            if evict_only:
+                if self._writer_is_live():
+                    for rid in evict_only:
+                        self._evict_finished_inbox.put(rid)
+                    self._push_writer_wake.set()
+                else:
+                    for rid in evict_only:
+                        self._evict_finished_request(rid)
         if metadata.reqs_to_send:
             hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
             if not isinstance(hard_deadlines, dict):
@@ -1327,12 +1460,12 @@ class IluNixlPushConnectorWorkerMixin(
                     self._chunk_registrations.pop(req_id, None)
                     aborted_reqs.add(req_id)
 
-        if aborted_reqs and hasattr(self, "_chunk_deferred"):
-            self._chunk_deferred = [
-                task
-                for task in self._chunk_deferred
-                if task.request_id not in aborted_reqs
-            ]
+            if aborted_reqs and hasattr(self, "_chunk_deferred"):
+                self._chunk_deferred = [
+                    task
+                    for task in self._chunk_deferred
+                    if task.request_id not in aborted_reqs
+                ]
 
         if aborted_reqs:
             release_now: list[str] = []
@@ -1345,9 +1478,18 @@ class IluNixlPushConnectorWorkerMixin(
                         if hasattr(self, "_inflight_send_targets"):
                             self._inflight_send_targets.pop(rid, None)
                         release_now.append(rid)
+            wr = getattr(self, "_wr", None)
             for rid in release_now:
                 if hasattr(self, "_tail_chunk_ready_at"):
                     self._tail_chunk_ready_at.pop(rid, None)
+                if wr is not None and wr.is_staging_drain_unconfirmed(rid):
+                    logger.error(
+                        "Host wire staging drain unconfirmed for req=%s on "
+                        "disconnected engine %s; isolating source blocks",
+                        rid,
+                        engine_id,
+                    )
+                    continue
                 self._writer_done_sending.put((rid, False))
             logger.info(
                 "Aborted %d pending push send(s) for disconnected engine %s "
@@ -2039,6 +2181,9 @@ class IluNixlPushConnectorWorkerMixin(
             try:
                 # 0. Single-Owner NIXL installs, heartbeats, and raw notifs.
                 self._drain_single_owner_inboxes()
+                wr = getattr(self, "_wr", None)
+                if wr is not None and wr.enabled:
+                    wr.drain_inbox()
                 # Close an expired source before processing deferred submissions.
                 if hasattr(self, "_source_retire_inbox"):
                     while True:
@@ -2177,6 +2322,8 @@ class IluNixlPushConnectorWorkerMixin(
                 # 4b. Non-blocking chunk promotion + ready chunked-bulk WRITEs.
                 self._activate_pending_chunks()
                 self._drain_chunk_inbox()
+                if wr is not None and wr.enabled:
+                    wr.progress_replay()
 
                 # 5. Reap completed WRITE transfers & emit fast :ERR on async failure.
                 if self._sending_transfers:
@@ -2196,6 +2343,8 @@ class IluNixlPushConnectorWorkerMixin(
                             str, tuple[str, str, list[int]] | None
                         ] = {}
                         for rid in done_send:
+                            if rid in self._send_failures:
+                                failed_send.add(rid)
                             if hasattr(self, "_inflight_send_engines"):
                                 self._inflight_send_engines.pop(rid, None)
                             target = getattr(self, "_inflight_send_targets", {}).pop(
@@ -2209,6 +2358,16 @@ class IluNixlPushConnectorWorkerMixin(
                                 isinstance(aborted_inflight, set)
                                 and rid in aborted_inflight
                             )
+                            if is_cancel_ack or is_aborted:
+                                # Aborted / D-cancelled inflight handles that
+                                # finish with ERR still release source blocks
+                                # cleanly via finished_sending once drained.
+                                self._send_failures.discard(rid)
+                                failed_epochs = getattr(
+                                    self, "_failed_send_epochs", None
+                                )
+                                if isinstance(failed_epochs, dict):
+                                    failed_epochs.pop(rid, None)
                             if (
                                 rid in failed_send
                                 and target is not None
@@ -2221,9 +2380,16 @@ class IluNixlPushConnectorWorkerMixin(
                             elif is_aborted:
                                 aborted_targets[rid] = target
                     pending_inv = getattr(self, "_pending_invalidated_eids", ())
+                    retry_drain_handled: set[str] = set()
+                    drain_unconfirmed_isolated: set[str] = set()
+                    stage_still_active: set[str] = set()
                     for rid, (dst_eid, rem_req_id, rkeys) in failed_targets.items():
                         if dst_eid in pending_inv or not self._session_accepts_work(
                             dst_eid
+                        ):
+                            continue
+                        if wr is not None and wr.handle_write_failure(
+                            rid, (dst_eid, rem_req_id, rkeys)
                         ):
                             continue
                         for rkey in rkeys:
@@ -2231,13 +2397,51 @@ class IluNixlPushConnectorWorkerMixin(
                                 rid, rem_req_id, dst_eid, rkey
                             )
                     for rid, target in cancel_ack_targets.items():
+                        if self._staging_counts_for(rid)[0] > 0:
+                            stage_still_active.add(rid)
+                            continue
                         cancel_ack_inflight.discard(rid)
                         if isinstance(aborted_inflight, set):
                             aborted_inflight.discard(rid)
-                        cancellation = getattr(self, "_draining_d_cancels", {}).pop(
-                            rid, None
+                        aborted_stage_map = getattr(
+                            self, "_aborted_stage_inflight_chunk", None
                         )
+                        if isinstance(aborted_stage_map, dict):
+                            aborted_stage_map.pop(rid, None)
+                        draining = getattr(self, "_draining_d_cancels", {})
+                        cancellation = draining.get(rid)
+                        retry_drain = bool(
+                            cancellation is not None
+                            and getattr(cancellation, "retry_generation", False)
+                        )
+                        if retry_drain and wr is not None:
+                            retry_drain_handled.add(rid)
+                            producer = cancellation.producer or rid
+                            old_epoch = str(
+                                cancellation.registration.get("reg_epoch")
+                                or cancellation.registration.get("allocation_epoch")
+                                or ""
+                            )
+                            if not wr.handle_drain_proven(producer, old_epoch):
+                                wr.finish_unproven_retry_drain(producer, cancellation)
+                                continue
+                            draining.pop(rid, None)
+                            wr.finish_retry_drain_cancellation(cancellation)
+                            continue
+                        if wr is not None and wr.is_staging_drain_unconfirmed(rid):
+                            if cancellation is not None:
+                                draining.pop(rid, None)
+                                self._retain_d_cancellation(cancellation)
+                            drain_unconfirmed_isolated.add(rid)
+                            logger.error(
+                                "Host wire staging drain unconfirmed for "
+                                "D-cancelled req=%s; suppressing CANCEL ACK "
+                                "and isolating source blocks",
+                                rid,
+                            )
+                            continue
                         if cancellation is not None:
+                            draining.pop(rid, None)
                             self._finish_d_cancellation(cancellation)
                         elif target is not None:
                             dst_eid, rem_req_id, _ = target
@@ -2250,7 +2454,40 @@ class IluNixlPushConnectorWorkerMixin(
                             self._emit_cancel_ack_on_writer(rid)
                         self._evict_finished_request(rid)
                     for rid, target in aborted_targets.items():
+                        if self._staging_counts_for(rid)[0] > 0:
+                            stage_still_active.add(rid)
+                            continue
                         aborted_inflight.discard(rid)
+                        aborted_stage_map = getattr(
+                            self, "_aborted_stage_inflight_chunk", None
+                        )
+                        if isinstance(aborted_stage_map, dict):
+                            aborted_stage_map.pop(rid, None)
+                        if wr is not None and wr.is_staging_drain_unconfirmed(rid):
+                            notified = self._emit_abort_err_on_writer(rid)
+                            if not notified and target is not None:
+                                dst_eid, rem_req_id, rkeys = target
+                                if (
+                                    dst_eid not in pending_inv
+                                    and self._session_accepts_work(dst_eid)
+                                ):
+                                    for rkey in rkeys:
+                                        self._emit_registration_error(
+                                            rid, rem_req_id, dst_eid, rkey
+                                        )
+                                    notified = True
+                            self._record_aborted_req_tombstone(
+                                rid, notified=notified, use_cancel_quorum=False
+                            )
+                            self._evict_finished_request(rid)
+                            drain_unconfirmed_isolated.add(rid)
+                            logger.error(
+                                "Host wire staging drain unconfirmed for "
+                                "aborted req=%s; isolating source blocks "
+                                "instead of emitting finished_sending",
+                                rid,
+                            )
+                            continue
                         if target is not None:
                             dst_eid, rem_req_id, _ = target
                             if (
@@ -2262,6 +2499,8 @@ class IluNixlPushConnectorWorkerMixin(
                             self._emit_cancel_ack_on_writer(rid)
                         self._evict_finished_request(rid)
                     for rid in done_send:
+                        if rid in stage_still_active:
+                            continue
                         logger.debug(
                             "PUSH_REG WRITE reaped p=%s pp=%s tp=%s failed=%s",
                             rid,
@@ -2269,6 +2508,10 @@ class IluNixlPushConnectorWorkerMixin(
                             self.tp_rank,
                             rid in failed_send,
                         )
+                        if rid in retry_drain_handled or (
+                            rid in drain_unconfirmed_isolated
+                        ):
+                            continue
                         if (
                             hasattr(self, "_tail_chunk_ready_at")
                             and rid in self._tail_chunk_ready_at
@@ -2289,6 +2532,10 @@ class IluNixlPushConnectorWorkerMixin(
                                 and rid not in aborted_targets
                                 and rid not in cancel_ack_targets,
                             )
+
+                self._drain_aborted_stage_inflight_sends()
+                if wr is not None and wr.enabled:
+                    wr.progress_replay()
 
                 # 6. Tear down replaced / TTL-expired remote engines safely on writer.
                 if hasattr(self, "_evict_engine_inbox"):
@@ -2369,10 +2616,140 @@ class IluNixlPushConnectorWorkerMixin(
                 woke = wake.wait(timeout=0.005)
                 confirm_idle_poll = not woke and not idle_poll_confirmed
 
+    def _drain_aborted_stage_inflight_sends(self) -> None:
+        """Complete aborted sends / D-cancels whose D2H Host-Staging just drained."""
+        aborted_inflight = getattr(self, "_aborted_inflight_sends", None)
+        cancel_ack_inflight = getattr(self, "_cancel_ack_inflight_sends", None)
+        aborted_stage_map = getattr(self, "_aborted_stage_inflight_chunk", None)
+        if not aborted_inflight and not cancel_ack_inflight:
+            return
+        draining = getattr(self, "_draining_d_cancels", {})
+        wr = getattr(self, "_wr", None)
+        if isinstance(cancel_ack_inflight, set) and cancel_ack_inflight:
+            for rid in list(cancel_ack_inflight):
+                with self._sending_transfers_lock:
+                    has_write = bool(self._sending_transfers.get(rid))
+                if has_write or self._staging_counts_for(rid)[0] > 0:
+                    continue
+                cancel_ack_inflight.discard(rid)
+                if isinstance(aborted_inflight, set):
+                    aborted_inflight.discard(rid)
+                if isinstance(aborted_stage_map, dict):
+                    aborted_stage_map.pop(rid, None)
+                cancellation = draining.get(rid)
+                retry_drain = bool(
+                    cancellation is not None
+                    and getattr(cancellation, "retry_generation", False)
+                )
+                if retry_drain and wr is not None:
+                    producer = cancellation.producer or rid
+                    old_epoch = str(
+                        cancellation.registration.get("reg_epoch")
+                        or cancellation.registration.get("allocation_epoch")
+                        or ""
+                    )
+                    if not wr.handle_drain_proven(producer, old_epoch):
+                        wr.finish_unproven_retry_drain(producer, cancellation)
+                        continue
+                    draining.pop(rid, None)
+                    wr.finish_retry_drain_cancellation(cancellation)
+                    continue
+                if cancellation is not None:
+                    draining.pop(rid, None)
+                    if wr is not None and wr.is_staging_drain_unconfirmed(rid):
+                        self._retain_d_cancellation(cancellation)
+                        logger.error(
+                            "Host wire staging drain unconfirmed for D-cancelled "
+                            "req=%s; suppressing CANCEL ACK and isolating source "
+                            "blocks",
+                            rid,
+                        )
+                        continue
+                    self._finish_d_cancellation(cancellation)
+                else:
+                    if wr is not None and wr.is_staging_drain_unconfirmed(rid):
+                        logger.error(
+                            "Host wire staging drain unconfirmed for req=%s; "
+                            "suppressing CANCEL ACK and isolating source blocks",
+                            rid,
+                        )
+                        continue
+                    self._emit_cancel_ack_on_writer(rid)
+                self._evict_finished_request(rid)
+                self._writer_done_sending.put((rid, False))
+        if isinstance(aborted_inflight, set) and aborted_inflight:
+            for rid in list(aborted_inflight):
+                with self._sending_transfers_lock:
+                    has_write = bool(self._sending_transfers.get(rid))
+                if has_write or self._staging_counts_for(rid)[0] > 0:
+                    continue
+                aborted_inflight.discard(rid)
+                is_chunk_aborted = (
+                    aborted_stage_map.pop(rid, True)
+                    if isinstance(aborted_stage_map, dict)
+                    else True
+                )
+                if wr is not None and wr.is_staging_drain_unconfirmed(rid):
+                    notified = self._emit_abort_err_on_writer(rid)
+                    self._record_aborted_req_tombstone(
+                        rid, notified=notified, use_cancel_quorum=False
+                    )
+                    self._evict_finished_request(rid)
+                    logger.error(
+                        "Host wire staging drain unconfirmed for aborted req=%s; "
+                        "isolating source blocks instead of emitting finished_sending",
+                        rid,
+                    )
+                    continue
+                if is_chunk_aborted:
+                    notified = self._emit_cancel_ack_on_writer(rid)
+                    self._record_aborted_req_tombstone(
+                        rid, notified=notified, use_cancel_quorum=True
+                    )
+                else:
+                    notified = self._emit_abort_err_on_writer(rid)
+                    self._record_aborted_req_tombstone(
+                        rid, notified=notified, use_cancel_quorum=False
+                    )
+                self._evict_finished_request(rid)
+                if is_chunk_aborted:
+                    self._writer_done_sending.put((rid, False))
+
+    def _mark_send_failure_locked(self, req_id: str) -> None:
+        """Record a send failure for ``req_id`` and its active epoch.
+
+        Caller must hold ``self._sending_transfers_lock``.
+        """
+        self._send_failures.add(req_id)
+        failed_epochs = getattr(self, "_failed_send_epochs", None)
+        if not isinstance(failed_epochs, dict):
+            failed_epochs = {}
+            self._failed_send_epochs = failed_epochs
+        if len(failed_epochs) >= 4096 and req_id not in failed_epochs:
+            failed_epochs.pop(next(iter(failed_epochs)))
+        failed_epochs[req_id] = self._producer_epoch(req_id)
+
+    def _is_current_generation_send_failed_locked(
+        self, req_id: str, epoch: str | None = None
+    ) -> bool:
+        """Return True if ``req_id`` failed in the active generation/epoch.
+
+        Caller must hold ``self._sending_transfers_lock``.
+        """
+        if req_id in self._send_failures:
+            return True
+        failed_epochs = getattr(self, "_failed_send_epochs", None)
+        if isinstance(failed_epochs, dict) and req_id in failed_epochs:
+            current_epoch = epoch if epoch is not None else self._producer_epoch(req_id)
+            return failed_epochs[req_id] == current_epoch
+        return False
+
     def _pop_done_transfers(
         self, transfers, kind: str | None = None
     ) -> tuple[set[str], set[str]]:
         is_send = transfers is getattr(self, "_sending_transfers", None)
+        wr = getattr(self, "_wr", None)
+        wr_enabled = wr is not None and wr.enabled
         open_req_ids = set(self._chunk_open) if is_send else set()
         if is_send:
             open_req_ids.update(key[0] for key in self._chunk_pending)
@@ -2387,12 +2764,17 @@ class IluNixlPushConnectorWorkerMixin(
                     try:
                         xfer_state = self.nixl_wrapper.check_xfer_state(handle)
                         if xfer_state == "DONE":
+                            if wr_enabled:
+                                wr.note_handle_terminal(handle, True)
                             res = self.nixl_wrapper.get_xfer_telemetry(handle)
                             self.xfer_stats.record_transfer(res)
                             self.nixl_wrapper.release_xfer_handle(handle)
                         elif xfer_state == "PROC":
                             in_progress.append(handle)
                         else:
+                            if wr_enabled:
+                                wr.note_handle_terminal(handle, True)
+                            self._mark_send_failure_locked(req_id)
                             self._log_failure(
                                 failure_type="transfer_failed",
                                 req_id=req_id,
@@ -2403,6 +2785,9 @@ class IluNixlPushConnectorWorkerMixin(
                             ):
                                 in_progress.append(handle)
                     except Exception as e:
+                        if wr_enabled:
+                            wr.note_handle_terminal(handle, False)
+                        self._mark_send_failure_locked(req_id)
                         self._log_failure(
                             failure_type="transfer_exception",
                             req_id=req_id,
@@ -2419,6 +2804,8 @@ class IluNixlPushConnectorWorkerMixin(
 
                 if not in_progress:
                     done_req_ids.add(req_id)
+                    if req_id in self._send_failures:
+                        failed_req_ids.add(req_id)
                     del transfers[req_id]
                 else:
                     transfers[req_id] = in_progress
@@ -2442,14 +2829,19 @@ class IluNixlPushConnectorWorkerMixin(
                 terminating_inflight.update(aborted_inflight)
             if isinstance(cancel_ack_inflight, set):
                 terminating_inflight.update(cancel_ack_inflight)
+            send_failures = self._send_failures if is_send else ()
             premature_done = {
                 rid
                 for rid in done_req_ids
-                if rid not in terminating_inflight and rid in open_req_ids
+                if rid not in terminating_inflight
+                and rid not in failed_req_ids
+                and rid not in send_failures
+                and rid in open_req_ids
             }
             # Intermediate chunks complete before the final chunk is submitted;
             # suppress per-chunk completion here and let the terminal chunk emit
-            # the request-level completion once all chunks are done.
+            # the request-level completion once all chunks are done. Never
+            # suppress a failed intermediate chunk!
             done_req_ids -= premature_done
         if TRACE and is_send and done_req_ids:
             now = trace.now_ms()
@@ -2484,12 +2876,22 @@ class IluNixlPushConnectorWorkerMixin(
             or self._is_aborted_req_tombstone(rid)
         )
 
-    def _emit_registration_error(self, rid, remote_id, engine, rank):
-        epoch = self._producer_epoch(rid)
+    def _emit_registration_error(
+        self, rid, remote_id, engine, rank, *, reason=None, epoch=None
+    ):
         if epoch is None:
-            self._emit_fast_err_notif(remote_id, engine, rank)
+            epoch = self._producer_epoch(rid)
+        status = typed_error_status(reason)
+        if status == "ERR":
+            if epoch is None:
+                self._emit_fast_err_notif(remote_id, engine, rank)
+            else:
+                self._emit_fast_err_notif(remote_id, engine, rank, epoch)
+            return
+        if epoch is None:
+            self._emit_fast_err_notif(remote_id, engine, rank, status=status)
         else:
-            self._emit_fast_err_notif(remote_id, engine, rank, epoch)
+            self._emit_fast_err_notif(remote_id, engine, rank, epoch, status=status)
 
     def _send_producer_cancel(self, rid, remote_id, engine):
         epoch = self._producer_epoch(rid)
@@ -2580,9 +2982,15 @@ class IluNixlPushConnectorWorkerMixin(
         dst_engine_id: str,
         remote_key: int,
         epoch: str | None = None,
+        *,
+        status: str = "ERR",
     ) -> None:
         self._emit_control_notif(
-            remote_request_id, dst_engine_id, remote_key, status="ERR", epoch=epoch
+            remote_request_id,
+            dst_engine_id,
+            remote_key,
+            status=status,
+            epoch=epoch,
         )
 
     def _emit_cancel_ack_notif(
@@ -2681,8 +3089,11 @@ class IluNixlPushConnectorWorkerMixin(
                 self.tp_rank,
             )
         self._ensure_req_indices()
+        wr = getattr(self, "_wr", None)
         expired = False
         with self._chunk_lock:
+            if wr is not None and wr.is_stage_fenced_or_blocked(request_id):
+                return None
             fenced = self._producer_push_fenced(request_id, registration_data)
             matched = not fenced and self._bind_producer_locked(
                 request_id, registration_data
@@ -2760,8 +3171,15 @@ class IluNixlPushConnectorWorkerMixin(
             return None
 
         with self._chunk_lock:
+            if wr is not None and wr.is_stage_fenced_or_blocked(request_id):
+                return None
             if self._producer_push_fenced(request_id, registration_data):
                 return None
+            with self._sending_transfers_lock:
+                if self._is_current_generation_send_failed_locked(
+                    request_id, registration_data.get("reg_epoch")
+                ):
+                    return None
             if self._recovery_chunk_guard_expired(
                 request_id, (request_id, registration_data)
             ):
@@ -2770,6 +3188,9 @@ class IluNixlPushConnectorWorkerMixin(
                 )
                 return None
             self._mark_write_submitted(request_id)
+            if wr is not None and wr.enabled:
+                wr.note_started(request_id)
+                wr.record_plan(request_id, local_block_ids, registration_data)
         if not self._uses_region_mapped_xfer(decode_engine_id):
             return super()._do_start_push_kv(
                 request_id, local_block_ids, registration_data
@@ -2981,6 +3402,15 @@ class IluNixlPushConnectorWorkerMixin(
                 )
                 if handle is not None:
                     handles.append(handle)
+                with self._sending_transfers_lock:
+                    sync_failed = req_id in self._send_failures
+                if sync_failed:
+                    # Stop submitting to remaining remote_keys once any
+                    # synchronous WRITE setup/submit fails for this request.
+                    wr = getattr(self, "_wr", None)
+                    if wr is not None and not wr.holds_request(req_id):
+                        wr.clear_latest_reg(req_id)
+                    break
         finally:
             if handles:
                 with self._sending_transfers_lock:
@@ -3230,6 +3660,9 @@ class IluNixlPushConnectorWorkerMixin(
                 notif_msg=b"" if is_progress_only else notif_id,
             )
             self.nixl_wrapper.transfer(handle)
+            wr = getattr(self, "_wr", None)
+            if wr is not None and wr.enabled:
+                wr.note_submit(request_id, handle)
             logger.debug(
                 "PUSH_REG WRITE submitted p=%s d=%s peer=%s rank=%s descriptors=%d",
                 request_id,
@@ -3250,12 +3683,22 @@ class IluNixlPushConnectorWorkerMixin(
                 remote_rank=remote_key,
             )
             peer_invalid = is_nixl_peer_invalid_error(e)
+            wr = getattr(self, "_wr", None)
+            if handle is not None and wr is not None and wr.enabled:
+                wr.note_unproven(request_id, handle)
             if peer_invalid:
                 self._mark_remote_engine_invalidated(dst_engine_id)
             with self._sending_transfers_lock:
                 first_failure = request_id not in self._send_failures
-                self._send_failures.add(request_id)
-            if not peer_invalid:
+                self._mark_send_failure_locked(request_id)
+            handled_recovery = (
+                wr is not None
+                and wr.enabled
+                and wr.handle_write_failure(
+                    request_id, (dst_engine_id, remote_request_id, [remote_key])
+                )
+            )
+            if not peer_invalid and not handled_recovery:
                 if first_failure:
                     inactive = (
                         getattr(self, "_inactive_remote_keys", {}).get(
@@ -3874,6 +4317,7 @@ class IluNixlPushConnectorWorkerMixin(
         *,
         notified: bool,
         use_cancel_quorum: bool = False,
+        decode_engine_id: str | None = None,
     ) -> None:
         tombstones = getattr(self, "_aborted_req_tombstones", None)
         if not isinstance(tombstones, dict):
@@ -3883,10 +4327,17 @@ class IluNixlPushConnectorWorkerMixin(
         prev = tombstones.get(req_id)
         already_notified = bool(prev[1]) if prev is not None else False
         prev_cancel = bool(prev[2]) if prev is not None and len(prev) >= 3 else False
+        prev_eid = prev[3] if prev is not None and len(prev) >= 4 else None
+        resolved_eid = (
+            decode_engine_id
+            or prev_eid
+            or getattr(self, "_producer_peers", {}).get(req_id)
+        )
         tombstones[req_id] = (
             now,
             notified or already_notified,
             use_cancel_quorum or prev_cancel,
+            resolved_eid,
         )
         if len(tombstones) > 4096:
             cutoff = now - self._aborted_tombstone_ttl()
@@ -3909,21 +4360,35 @@ class IluNixlPushConnectorWorkerMixin(
         return True
 
     def _consume_aborted_req_tombstone(
-        self, req_id: str, *, exact: bool = False
+        self,
+        req_id: str,
+        *,
+        exact: bool = False,
+        decode_engine_id: str | None = None,
     ) -> tuple[bool, bool, bool]:
         """Return ``(hit, should_notify, use_cancel_quorum)`` for a late ``PUSH_REG``."""
         tombstones = getattr(self, "_aborted_req_tombstones", None)
         if not isinstance(tombstones, dict):
             return False, False, False
+        now = time.perf_counter()
+        ttl = self._aborted_tombstone_ttl()
         cancel_key = req_id
         if not exact and cancel_key not in tombstones:
-            candidates = [
-                key
-                for key in tombstones
-                if set(request_id_match_keys(key)).intersection(
-                    request_id_match_keys(req_id)
-                )
-            ]
+            req_keys = set(request_id_match_keys(req_id))
+            candidates: list[str] = []
+            for key in list(tombstones):
+                entry_k = tombstones.get(key)
+                if entry_k is None:
+                    continue
+                if now - entry_k[0] > ttl:
+                    tombstones.pop(key, None)
+                    continue
+                if not req_keys.intersection(request_id_match_keys(key)):
+                    continue
+                tomb_eid = entry_k[3] if len(entry_k) >= 4 else None
+                if decode_engine_id and tomb_eid and tomb_eid != decode_engine_id:
+                    continue
+                candidates.append(key)
             if len(candidates) == 1:
                 cancel_key = candidates[0]
         entry = tombstones.get(cancel_key)
@@ -3932,12 +4397,13 @@ class IluNixlPushConnectorWorkerMixin(
         aborted_at = entry[0]
         already_notified = bool(entry[1])
         use_cancel_quorum = bool(entry[2]) if len(entry) >= 3 else False
-        if time.perf_counter() - aborted_at > self._aborted_tombstone_ttl():
+        tomb_eid = entry[3] if len(entry) >= 4 else None
+        if now - aborted_at > ttl:
             tombstones.pop(cancel_key, None)
             return False, False, False
         if already_notified:
             return True, False, use_cancel_quorum
-        tombstones[cancel_key] = (aborted_at, True, use_cancel_quorum)
+        tombstones[cancel_key] = (aborted_at, True, use_cancel_quorum, tomb_eid)
         return True, True, use_cancel_quorum
 
     def _emit_abort_err_on_writer(
@@ -4100,19 +4566,44 @@ class IluNixlPushConnectorWorkerMixin(
                     self._bind_producer_locked(req_id, match[1])
         with self._sending_transfers_lock:
             has_active_write = bool(self._sending_transfers.get(req_id))
-        if has_active_write:
-            # Never emit CANCEL/:ERR or free blocks while an RDMA WRITE handle is
-            # still in PROC. Clear future chunk plans and let step 5 emit quorum
-            # CANCEL ack and report finished_sending once all active handles drain.
+        stage_active_cnt, _ = self._staging_counts_for(req_id)
+        if has_active_write or stage_active_cnt > 0:
+            # Never emit CANCEL/:ERR or free blocks while an RDMA WRITE handle
+            # is still in PROC or a Host-Staging D2H copy is still reading
+            # source GPU blocks. Clear future chunk plans, fence staging, and
+            # defer completion until both RDMA handles and D2H staging drain.
             self._record_aborted_req_tombstone(
                 req_id, notified=True, use_cancel_quorum=True
             )
             self._clear_aborted_chunk_pending_state(req_id)
+            wr = getattr(self, "_wr", None)
+            if wr is not None:
+                with wr.state_lock:
+                    wr.fenced_stage_reqs.add(req_id)
             aborted_inflight = getattr(self, "_aborted_inflight_sends", None)
             if not isinstance(aborted_inflight, set):
                 aborted_inflight = set()
                 self._aborted_inflight_sends = aborted_inflight
             aborted_inflight.add(req_id)
+            aborted_stage_map = getattr(self, "_aborted_stage_inflight_chunk", None)
+            if not isinstance(aborted_stage_map, dict):
+                aborted_stage_map = {}
+                self._aborted_stage_inflight_chunk = aborted_stage_map
+            aborted_stage_map[req_id] = bool(is_chunk_aborted)
+            return
+
+        wr = getattr(self, "_wr", None)
+        if wr is not None and wr.is_staging_drain_unconfirmed(req_id):
+            notified = self._emit_abort_err_on_writer(req_id)
+            self._record_aborted_req_tombstone(
+                req_id, notified=notified, use_cancel_quorum=False
+            )
+            self._evict_finished_request(req_id)
+            logger.error(
+                "Host wire staging drain unconfirmed for aborted req=%s; "
+                "isolating source blocks instead of emitting finished_sending",
+                req_id,
+            )
             return
 
         if is_chunk_aborted:
@@ -4244,7 +4735,11 @@ class IluNixlPushConnectorWorkerMixin(
             ):
                 return
             if record.drained:
-                if key[2] is not None:
+                if getattr(record, "retry_generation", False):
+                    wr = getattr(self, "_wr", None)
+                    if wr is not None:
+                        wr.finish_retry_drain_cancellation(record)
+                elif key[2] is not None:
                     self._finish_d_cancellation(record)
                 else:
                     self._retain_d_cancellation(record)
@@ -4257,6 +4752,10 @@ class IluNixlPushConnectorWorkerMixin(
             now = time.perf_counter()
             record = DecodeCancellation(reg_data, now)
 
+        wr = getattr(self, "_wr", None)
+        retry_drain = bool(
+            reg_data.get("write_retry_drain") and wr is not None and wr.enabled
+        )
         # Expiry fences the old wire, but does not prove the WRITE drained.
         # A reused name alone cannot bind this CANCEL to a new producer.
         expired = receipt is not None and self._recovery.sequence_expired(
@@ -4268,7 +4767,8 @@ class IluNixlPushConnectorWorkerMixin(
                 reg_data, exact_only=expired or retired
             )
             lookup = reg_data.get("producer_request_id") or rid
-            self._record_store_recovery_cancelled(lookup, producer)
+            if not retry_drain:
+                self._record_store_recovery_cancelled(lookup, producer)
             staged = self._pending_d_registrations.get(lookup)
             if (
                 producer is None
@@ -4298,22 +4798,62 @@ class IluNixlPushConnectorWorkerMixin(
             if not proven:
                 self._retain_d_cancellation(record)
                 return
-            if producer is not None:
+            if producer is not None and not retry_drain:
                 self._stop_producer_locked(producer)
+        if retry_drain:
+            if producer is not None and wr is not None:
+                wr.begin_retry_drain(producer, reg_data, record)
+            elif wr is not None and (
+                wr.is_staging_drain_unconfirmed(lookup)
+                or wr.is_staging_drain_unconfirmed(rid)
+            ):
+                self._retain_d_cancellation(record)
+                logger.error(
+                    "Host wire staging drain unconfirmed for D-cancelled "
+                    "req=%s; suppressing CANCEL ACK and isolating source blocks",
+                    lookup,
+                )
+            else:
+                self._finish_d_cancellation(record)
+            return
         if producer is not None:
             self._clear_aborted_chunk_pending_state(producer)
             with self._sending_transfers_lock:
                 has_inflight = bool(self._sending_transfers.get(producer))
-            if has_inflight:
+            stage_active_cnt, _ = self._staging_counts_for(producer)
+            if has_inflight or stage_active_cnt > 0:
                 if not hasattr(self, "_draining_d_cancels"):
                     self._draining_d_cancels = {}
+                if wr is not None:
+                    with wr.state_lock:
+                        wr.fenced_stage_reqs.add(producer)
                 record.draining = True
                 self._draining_d_cancels[producer] = record
                 self._cancel_ack_inflight_sends.add(producer)
                 return
 
+            if wr is not None and wr.is_staging_drain_unconfirmed(producer):
+                self._retain_d_cancellation(record)
+                logger.error(
+                    "Host wire staging drain unconfirmed for D-cancelled "
+                    "req=%s; suppressing CANCEL ACK and isolating source blocks",
+                    producer,
+                )
+                return
+
             self._evict_finished_request(producer)
             self._writer_done_sending.put((producer, False))
+        elif wr is not None and (
+            wr.is_staging_drain_unconfirmed(lookup)
+            or wr.is_staging_drain_unconfirmed(rid)
+        ):
+            self._retain_d_cancellation(record)
+            logger.error(
+                "Host wire staging drain unconfirmed for D-cancelled "
+                "req=%s; suppressing CANCEL ACK and isolating source blocks",
+                lookup,
+            )
+            return
         self._finish_d_cancellation(record)
 
     def _session_accepts_work(self, engine_id: str) -> bool:
@@ -4342,8 +4882,14 @@ class IluNixlPushConnectorWorkerMixin(
         # The main thread only nominates expirations. It cannot tell whether
         # the writer is between submitting a WRITE and collecting its handle.
         now = time.perf_counter()
+        with self._send_done_pending_lock:
+            pending_done = set(self._send_done_pending)
         for req_id in list(self._reqs_to_send):
-            if req_id not in done_sending and self._source_lease_due(req_id, now):
+            if req_id in done_sending:
+                continue
+            if req_id in pending_done and self._send_ready_to_report(req_id):
+                continue
+            if self._source_lease_due(req_id, now):
                 self._request_source_retirement(req_id, expired=True)
 
     def _request_source_retirement(self, req_id, *, expired):
@@ -4393,9 +4939,50 @@ class IluNixlPushConnectorWorkerMixin(
                 count,
             )
         self._evict_finished_request(req_id)
+        wr = getattr(self, "_wr", None)
+        if wr is not None and wr.is_staging_drain_unconfirmed(req_id):
+            self._reqs_to_send.pop(req_id, None)
+            self._reqs_to_process.discard(req_id)
+            logger.error(
+                "Host wire staging drain unconfirmed for retiring req=%s; "
+                "isolating source blocks instead of emitting finished_sending",
+                req_id,
+            )
+            return
         self._writer_done_sending.put((req_id, False))
 
     def _report_source_write(self, req_id, failed=False):
+        wr = getattr(self, "_wr", None)
+        if wr is not None and wr.is_staging_drain_unconfirmed(req_id):
+            logger.error(
+                "Host wire staging drain unconfirmed for req=%s (failed=%s); "
+                "suppressing write_generation_results and isolating source blocks",
+                req_id,
+                failed,
+            )
+            return
+        if wr is not None and wr.enabled:
+            if failed and wr.holds_request(req_id):
+                with wr.state_lock:
+                    wr.suppressed_report.add(req_id)
+                return
+            with wr.state_lock:
+                wr.suppressed_report.discard(req_id)
+                if not failed:
+                    wr.active.discard(req_id)
+            if not failed and wr.track_result(req_id, True):
+                with wr.state_lock:
+                    info = wr.generation_info.get(req_id) or {}
+                    old_epoch = str(info.get("epoch") or "")
+                drained = bool(old_epoch and wr.handle_drain_proven(req_id, old_epoch))
+                with self._chunk_lock:
+                    if drained:
+                        wr.retire_producer_locked(req_id, old_epoch)
+                    self._stop_producer_locked(req_id)
+                if drained:
+                    with wr.state_lock:
+                        wr.retry_drained.add((req_id, old_epoch))
+                return
         if not failed:
             with self._chunk_lock:
                 self._stop_producer_locked(req_id)
@@ -4737,6 +5324,7 @@ class IluNixlPushConnectorWorkerMixin(
             )
             recovery.peers.pop(engine_id, None)
             recovery.peer_writers.pop(engine_id, None)
+            recovery.write_recovery_peers.pop(engine_id, None)
         self._cleanup_remote_engine_aux_state(engine_id)
         if has_remote:
             super()._cleanup_remote_engine(engine_id, log_eviction=log_eviction)
@@ -4831,6 +5419,10 @@ class IluNixlPushConnectorWorkerMixin(
             if executor is not None:
                 with contextlib.suppress(Exception):
                     executor.shutdown(wait=False)
+            wr = getattr(self, "_wr", None)
+            if wr is not None:
+                with contextlib.suppress(Exception):
+                    wr.shutdown()
             # The NIXL agent may still be in use. Its handles and wake fd must
             # remain valid until the writer exits.
             raise RuntimeError("NIXL push writer did not stop before shutdown")
@@ -4852,6 +5444,10 @@ class IluNixlPushConnectorWorkerMixin(
             with self._get_nixl_lifecycle_lock():
                 super().shutdown()
         finally:
+            wr = getattr(self, "_wr", None)
+            if wr is not None:
+                with contextlib.suppress(Exception):
+                    wr.shutdown()
             wake = getattr(self, "_push_writer_wake", None)
             if isinstance(wake, PushWriterWake):
                 wake.close()

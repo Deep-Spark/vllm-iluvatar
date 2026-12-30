@@ -1762,6 +1762,8 @@ class LoadSpec:
     can_load: bool
     token_len: int = 0
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    preload_gate: bool = False
+    preoutput_recovery: bool = False
 
 
 @dataclass

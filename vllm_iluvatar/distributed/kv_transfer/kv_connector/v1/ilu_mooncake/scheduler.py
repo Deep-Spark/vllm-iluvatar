@@ -18,7 +18,11 @@ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 
-from .config import ConnectorRolePolicy
+from .config import (
+    ConnectorRolePolicy,
+    resolve_kv_load_failure_policy,
+    resolve_package_identity,
+)
 from .coordinator import (
     compute_hit_alignment,
     partial_hash_hits_enabled,
@@ -118,6 +122,7 @@ class IluMooncakeStoreScheduler:
         self.save_decode_cache = policy.save_decode_cache
         self.can_put = policy.can_put
         self.decode_writer = policy.decode_writer
+        self.preoutput_recovery = policy.preoutput_recovery
         self._writeback_cursor: dict[str, int] = {}
         self._writeback_final: list[ReqMeta] = []
         if self.decode_writer:
@@ -189,6 +194,22 @@ class IluMooncakeStoreScheduler:
         self._failed_external_hit_requests: dict[str, object] = {}
         self._seen_lookup_requests: dict[str, object] = {}
 
+        identity, package_file = resolve_package_identity()
+        failure_policy = resolve_kv_load_failure_policy(vllm_config)
+        logger.info(
+            "IluMooncakeStoreScheduler startup: version=%s path=%s kv_role=%s "
+            "load_async=%s lookup_async=%s enable_preoutput_recovery=%s "
+            "connector_kv_load_failure_policy=%s num_store_groups=%d",
+            identity,
+            package_file,
+            self.kv_role,
+            self.load_async,
+            self.lookup_async,
+            self.preoutput_recovery,
+            failure_policy,
+            len(self._store_group_ids),
+        )
+
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
 
@@ -201,6 +222,15 @@ class IluMooncakeStoreScheduler:
 
     def is_async_load_pending(self, req_id: str) -> bool:
         return self.pending_async_load(req_id) is not None
+
+    def mark_async_load_recovery_pending(self, req_id: str) -> None:
+        entry = self.pending_async_load(req_id)
+        if entry is not None:
+            entry["recovery_pending"] = True
+
+    def clear_store_recovery_state(self, req_id: str) -> None:
+        self._pending_async_loads.pop(req_id, None)
+        self.load_specs.pop(req_id, None)
 
     def is_failed_external_hit(
         self, req_id: str, *, request: Request | None = None
@@ -219,6 +249,14 @@ class IluMooncakeStoreScheduler:
         if had_entry:
             return failed_req is request
         return True
+
+    def _is_prefill_store_request(self, request: Request) -> bool:
+        params = getattr(request, "kv_transfer_params", None)
+        if not isinstance(params, dict):
+            return False
+        return bool(params.get("do_remote_decode")) and not bool(
+            params.get("do_remote_prefill")
+        )
 
     def suppress_or_short_circuit(
         self, req_id: str, *, request: Request | None = None
@@ -306,6 +344,10 @@ class IluMooncakeStoreScheduler:
             pending.pop(req_id, None)
         if self.client is not None:
             self.client.discard(req_id)
+        logger.warning(
+            "Mooncake external hit failed req_id=%s action=suppress_relookup",
+            req_id,
+        )
 
     def close(self) -> None:
         self._closed = True
@@ -419,15 +461,21 @@ class IluMooncakeStoreScheduler:
         if num_external_hit_tokens <= num_computed_tokens:
             return 0, False
 
+        preoutput_recovery = self.preoutput_recovery and self._is_prefill_store_request(
+            request
+        )
+        preload_gate = preoutput_recovery and not self.load_async
         need_to_allocate = num_external_hit_tokens - num_computed_tokens
         logger.debug(
             "Mooncake lookup req=%s total_tokens=%d local_cached=%d "
-            "pool_hit=%d need_to_load=%d",
+            "pool_hit=%d need_to_load=%d preload_gate=%s preoutput_recovery=%s",
             request.request_id,
             request.num_tokens,
             num_computed_tokens,
             num_external_hit_tokens,
             need_to_allocate,
+            preload_gate,
+            preoutput_recovery,
         )
 
         tail_key_boundaries = (
@@ -440,8 +488,10 @@ class IluMooncakeStoreScheduler:
             kvpool_cached_tokens=num_external_hit_tokens,
             can_load=False,
             tail_key_boundaries=tail_key_boundaries,
+            preload_gate=preload_gate,
+            preoutput_recovery=preoutput_recovery,
         )
-        return need_to_allocate, self.load_async
+        return need_to_allocate, (self.load_async or preload_gate)
 
     def update_state_after_alloc(
         self,
@@ -925,6 +975,7 @@ class IluMooncakeStoreScheduler:
                     "kvpool_cached_tokens": num_tokens_to_compute,
                     "vllm_cached_tokens": load_spec.vllm_cached_tokens,
                     "allocated_block_ids": tuple(tuple(group) for group in block_ids),
+                    "preload_gate": bool(getattr(load_spec, "preload_gate", False)),
                 }
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
@@ -1144,8 +1195,14 @@ class IluMooncakeStoreScheduler:
         pending_loads = getattr(self, "_pending_async_loads", None)
         if isinstance(pending_loads, dict):
             for req_id in connector_output.failed_recving or ():
+                entry = pending_loads.get(req_id)
+                if isinstance(entry, dict) and entry.get("recovery_pending"):
+                    continue
                 pending_loads.pop(req_id, None)
             for req_id in connector_output.finished_recving or ():
+                entry = pending_loads.get(req_id)
+                if isinstance(entry, dict) and entry.get("recovery_pending"):
+                    continue
                 pending_loads.pop(req_id, None)
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):

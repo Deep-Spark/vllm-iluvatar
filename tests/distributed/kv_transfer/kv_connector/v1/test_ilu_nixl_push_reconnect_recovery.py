@@ -498,9 +498,11 @@ def test_async_check_xfer_state_disconnect_enqueues_teardown_on_premature_done()
     w.nixl_wrapper.check_xfer_state = _check_xfer_state
 
     # Simulate _push_writer_loop Step 5 holding _sending_transfers_lock: must NOT deadlock!
+    # Failed intermediate chunks must NOT be suppressed from ``done`` so Step 5
+    # always processes the failure instead of silently continuing subsequent chunks.
     with w._sending_transfers_lock:
         done, failed = w._pop_done_transfers(w._sending_transfers)
-    assert "req-chunked" not in done
+    assert "req-chunked" in done
     assert "req-chunked" in failed
     assert w._disconnect_inbox.get_nowait() == ("d4", 0)
 

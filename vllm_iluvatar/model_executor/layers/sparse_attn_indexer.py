@@ -29,6 +29,10 @@ from vllm_iluvatar.model_executor.kernels.attention.dsa.ilu_candidate_blocks imp
     apply_initialized_decode_candidate_mask,
     select_candidate_blocks,
 )
+from vllm_iluvatar.model_executor.layers.indexer_workspace import (
+    prefill_logits_view,
+    reserve_prefill_logits,
+)
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadata,
     _dcp_local_lengths,
@@ -808,6 +812,7 @@ def _indexer_logits_and_topk(
     token_start: int,
     token_end: int,
     logits: torch.Tensor | None = None,
+    prefill_workspace: torch.Tensor | None = None,
     owned_logits: torch.Tensor | None = None,
     previous_extent: torch.Tensor | None = None,
     initialized_decode: bool = False,
@@ -830,6 +835,9 @@ def _indexer_logits_and_topk(
     Supported FP8 shapes apply the candidate mask during scoring. Other
     shapes apply it before top-k in a separate step.
     """
+    # Private prefill scratch is consumed here. Keep logits reserved for
+    # caller-owned outputs so the mask_invalid check can protect their tails.
+    score_output = prefill_workspace if is_prefill and logits is None else logits
     if (
         _should_use_fused_fp8_mqa_topk(topk_tokens)
         and dcp_world_size == 1
@@ -852,7 +860,7 @@ def _indexer_logits_and_topk(
             max_kv_len=max_kv_len,
             max_context_len=max_context_len,
             valid_lens=valid_lens,
-            logits=logits,
+            logits=score_output,
             backend=envs.VLLM_ILU_V41_FP8_INDEXER_BACKEND,
             previous_extent=previous_extent,
         )
@@ -976,7 +984,7 @@ def _indexer_logits_and_topk(
             block_table,
             weights,
             candidate_blocks[token_start:token_end],
-            logits=logits,
+            logits=score_output,
             max_q_len=max_q_len,
             max_kv_len=max_kv_len,
             max_context_len=max_context_len,
@@ -1056,7 +1064,7 @@ def _indexer_logits_and_topk(
             kv_cache,
             block_table,
             weights,
-            logits=logits,
+            logits=score_output,
             max_q_len=max_q_len,
             max_kv_len=max_kv_len,
             max_context_len=max_context_len,
@@ -1117,8 +1125,19 @@ def ilu_sparse_attn_indexer(
 ) -> torch.Tensor:
     # attn_metadata is unavailable during dummy/profiling runs.
     assert topk_indices_buffer is not None
-    attn_metadata = get_forward_context().attn_metadata
+    forward_ctx = get_forward_context()
+    no_compile_layers = getattr(forward_ctx, "no_compile_layers", None)
+    cache_layer = (
+        no_compile_layers.get(k_cache_prefix)
+        if isinstance(no_compile_layers, dict)
+        else None
+    )
+    # Only caches with a BF16 prefill output opt in to shared scratch.
+    logits_elements = getattr(cache_layer, "prefill_logits_elements", 0)
+    attn_metadata = forward_ctx.attn_metadata
     if not isinstance(attn_metadata, dict):
+        if logits_elements:
+            reserve_prefill_logits(logits_elements)
         return ilu_sparse_attn_indexer_fake(
             hidden_states,
             k_cache_prefix,
@@ -1139,13 +1158,6 @@ def ilu_sparse_attn_indexer(
             previous_extent,
         )
 
-    forward_ctx = get_forward_context()
-    no_compile_layers = getattr(forward_ctx, "no_compile_layers", None)
-    cache_layer = (
-        no_compile_layers.get(k_cache_prefix)
-        if isinstance(no_compile_layers, dict)
-        else None
-    )
     kv_scales = (
         cache_layer.kv_cache_scales
         if getattr(cache_layer, "split_indexer", False)
@@ -1280,6 +1292,13 @@ def ilu_sparse_attn_indexer(
                     continue
             _indexer_logits_and_topk(
                 is_prefill=True,
+                prefill_workspace=(
+                    prefill_logits_view(
+                        chunk.token_end - chunk.token_start, chunk.max_context_len
+                    )
+                    if logits_elements
+                    else None
+                ),
                 candidate_blocks=candidate_blocks,
                 candidate_block_size=candidate_block_size,
                 candidate_write=candidate_write,

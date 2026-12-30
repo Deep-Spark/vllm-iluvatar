@@ -325,6 +325,7 @@ spawn worker 子进程路径:
 - 扫描全部根包后，按模块全名排序，将规则交给 `general_patches/scheduler/patch_schedule.py` 的 `register_schedule()`。该入口读取一次上游源码，组合各模块启用的规则。所有规则都校验最终源码，校验通过后只执行一次 `exec` 和一次方法赋值。规则可以通过 `enabled` 指定注册时的启用条件。
 - 每条规则的 `plan(source)` 都从同一份去除公共缩进的原始方法源码生成 `SourceEdit(start, end, replacement)`。字符区间为左闭右开，起止相同表示插入。区间越界、重叠、同点插入或在替换起点插入时终止注册。冲突信息包含两个规则模块、字符区间和方法内行号。相邻修改允许共存。统一入口按位置从后向前应用，最后校验完整源码。区间检查无法识别不同代码位置之间的业务冲突。
 - `scheduler/patch_dp_ready_replay.py` 将 DP 限流决策应用到远端 KV 回放。它只替换调度条件，无需注入辅助函数。
+- `scheduler/patch_prefix_lm_spec_pad.py` 在 `Scheduler.schedule` 的等长投机补齐条件上追加 `_ilu_allow_spec_pad_prompt`，跳过对 `non_causal=True`（PrefixLM）新 prompt 的 `-1` 占位补齐；因果模型和 decode 阶段请求沿用上游行为。
 - `kv_transfer/patch_push_watermark.py` 根据 Connector 的 `watermark_inflight_loads` 能力和缓存水位处理在途 KV 预留，支持嵌套 Connector。
 - `general_patches/models/deepseek_v41/patch_prefill_budget.py` 仅在配置 `VLLM_PP_LAYER_PARTITION` 时提供预算修改。模型实现 `models/deepseek_v41/prefill_supply.py` 仅对 DSV4.1 纯 KV Producer 分配长短请求预算，保留 FCFS、未暂停、无 LoRA 等条件。`patch_scheduler_init.py` 只为符合模型、分区和角色条件的实例包装 `_free_request`，其他实例沿用原方法。
 - `general_patches/models/deepseek_v41/patch_prefix_replay_alignment.py` 维护回放对齐的源码替换与校验。实例初始化时，`patch_scheduler_init.py` 只为符合条件的 DSV4.1 实例绑定策略。策略检查完整远端异步命中、Connector 能力、请求标识和本地边界。未绑定策略或条件不满足时沿用上游整块对齐。

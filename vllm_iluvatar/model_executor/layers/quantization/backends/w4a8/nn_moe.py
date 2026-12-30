@@ -19,6 +19,10 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+    is_valid_w4a8_panel4d_weight,
+    preswizzle_w4a8_nn_layer_weights,
+)
 from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.base import (
     IluW4A8MoEBaseMethod,
 )
@@ -164,14 +168,17 @@ class IluW4A8NNMoEMethod(IluW4A8MoEBaseMethod):
     def process_weights_after_loading(self, layer):
         # NN checkpoint scales already include their INT4 dequant factor.
         for prefix, info in (("w13", self.gemm1_info), ("w2", self.gemm2_info)):
-            experts = getattr(layer, f"{prefix}_weight").shape[0]
-            replace_with_padded(
-                layer,
-                f"{prefix}_weight",
-                (experts, *info.get_pad_weight_shape()),
-                pad_value=0,
-                log_prefix=f"[w4a8_nn][{prefix}][weight]",
-            )
+            weight = getattr(layer, f"{prefix}_weight")
+            experts = weight.shape[0]
+            target_weight_shape = (experts, *info.get_pad_weight_shape())
+            if not is_valid_w4a8_panel4d_weight(weight, target_weight_shape):
+                replace_with_padded(
+                    layer,
+                    f"{prefix}_weight",
+                    target_weight_shape,
+                    pad_value=0,
+                    log_prefix=f"[w4a8_nn][{prefix}][weight]",
+                )
             replace_with_padded(
                 layer,
                 f"{prefix}_weight_scale",
@@ -179,6 +186,7 @@ class IluW4A8NNMoEMethod(IluW4A8MoEBaseMethod):
                 pad_value=1,
                 log_prefix=f"[w4a8_nn][{prefix}][weight_scale]",
             )
+        preswizzle_w4a8_nn_layer_weights(layer, arch="ivcore30")
 
     def apply(
         self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input

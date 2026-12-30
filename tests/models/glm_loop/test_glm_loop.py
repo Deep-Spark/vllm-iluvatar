@@ -284,6 +284,27 @@ def test_checkpoint_registration(registration, synthetic_checkpoint):
     assert draft.architectures == ["GlmLoopMTPModel"]
     assert draft.model_type == "glm_loop_mtp"
     assert not main.loop_kv_cache_swa
+    # Unset in both checkpoint and env defaults to True on GLM-Loop.
+    assert draft.index_share_for_mtp_iteration is True
+
+    # Explicit False forwards from both text_config and top-level config.
+    for target in ("text_config", "top_level"):
+        cfg = json.loads((synthetic_checkpoint / "config.json").read_text())
+        if target == "text_config":
+            cfg["text_config"]["index_share_for_mtp_iteration"] = False
+        else:
+            cfg["text_config"].pop("index_share_for_mtp_iteration", None)
+            cfg["index_share_for_mtp_iteration"] = False
+        alt_dir = synthetic_checkpoint.parent / f"ckpt_{target}"
+        alt_dir.mkdir(exist_ok=True)
+        (alt_dir / "config.json").write_text(json.dumps(cfg))
+        alt_draft = ModelConfig(
+            model=str(alt_dir),
+            runner="draft",
+            skip_tokenizer_init=True,
+            hf_overrides=SpeculativeConfig.hf_config_override,
+        ).hf_text_config
+        assert alt_draft.index_share_for_mtp_iteration is False
 
 
 def test_checkpoint_layout():

@@ -211,11 +211,19 @@ def expand_prequantized_input(quantized_input, input_scales, mapping, topk):
     return output, output_scales
 
 
-def apply_packed_fp8_experts(layer, packet, hidden_size, top_k, compute_dtype):
+def apply_packed_fp8_experts(
+    layer,
+    packet,
+    hidden_size,
+    top_k,
+    compute_dtype,
+    *,
+    payload_dtype: torch.dtype = torch.float8_e4m3fn,
+):
     """Apply the modular experts to a gathered packet with an inline FP32 scale."""
     weights, ids = ops.moe_ep_unpack_fp8_routed_meta(packet, hidden_size, top_k)
     return layer.forward_modular(
-        x=(packet.view(torch.float8_e4m3fn), hidden_size, compute_dtype),
+        x=(packet.view(payload_dtype), hidden_size, compute_dtype),
         topk_weights=weights,
         topk_ids=ids,
         shared_experts=None,

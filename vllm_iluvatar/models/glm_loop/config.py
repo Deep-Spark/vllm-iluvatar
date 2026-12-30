@@ -272,7 +272,15 @@ class GlmLoopConfig(PreTrainedConfig):
 
     def __post_init__(self, **kwargs):
         if self.text_config is None or isinstance(self.text_config, dict):
-            self.text_config = GlmLoopTextConfig(**(self.text_config or {}))
+            text_kwargs = dict(self.text_config or {})
+            if (
+                "index_share_for_mtp_iteration" not in text_kwargs
+                and "index_share_for_mtp_iteration" in kwargs
+            ):
+                text_kwargs["index_share_for_mtp_iteration"] = kwargs[
+                    "index_share_for_mtp_iteration"
+                ]
+            self.text_config = GlmLoopTextConfig(**text_kwargs)
         if self.vision_config is None or isinstance(self.vision_config, dict):
             self.vision_config = GlmLoopVisionConfig(**(self.vision_config or {}))
         super().__post_init__(**kwargs)

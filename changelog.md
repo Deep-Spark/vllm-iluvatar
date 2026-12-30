@@ -14,6 +14,11 @@
 
 ### Added
 
+- ivcore30 上新增 GLM-5.4 Decode 优化开关（默认全部关闭，关闭时保持原执行路径与零额外显存开销）：
+  - `VLLM_ILU_MOE_W4A8_PANEL4D=1`：加载期将满足 Wide512 条件的 `ixmm_w4a8_nn` 权重原地预排为 4D `[E, N/512, K, 256]`（Standard/AG-RS 路径零额外常驻显存；若同时启用 IxMM LL decode 且 `panels > 1`，`IxmmLLLayerState` 会缓存一份 3D `w2` 视图）；设为 `0` 回退至 3D 排布。
+  - `VLLM_ILU_MOE_DECODE_PREQUANT_INT8=1`：开启 `ivcore30` `ixmm_w4a8` Decode 融合双量化 packed INT8 routed dispatch 与 `router_gate_topk` 直写；设为 `0` 回退。
+  - `VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD=1`：开启 GLM-Loop `TP=1` FULL CUDA Graph 下草稿 FP8 `lm_head` 的 DP 分片与全局 packed int64 argmax（配合 Target-only `DPVocabProjection`），并支持 Target/多模态外层/Draft 独立换权原址刷新；设为 `0` 保持原共享头路径。
+
 - ivcore11 上的 V2 Runner 在绑定 KV cache 后预编译插件 GDN 的 MTP1 Conv1D 内核，
   减少首次纯 Prefill 和混合批次的 JIT 等待。预编译不执行卷积，不发送预热请求。
 

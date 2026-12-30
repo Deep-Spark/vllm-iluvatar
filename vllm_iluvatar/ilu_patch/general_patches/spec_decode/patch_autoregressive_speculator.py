@@ -10,16 +10,20 @@ The override implementation lives in
 ``vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive.speculator``; this
 module only performs register-time wiring.
 
-Target   : AutoRegressiveSpeculator initialization, capture and draft replay.
+Target   : AutoRegressiveSpeculator __init__, load_model, capture, propose,
+           _multi_step_decode, and init_cudagraph_manager.
 Baseline : v0.31.0 (db9527a468)
-Why      : capturing ixfd TP logits all_gather in the draft graph can affect
-           later target logits. Both the first step and non-fused later steps
-           sample after FULL graph replay. The upstream eager fallback still
-           performs its own sampling.
-How      : substitute graph-safe forward callbacks during capture, then run
-           the sampling tails from propose and _multi_step_decode. Honor the
-           draft-specific enforce_eager setting independently of the target.
-Remove   : when ixfd exposes a graph-safe all_gather (stream-bound or
+Why      : under TP>1, capturing ixfd TP logits all_gather in the draft graph
+           can affect later target logits (Option B runs sampling eagerly after
+           FULL graph replay). Under TP=1 on ivcore30, no TP logits all_gather
+           exists so FULL draft graphs capture end-to-end and can enable
+           DP-sharded local argmax reduction via load_model.
+How      : substitute graph-safe forward callbacks for TP>1 capture and run
+           sampling tails in propose/_multi_step_decode; finalize shared LM head
+           proxies and enable local argmax reduction in load_model for TP=1
+           FULL draft graphs; honor draft-specific enforce_eager independently.
+Scope    : all AutoRegressiveSpeculator instances on Iluvatar.
+Remove   : when ixfd exposes a graph-safe TP all_gather (stream-bound or
            buffer-registered) so the collective can stay in the captured graph,
            and when upstream honors speculative_config.enforce_eager in
            AutoRegressiveSpeculator.
@@ -54,16 +58,19 @@ def _apply() -> None:
         make_capture_eager,
         make_init,
         make_init_cudagraph_manager,
+        make_load_model,
         make_multi_step_decode,
         make_propose,
     )
 
     orig_init = AutoRegressiveSpeculator.__init__
+    orig_load_model = AutoRegressiveSpeculator.load_model
     orig_capture = AutoRegressiveSpeculator.capture
     orig_msd = AutoRegressiveSpeculator._multi_step_decode
     orig_init_cg = AutoRegressiveSpeculator.init_cudagraph_manager
 
     wrapped_init = make_init(orig_init)
+    wrapped_load_model = make_load_model(orig_load_model)
     # Option B capture first, then the eager-draft skip on the outside so the
     # skip wins before any graph-safe routing is set up.
     wrapped_capture = make_capture_eager(make_capture(orig_capture))
@@ -75,6 +82,7 @@ def _apply() -> None:
         AutoRegressiveSpeculator,
         SimpleNamespace(
             __init__=wrapped_init,
+            load_model=wrapped_load_model,
             capture=wrapped_capture,
             propose=wrapped_propose,
             _multi_step_decode=wrapped_msd,
@@ -82,6 +90,7 @@ def _apply() -> None:
         ),
         [
             "__init__",
+            "load_model",
             "capture",
             "propose",
             "_multi_step_decode",
@@ -93,6 +102,9 @@ def _apply() -> None:
     # [ILU override] __init__ - delta: allocate two persistent graph-output
     # buffers (_cg_out_last_hidden / _cg_out_hidden) for the captured part.
     AutoRegressiveSpeculator.__init__ = wrapped_init
+    # [ILU override] load_model - delta: auto-enable local argmax reduction
+    # when a TP=1 draft model exposes DP-sharded top-token selection.
+    AutoRegressiveSpeculator.load_model = wrapped_load_model
     # [ILU override] capture - delta: non-fused decode_fn routes to
     # _generate_draft_graph_part (graph-safe) instead of _generate_draft, and
     # capture is skipped entirely when the draft runs eagerly.

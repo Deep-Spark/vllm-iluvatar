@@ -37,13 +37,16 @@
   - 将 `VLLM_ILU_MOE_PACKED_INT8_DECODE` 的高并发 DP Decode token 上限从 `512` 提升至 `2048`（在 `> 512` 时切换 `moe_compute_token_index_ep_packed` 并对齐在线 `ixmm_w4a8_nn`、`ixinfer_w4a8_nn` 与离线 `compressed-tensors` W4A8 后端）。
   - 新增纯 PD `kv_producer` 批次级跳过无效草稿步优化（`VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS`，默认 `1`）：调度器通过 `kv_connector_metadata` 下发 `all_remote_decode`（兼容 `MultiConnector` 与跨 DP 一致性协商），仅在整批确认均为 `do_remote_decode=True` 时保留 Step-0 MTP KV Cache 预填充并跳过无用草稿采样与 `1..K-1` 步，纯本地/混合/未确认批次自动回落完整草稿路径。
   - 全部开关语义、优先级、回退方式与 ModelZoo 部署配置见[支持模型说明](docs/models/supported_models.md#glm-53-flash-压缩-kv-与-pd-优化bi-v150s)。
-- 在统一配置中注册 `VLLM_ILU_V41_DECODER_REPLAY` 和 `VLLM_ILU_V41_DECODER_REPLAY_KEEP`。
-  40 层 replay 仅对显式启用的 TG300 DP8/EP8 全深度 Offload producer 生效。
-  候选 Top-K 由该模型的缓存实例选择，其他模型沿用原路径。后 20 层的内部调优参数由 24 个精简到 7 个。
-  固定 2K 空尾判断上限、完整共享专家计算和通信优先级，W13 和 W2 自动选择 GEMM 模式。
-  移除跨层和 CE 等实验路径。非法归约模式和不满足对齐要求的自定义分条会报错。
+- DeepSeek-V4.1 TG300 DP8/EP8 40 层 prefill 优化有界 decoder replay，在统一配置中注册 `VLLM_ILU_V41_DECODER_REPLAY` 和 `VLLM_ILU_V41_DECODER_REPLAY_KEEP`。
+  仅在 `VLLM_ILU_DSV41_PERF=1` 且全深度 Offload producer 显式启用 replay 时生效。后 20 层的尾窗默认使用模型滑窗，归档配置为 140 行。
+  支持跳过空尾、L20 复用 compact pre-attn、compact MoE 和紧凑候选 Top-K。候选 Top-K 由该模型的缓存实例选择，其他模型沿用原路径。
+  `VLLM_ILU_DSV41_PERF` 未设置或为 `0` 时，L20 KV-only 投影、mixed MLA 合并和 replay 元数据裁剪保持关闭。
+  compact replay 专项调优参数由 24 个精简到 7 个，固定 2K 空尾判断上限、完整共享专家计算和通信优先级，W13 和 W2 自动选择 GEMM 模式。非法归约模式和不符合对齐要求的自定义分条会报错。
+  在 `DP8_T3_MULTISIZE=1`、`DP8_T3_CE_AG=1`、`DP8_REPLAY_COMPACT_MOE=1` 和 `DP8_REPLAY_EXACT_COLLECTIVE=3` 下，
+  仅 2K 预算可用 `DP8_2K_REPLAY_TRIM_GEMM=1` 缩小路由专家 GEMM 视图，仅 16K 预算可用 `DP8_16K_REPLAY_SHARED_AUX=1` 在辅助流并行执行完整共享专家。两项默认关闭，回退时清除这两个开关并重启全部 rank。
+  `DP8_16K_SYNC_GC=hi` 时，符合条件的 DP8 worker 在 `max_num_batched_tokens >= 2048` 时可启用同步 GC。
+  已认证的 DP8/EP8 Offload prefill 沿用原有 shared-expert SwiGLU，不启用 mainline 的 prefill 激活融合。
   两种启动方式及回退步骤见 [DP8/EP8 Offload Prefill 复现](docs/models/supported_models.md#dp8ep8-offload-prefill-复现)。
-- DeepSeek-V4.1 TG300 DP8/EP8 compact replay 支持在 2K 缩小路由专家 GEMM 视图，在 16K 并行执行共享专家。两项均默认关闭，回退时清除 `DP8_2K_REPLAY_TRIM_GEMM` 和 `DP8_16K_REPLAY_SHARED_AUX` 并重启。
 - 新增仅针对 Qwen4Exp MoE 的两个显式 opt-in 环境变量（默认均关闭，未设置或空白均回退为 `False`）：
   - `VLLM_ILU_DETERMINISTIC_AR`：仅在 `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` 的前向作用域内临时启用 `IluCommunicator` 的 BF16 确定性 `all_reduce`（分块 `all_gather_into_tensor` + 固定 rank 顺序 FP32 累加，单块上限 `8_388_608` 元素，循环外预分配并复用单份 FP32 累加器），前向结束或抛异常时在 `finally` 中恢复原状态；`TP>1` 时在 `Qwen4ExpModel.__init__` 强制全组完成一致性与接口能力协商，任一不一致或缺失立即 `RuntimeError` fail-fast；非目标模型、`TP=1` 及 FP16/FP32 等其他 dtype 沿用默认路径。
   - `VLLM_ILU_FP32_ROUTER_GATE`：仅在 `Qwen4ExpSparseMoeBlock` 初始化时显式标记 `gate.use_fp32_router_gate`（并纳入 `Qwen4ExpModel.__init__` 的 TP 初始化一致性协商），使 `IluGateLinear` 在 CUDA 未量化路径上以 FP32 `F.linear` 计算路由 logits（优先级位于 MiniMax 与 GLM 小批 BF16 gate 之后），同时在 `IluMoERunner._try_fused_router_gate_topk` 中跳过 `router_gate_topk` 融合。
@@ -52,15 +55,6 @@
 - HY4 在 BI-V150 上支持 INT8 MLA 和索引缓存、V2 位置暂存及 TP1 的在线和离线 W8A8 布局优化。
   iHC、Q 量化、有效前缀和门控量化四项预填充开关默认关闭。
   开关组合、旧名兼容和恢复步骤见[HY4 使用说明](docs/guides/hy4-bi150-snapshot.md)。
-- DeepSeek-V4.1 TG300 DP8/EP8 40 层 prefill 增加 decoder bounded replay 优化：
-  保留 140 行 decoder replay、跳过空尾、L20 复用 compact pre-attn、compact MoE、
-  candidate compact topk，以及 L20 KV-only 投影和 mixed MLA 合并。这些路径只在
-  `VLLM_ILU_DSV41_PERF=1` 且满足全深度 Offload producer replay 条件时启用。`DP8_16K_SYNC_GC`
-  的 lockstep GC 现在覆盖 `max_num_batched_tokens >= 2048`。
-  这条已认证的 DP8/EP8 Offload prefill 继续使用原来的 shared-expert SwiGLU，
-  不启用 mainline 的 prefill 激活融合。
-  L20 KV-only 投影、mixed MLA 合并和 replay 元数据裁剪在
-  `VLLM_ILU_DSV41_PERF` 未设置或为 `0` 时保持关闭。
 - 新增 DeepSeek-V4.1 TG300 DP8/EP8 prefill 的可选开关，默认关闭：
   `VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH`、`VLLM_ILU_V41_OFFLOAD_ENGRAM_300`、
   `VLLM_ILU_V41_OFFLOAD_BULK_KEYS`、`VLLM_ILU_V41_PREFIX_HASH_MEMO`、

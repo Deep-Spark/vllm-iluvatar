@@ -146,11 +146,14 @@ llm-modelzoo PR #409
 `PREFILL_MODE` 只供脚本使用。手动配置时，关闭 `VLLM_ILU_V41_DECODER_REPLAY` 不会改变 producer 深度。
 要回到 KV-only，需同时设置 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=0` 和 `VLLM_ILU_PD_PREFILL_KV_ONLY=1`。
 
-后 20 层 replay 仅保留上表中的 7 个内部 `DP8_*` 参数。ModelZoo 的 replay 模式启用空尾判断、
+后 20 层 compact replay 的专项调优参数精简为上表中的 7 个内部 `DP8_*` 参数。ModelZoo 的 replay 模式启用空尾判断、
 候选 Top-K 和 compact MoE，归约使用模式 3 和 `legacy` 分条。所有 rank 必须使用相同配置。
 元数据裁剪、L20 复用和 KV 投影、输出投影合并及混合 MLA 由 producer replay 和各自的算子条件控制。
+L20–39 的输出投影合并还要求模块导入时 `DP8_WO_A_IXMM=1`，默认值为 `0`。
 通信流优先级固定为 `-1`，共享专家始终完整计算，W13 和 W2 自动选择 GEMM 模式。
-旧版针对这些路径的开关及跨层、CE 通信实验选项已移除。升级时请同步更新启动脚本。
+跨层归约仍读取 `DP8_16K_CROSS_LAYER_RS`。仅当 `DP8_T3_MULTISIZE=1` 且 `DP8_T3_CE_AG=1` 时，
+才会在 2K 预算下读取 `DP8_2K_REPLAY_TRIM_GEMM`，在 16K 预算下读取 `DP8_16K_REPLAY_SHARED_AUX`。
+升级时请同步更新启动脚本。
 
 历史 KV-only 实测使用 ModelZoo `11275f505fff`。复现时可使用 rebase 后的对应版本 `ec711f62b681`，
 两版的脚本和配置一致。配套版本为插件 `510a513bbba08c669be0f8d101bad8a4fa69a9c8` 和

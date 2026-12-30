@@ -402,3 +402,43 @@ def test_cq_worker_state_ensures_ep_pynccl_only_when_needed(
         assert (ws.swap is not None) == expect_swap
     finally:
         ws.close()
+
+
+def test_ivcore30_one_time_pynccl_runtime_warmup_destroys_comm(monkeypatch):
+    env = _make_init_env(monkeypatch, world_size=4)
+    monkeypatch.setattr(ilu_communicator, "_IVCORE30_PYNCCL_RUNTIME_WARMED_UP", False)
+    monkeypatch.setattr("vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: True)
+
+    comm1 = ilu_communicator.IluCommunicator(
+        cpu_group=env.cpu_group,
+        device=torch.device("cuda:0"),
+        device_group=env.device_group,
+        unique_name="pcp:0",
+    )
+    comm2 = ilu_communicator.IluCommunicator(
+        cpu_group=env.cpu_group,
+        device=torch.device("cuda:0"),
+        device_group=env.device_group,
+        unique_name="pp:0",
+    )
+
+    assert len(env.pynccl_calls) == 1
+    assert env.pynccl_calls[0].destroyed == 1
+    assert comm1.pynccl_comm is None
+    assert comm2.pynccl_comm is None
+
+
+def test_ivcore11_skips_one_time_pynccl_runtime_warmup(monkeypatch):
+    env = _make_init_env(monkeypatch, world_size=4)
+    monkeypatch.setattr(ilu_communicator, "_IVCORE30_PYNCCL_RUNTIME_WARMED_UP", False)
+    monkeypatch.setattr("vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: False)
+
+    comm = ilu_communicator.IluCommunicator(
+        cpu_group=env.cpu_group,
+        device=torch.device("cuda:0"),
+        device_group=env.device_group,
+        unique_name="pcp:0",
+    )
+
+    assert env.pynccl_calls == []
+    assert comm.pynccl_comm is None

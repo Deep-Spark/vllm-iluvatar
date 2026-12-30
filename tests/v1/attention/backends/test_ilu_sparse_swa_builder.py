@@ -20,6 +20,16 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import (
 )
 
 
+def test_tile_scheduler_supplies_all_draft_layer_types():
+    builder = object.__new__(IluDeepseekSparseSWAMetadataBuilder)
+    with patch(
+        "vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa._is_flashmla_available",
+        return_value=(False, None),
+    ):
+        schedule = builder.build_tile_scheduler(1)
+    assert schedule == dict.fromkeys(("swaonly", "c4a", "c128a", "c1a", "c2a"))
+
+
 def _make_cad(
     *,
     query_lens: list[int],

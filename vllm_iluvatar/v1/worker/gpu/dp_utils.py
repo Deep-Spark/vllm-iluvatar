@@ -18,6 +18,7 @@ Remove   : when community DP sync writes this bit into forward metadata.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 
 import torch
@@ -113,6 +114,9 @@ def sync_cudagraph_and_dp_padding(
 
 
 _ORIGINAL_DISPATCH: Callable[..., Any] | None = None
+draft_decode_query_len: ContextVar[int | None] = ContextVar(
+    "ilu_draft_decode_query_len", default=None
+)
 
 
 def dispatch_cg_and_sync_dp(
@@ -132,11 +136,18 @@ def dispatch_cg_and_sync_dp(
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     if _ORIGINAL_DISPATCH is None:
         raise RuntimeError("dispatch_cg_and_sync_dp patch is not installed")
-    # V2 drafters omit the local vote on reuse. Only infer it for a
-    # uniform draft batch; an explicit False must still veto decode.
+    # Draft prefill reuses the target's DP sync. Equal query widths can also
+    # come from the initial memory-profiling batch, so require a decode width.
+    # Shorter decode steps and subsequent single-token draft steps also fit.
     if uniform_decode is None:
+        decode_query_len = draft_decode_query_len.get()
         uniform_decode = (
-            dp_size > 1 and dp_sync is not None and uniform_token_count is not None
+            dp_size > 1
+            and dp_sync is not None
+            and uniform_token_count is not None
+            and (
+                decode_query_len is None or 0 < uniform_token_count <= decode_query_len
+            )
         )
     batch_desc, synced = _ORIGINAL_DISPATCH(
         cudagraph_manager,

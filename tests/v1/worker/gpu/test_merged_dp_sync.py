@@ -271,36 +271,121 @@ def test_invalid_reuse_does_not_publish(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "count,agreed,eager,expected",
+    "count,agreed,eager,decode_query_len,expected",
     [
-        (1, 1, False, True),  # Autoregressive decode.
-        (4, 4, True, True),  # Multi-token draft.
-        (1, None, True, False),  # Ranks disagree.
-        (None, None, True, False),  # Mixed prefill and decode.
+        (1, 1, False, 4, True),  # Subsequent draft decode.
+        (2, 2, True, 4, True),  # Shorter verification batch.
+        (4, 4, True, 4, True),  # Full verification width.
+        (64, 64, True, 4, False),  # Uniform, wide profiling prefill.
+        (1, None, True, 4, False),  # Ranks disagree.
+        (None, None, True, 4, False),  # Mixed prefill and decode.
+        (5, 5, True, None, True),  # Non-autoregressive caller keeps its vote.
     ],
 )
 def test_drafter_reuses_dp_sync_without_uniform_decode(
-    monkeypatch, count, agreed, eager, expected
+    monkeypatch, count, agreed, eager, decode_query_len, expected
 ):
     original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
     monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
     published = []
     monkeypatch.setattr(dp_utils, "set_last_all_ranks_decode_only", published.append)
-    tokens = 2 * (count or 1)
+    reqs = 64 if count == 64 else 2
+    tokens = reqs * (count or 1)
     sync = upstream.DPSyncState(
         num_tokens_across_dp=torch.tensor([tokens, tokens]),
         uniform_token_count=agreed,
         eager=eager,
-        num_reqs=2,
+        num_reqs=reqs,
     )
     manager = SimpleNamespace(
         dispatch=lambda *args, **kwargs: Desc(
-            cg_mode=Mode.FULL, num_tokens=tokens, num_reqs=2
+            cg_mode=Mode.FULL, num_tokens=tokens, num_reqs=reqs
         )
     )
-    # V2 drafters omit uniform_decode when reusing the target's agreement.
-    _, returned = dp_utils.dispatch_cg_and_sync_dp(
-        manager, 2, tokens, count, dp_size=2, dp_rank=0, dp_sync=sync
-    )
+    # The draft has no CUDA Graph manager during initial memory profiling.
+    if count == 64:
+        manager = None
+
+    # Exercise the actual scope installed by propose, including profiling.
+    def dispatch():
+        return dp_utils.dispatch_cg_and_sync_dp(
+            manager, reqs, tokens, count, dp_size=2, dp_rank=0, dp_sync=sync
+        )
+
+    if decode_query_len is None:
+        _, returned = dispatch()
+    else:
+        from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive.speculator import (
+            make_propose,
+        )
+
+        sp = SimpleNamespace(
+            num_speculative_steps=decode_query_len - 1, prefill_cudagraph_manager=None
+        )
+        _, returned = make_propose(lambda self, batch: dispatch())(sp, None)
+        assert dp_utils.draft_decode_query_len.get() is None
     assert returned is sync
     assert published == [expected]
+
+
+@pytest.mark.parametrize(
+    "computed,drafts,expected",
+    [
+        ((0, 0), (0, 0), False),  # Two fresh four-token prompts.
+        ((4, 0), (3, 0), False),  # Verification mixed with a fresh prompt.
+        ((3, 3), (3, 3), True),  # One-token extensions with placeholder drafts.
+        ((4, 4), (3, 3), True),  # Full MTP verification.
+    ],
+)
+def test_equal_width_draft_reuses_target_eligibility(
+    monkeypatch, computed, drafts, expected
+):
+    import numpy as np
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.utils import get_uniform_decode_token_count
+
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive.speculator import (
+        make_propose,
+    )
+
+    runner = SimpleNamespace(
+        decode_query_len=4,
+        adaptive_verification=None,
+        use_pp=False,
+        pcp_manager=None,
+        req_states=SimpleNamespace(
+            req_id_to_index={"a": 0, "b": 1},
+            prefill_len=SimpleNamespace(np=np.array([4, 4])),
+            num_computed_prefill_tokens=np.array(computed),
+        ),
+    )
+    schedule = SimpleNamespace(
+        num_scheduled_tokens={"a": 4, "b": 4},
+        total_num_scheduled_tokens=8,
+        scheduled_spec_decode_tokens={
+            key: [1] * n for key, n in zip(("a", "b"), drafts, strict=True) if n
+        },
+    )
+    batch, count = GPUModelRunner.gather_batch_req_state(runner, schedule, False)
+    sync = upstream.DPSyncState(
+        num_tokens_across_dp=torch.tensor([8, 8]),
+        uniform_token_count=count,
+        eager=True,
+        num_reqs=2,
+    )
+    original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
+    monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
+    votes = []
+    monkeypatch.setattr(dp_utils, "set_last_all_ranks_decode_only", votes.append)
+
+    def propose(self, input_batch):
+        width = get_uniform_decode_token_count(
+            2, 8, 4, input_batch.decode_graph_eligible
+        )
+        assert width == count == (4 if expected else None)
+        dp_utils.dispatch_cg_and_sync_dp(None, 2, 8, width, 2, 0, dp_sync=sync)
+
+    sp = SimpleNamespace(num_speculative_steps=3, prefill_cudagraph_manager=None)
+    make_propose(propose)(sp, batch)
+    assert votes == [expected]
+    assert dp_utils.draft_decode_query_len.get() is None

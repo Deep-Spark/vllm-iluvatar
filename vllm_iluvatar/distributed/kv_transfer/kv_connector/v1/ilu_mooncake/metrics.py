@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from statistics import fmean
 from typing import Any
@@ -15,13 +16,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 
+GDS_OFFLOAD_RPC_FALLBACK = "gds_offload_rpc_fallback"
+GDS_PEER_DIRECT_READ = "gds_peer_direct_read"
+GDS_PEER_DIRECT_READ_FALLBACK = "gds_peer_direct_read_fallback"
 
-def _nearest_rank_percentile(values: list[float], percentile: float) -> float:
-    if not values:
-        return 0.0
-    sorted_values = sorted(values)
+
+def _nearest_rank_percentile(sorted_values: list[float], percentile: float) -> float:
     rank = max(
-        0, min(len(sorted_values) - 1, int(percentile * len(sorted_values) - 1e-12))
+        0, min(len(sorted_values) - 1, math.ceil(percentile * len(sorted_values)) - 1)
     )
     return sorted_values[rank]
 
@@ -52,15 +54,36 @@ class MooncakeStoreConnectorStats(KVConnectorStats):
         for operation, records in sorted(self.data.items()):
             if not records:
                 continue
-            durations = [float(record["duration_seconds"]) for record in records]
+            if "num_calls" in records[0]:
+                reduced[f"{operation}_total_calls"] = sum(
+                    int(record["num_calls"]) for record in records
+                )
+                if any("num_keys" in record for record in records):
+                    reduced[f"{operation}_total_keys"] = sum(
+                        int(record.get("num_keys", 0)) for record in records
+                    )
+                if any("num_bytes" in record for record in records):
+                    reduced[f"{operation}_total_bytes"] = sum(
+                        int(record.get("num_bytes", 0)) for record in records
+                    )
+                continue
+            durations = sorted(float(record["duration_seconds"]) for record in records)
             reduced[f"{operation}_count"] = len(records)
             reduced[f"{operation}_avg_ms"] = round(fmean(durations) * 1e3, 3)
             reduced[f"{operation}_p90_ms"] = round(
                 _nearest_rank_percentile(durations, 0.9) * 1e3, 3
             )
+            if operation in ("lookup_exists", "load_get"):
+                reduced[f"{operation}_p50_ms"] = round(
+                    _nearest_rank_percentile(durations, 0.5) * 1e3, 3
+                )
+                reduced[f"{operation}_total_ms"] = round(sum(durations) * 1e3, 3)
             reduced[f"{operation}_total_keys"] = sum(
                 int(record["num_keys"]) for record in records
             )
+            if operation == GDS_OFFLOAD_RPC_FALLBACK:
+                # The legacy RPC record stores the batch count in num_keys.
+                reduced[f"{operation}_total_calls"] = reduced[f"{operation}_total_keys"]
             reduced[f"{operation}_total_bytes"] = sum(
                 int(record["num_bytes"]) for record in records
             )
@@ -71,6 +94,31 @@ class MooncakeStoreConnectorStats(KVConnectorStats):
                 1 for record in records if record["status"] == "error"
             )
         return reduced
+
+    def record_call_count(self, operation: str, num_calls: int) -> None:
+        """Record a backend counter delta in calls or batches."""
+        self.data.setdefault(operation, []).append(
+            {"num_calls": num_calls, "status": "ok"}
+        )
+
+    def record_transfer_counters(
+        self,
+        operation: str,
+        *,
+        num_calls: int = 0,
+        num_keys: int = 0,
+        num_bytes: int = 0,
+    ) -> None:
+        """Record backend transfer counter deltas (batches/keys/bytes) without latency."""
+        record: dict[str, int | float | str] = {
+            "num_calls": num_calls,
+            "status": "ok",
+        }
+        if num_keys:
+            record["num_keys"] = num_keys
+        if num_bytes:
+            record["num_bytes"] = num_bytes
+        self.data.setdefault(operation, []).append(record)
 
     def record_operation(
         self,
@@ -178,6 +226,25 @@ class MooncakeStorePromMetrics(KVConnectorPromMetrics):
             for record in records:
                 assert isinstance(record, dict)
                 status = str(record["status"])
+                if "num_calls" in record:
+                    label_values = self.per_engine_labelvalues[engine_idx] + [
+                        operation,
+                        status,
+                    ]
+                    num_calls = int(record["num_calls"])
+                    if num_calls:
+                        self._counter_operation_calls.labels(*label_values).inc(
+                            num_calls
+                        )
+                    num_keys = int(record.get("num_keys", 0))
+                    if num_keys:
+                        self._counter_operation_keys.labels(*label_values).inc(num_keys)
+                    num_bytes = int(record.get("num_bytes", 0))
+                    if num_bytes:
+                        self._counter_operation_bytes.labels(*label_values).inc(
+                            num_bytes
+                        )
+                    continue
                 metrics = self._get_metrics(engine_idx, operation, status)
                 metrics["time"].observe(float(record["duration_seconds"]))
                 metrics["calls"].inc()

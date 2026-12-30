@@ -613,6 +613,7 @@ def _plan_dsv41_paired_group_regions(
     *,
     coalesce: bool = True,
     honor_skip_layers: bool = False,
+    storage_by_addr: dict[int, torch.UntypedStorage] | None = None,
 ) -> tuple[list[tuple[StoreRegion, ...]], list[tuple[int, int]]]:
     """Plan payload + FP16 main_scale + FP32 index_scale regions per store group."""
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
@@ -691,6 +692,8 @@ def _plan_dsv41_paired_group_regions(
         storage = source.untyped_storage()
         s_addr = int(storage.data_ptr())
         s_len = int(storage.nbytes())
+        if storage_by_addr is not None:
+            storage_by_addr[s_addr] = storage
         prev_len = storage_registry.get(s_addr)
         if prev_len is None:
             storage_registry[s_addr] = s_len
@@ -827,6 +830,7 @@ def plan_group_store_regions(
     *,
     coalesce: bool = True,
     honor_skip_layers: bool = False,
+    storage_by_addr: dict[int, torch.UntypedStorage] | None = None,
 ) -> tuple[list[tuple[StoreRegion, ...]], list[tuple[int, int]]]:
     """Plan per-group Mooncake transfer regions and unique buffer registrations.
 
@@ -849,6 +853,7 @@ def plan_group_store_regions(
             kv_cache_scales,
             coalesce=coalesce,
             honor_skip_layers=honor_skip_layers,
+            storage_by_addr=storage_by_addr,
         )
 
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
@@ -915,6 +920,8 @@ def plan_group_store_regions(
         s_storage = scale_tensor.untyped_storage()
         s_addr = int(s_storage.data_ptr())
         s_len = int(s_storage.nbytes())
+        if storage_by_addr is not None:
+            storage_by_addr[s_addr] = s_storage
         prev_len = storage_registry.get(s_addr)
         if prev_len is None:
             storage_registry[s_addr] = s_len
@@ -981,6 +988,8 @@ def plan_group_store_regions(
                 storage = cache.untyped_storage()
                 s_addr = int(storage.data_ptr())
                 s_len = int(storage.nbytes())
+                if storage_by_addr is not None:
+                    storage_by_addr[s_addr] = storage
                 if is_host and s_len == 0:
                     s_addr = int(cache.data_ptr())
                     s_len = int(cache.nbytes)
@@ -1364,14 +1373,24 @@ def _tp_kv_placement(
     return shards, tp_rank // replicas
 
 
-def bind_logical_layouts(
+@dataclass(frozen=True)
+class PreparedLogicalLayouts:
+    """Local logical Store layout projection validated before TP/PP exchange."""
+
+    sources: tuple[int, ...]
+    planes: tuple[dict[str, list[StoreRegion]], ...]
+    local_projection: tuple[tuple[Any, ...], ...]
+    tp_size: int
+    pp_size: int
+    tp_cpu_group: Any
+
+
+def prepare_logical_layouts(
     vllm_config: Any,
     groups: Sequence[KVCacheGroupSpec],
-    databases: Sequence[ChunkedTokenDatabase],
     per_group: Sequence[Sequence[StoreRegion]],
-    revision: str,
-) -> None:
-    """Only names and page formats are exchanged. No addresses leave the rank."""
+) -> PreparedLogicalLayouts:
+    """Validate and build local logical Store projections without collectives."""
     from ..logical_kv_capability import resolve_logical_kv_capability
 
     capability = resolve_logical_kv_capability(vllm_config)
@@ -1399,8 +1418,8 @@ def bind_logical_layouts(
 
     sources = tuple(int(layer) for layer in capability.layout.kv_source_layers)
     skipped = get_skip_layers()
-    planes = []
-    local = []
+    planes: list[dict[str, list[StoreRegion]]] = []
+    local: list[tuple[Any, ...]] = []
     for group, regions in zip(groups, per_group, strict=True):
         by_name: dict[str, list[StoreRegion]] = {}
         for r in regions:
@@ -1434,7 +1453,36 @@ def bind_logical_layouts(
         local.append(tuple(members))
         planes.append(by_name)
 
-    local_projection = tuple(local)
+    return PreparedLogicalLayouts(
+        sources=sources,
+        planes=tuple(planes),
+        local_projection=tuple(local),
+        tp_size=tp_size,
+        pp_size=pp_size,
+        tp_cpu_group=tp_cpu_group,
+    )
+
+
+def bind_logical_layouts(
+    vllm_config: Any,
+    groups: Sequence[KVCacheGroupSpec],
+    databases: Sequence[ChunkedTokenDatabase],
+    per_group: Sequence[Sequence[StoreRegion]],
+    revision: str,
+    *,
+    prepared: PreparedLogicalLayouts | None = None,
+) -> None:
+    """Only names and page formats are exchanged. No addresses leave the rank."""
+    if prepared is None:
+        prepared = prepare_logical_layouts(vllm_config, groups, per_group)
+    sources = prepared.sources
+    planes = prepared.planes
+    local = prepared.local_projection
+    tp_size = prepared.tp_size
+    pp_size = prepared.pp_size
+    tp_cpu_group = prepared.tp_cpu_group
+
+    local_projection = local
     if tp_size > 1:
         tp_views: list[Any] = [None] * tp_size
         torch.distributed.all_gather_object(
@@ -1688,6 +1736,11 @@ class LBNHCStoreLayout(TPShardedStoreLayout):
                 token_idx * token_stride + head_start * head_stride,
                 self.heads_per_store_shard * content_bytes,
             )
+
+
+def store_put_step_rank(tp_rank: int, group_id: int, put_step: int) -> int:
+    """Return the absolute chunk residue written by this TP rank."""
+    return (tp_rank + group_id) % put_step
 
 
 class ChunkedTokenDatabase:

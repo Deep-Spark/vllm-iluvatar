@@ -14,6 +14,22 @@
 
 ### Added
 
+- `IluMooncakeStoreConnector` 新增可选 `gds_peer_direct_read` 配置（透传
+  `MOONCAKE_GDS_PEER_DIRECT_READ`，未显式配置时不覆盖默认行为，并在 M1–M3
+  环境隔离中自动清理恢复），并在 Worker 侧通过 `getattr` 向后兼容探测
+  `get_peer_gds_direct_read_{batches,keys,bytes,fallbacks}` 上报统计指标与调试日志。
+- Mooncake Store 的 `lookup_exists` 和 `load_get` 日志增加 nearest-rank P50 和累计耗时。
+  GDS 指标按 Mooncake 后端计数拆分远端 RPC、本地 pinned restore 和默认 host restore，
+  `*_total_calls` 表示调用或批次数。远端 RPC 历史字段沿用原口径。
+  默认 host restore 仅采集 `get_offload_local_default_read_count`，该 getter 缺失时静默跳过。
+- CoreX GDS 的复制式 TP MLA KV 支持按原写入归属异步读取，再在 TP 组内复原。
+  默认全量读取，设置 `MOONCAKE_MLA_TP_ALLGATHER_LOAD=1` 可开启分片读取。
+  HMA 校验实际读取字节数，同步读失败时整个 TP 组在 forward 前抛出异常。
+  TP 有效租户、加载协议或逻辑布局不一致时拒绝启动。
+  普通 `TRANSFER_FAIL` 可进入读取失败恢复。GPU 工作无法确认完成时保留相关 KV 页，
+  TP CPU MIN 异常或写透源页访问状态未知时由多进程执行器终止 worker 组。
+- 新增 `MOONCAKE_GDS_READ_COALESCE_GAP_BYTES` 用于透传 GDS 合并读间隙，
+  显式设为 `0` 时关闭跨空洞合并。
 - ivcore11 上的 V2 Runner 在绑定 KV cache 后预编译插件 GDN 的 MTP1 Conv1D 内核，
   减少首次纯 Prefill 和混合批次的 JIT 等待。预编译不执行卷积，不发送预热请求。
 

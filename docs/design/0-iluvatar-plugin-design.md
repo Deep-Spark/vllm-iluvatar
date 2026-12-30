@@ -172,6 +172,59 @@ NIXL 接收失败沿用上游处理。
 WRITE 结束才回收源页。全部参与写入的 rank 都证明从未提交 WRITE 时可走快速
 取消。
 
+#### CoreX GDS 复制式 TP MLA 加载
+
+复制式 TP MLA KV 默认由各 rank 全量读取。可设置
+`kv_connector_extra_config.mla_tp_allgather_load=true` 或
+`MOONCAKE_MLA_TP_ALLGATHER_LOAD=1` 启用分片读取。启用后要求 CoreX GDS、
+TP 大于 1、DCP 为 1、整个 TP 组复制 KV，以及 `load_async=true`。
+注册 KV 时通过 TP CPU group 校验有效租户、加载模式、参与组、逻辑层与 plane 顺序及存储对象格式。
+这些条件在组内不一致时，所有 rank 拒绝启动。条件一致，但 AllGather 开关或 CUDA
+视图几何不一致时，整个 TP 组回退到全量读取。设置开关为 `false` 或 `0` 并重启
+也可恢复全量读取。默认值保留到取得 TP2×PP8 真机 A/B 净收益证据。
+
+分片读取时，每个命中 key 只由原写入 rank 提交读取，再通过 TP AllGather 补齐。
+只有副本位于该进程的 Arena 且满足 Mooncake direct-I/O 条件时，磁盘读取才走
+本地 GDS。共享 Store 中来自其他实例的副本仍由 Mooncake 选择传输路径。
+
+后台线程负责读取，模型执行线程按请求提交 TP collective。请求在
+`WAITING_FOR_REMOTE_KVS` 中等待传输结果。读取、打包或散布失败时，整组
+先等待在途读写完成，再交给 Scheduler 执行失败或重算策略。CUDA event、设备
+AllGather 异常，或读取返回 Mooncake `INTERNAL_ERROR`、`GDS_DEVICE_SYNC_FAILED` 时，
+Worker 锁存故障并保留 KV 页。`TRANSFER_FAIL` 按普通读取失败交给 Scheduler 处理。
+后端应使用专用的 `GDS_DEVICE_SYNC_FAILED` 报告无法确认 GPU 拷贝已结束的情况。
+
+TP CPU MIN 自身抛错表示控制面通信组失效。故障 rank 立即锁存异常并从模型步抛出
+fatal `RuntimeError`，保留请求与 KV 页，停止在该组上继续通信。
+插件在 `WorkerProc` 的 RPC 边界将此异常转换为进程退出，由 `MultiprocExecutor` 的
+存活监控终止本机执行器管理的 worker 并通知 EngineCore。即使其他 rank 已进入下一次 collective
+或返回局部完成，故障步也无法聚合成一次正常完成。
+
+写透返回 `GDS_DEVICE_SYNC_FAILED`、`INTERNAL_ERROR`，或发送侧 CUDA event 等待失败时，
+发送线程锁存故障并保留源页引用。下一次模型步抛出 fatal `RuntimeError`。
+`PERSISTENT_FAIL` 表示拷贝完成而持久化未确认，可以正常解除源页引用。
+
+HMA 要求返回字节数与目标长度相等。同步 HMA 在 forward 前汇总 TP 读取状态，
+任一 rank 出错时整组抛出异常。
+
+#### CoreX GDS 合并读间隙与同机 Peer-RO 直读
+
+`gds_read_coalesce_gap_bytes` 的配置优先级为环境变量
+`MOONCAKE_GDS_READ_COALESCE_GAP_BYTES`、connector 顶层字段、内联
+`mooncake_config`、JSON 文件，从高到低。未设置时使用 Mooncake 的默认间隙
+（256 KiB，受 `max_io_bytes` 限制）。显式设置 `0` 时仅合并相邻读，
+正值须为 4096 字节的倍数，例如 `65536` 允许跨越最多 64 KiB 的间隙。
+connector 在 `store.setup()` 期间下发配置，随后恢复进程原有的环境变量。
+
+`gds_peer_direct_read`（对应环境变量 `MOONCAKE_GDS_PEER_DIRECT_READ`）沿用
+相同配置优先级，用于在同机多进程 GDS 部署中控制跨进程 Peer-RO 直读。
+未显式配置时不覆盖 Mooncake 默认行为；在 host-only offload（M3）模式下
+强制下发 `0` 并在 `store.setup()` 后恢复进程环境变量。
+Worker 通过 `getattr` 向后兼容探测可选统计接口
+`get_peer_gds_direct_read_{batches,keys,bytes,fallbacks}`，旧版 Mooncake 缺失
+这些接口时静默跳过，存在时上报对应 `gds_peer_direct_read` /
+`gds_peer_direct_read_fallback` 统计与调试日志。
+
 #### 请求重入与异步写入
 
 改动 PD 或 KV 传输时，用请求代次和资源所有权区分同一 ID 的两次注册。检查部分注册后取消、断连重试、旧消息迟到和同 ID 重新入队。旧代清理不得移走新代目录或写入新一轮缓存。回收前核实参与方写入完成或已可靠撤销，同时验证不会永久持有引用。见[运行时契约](4-runtime-contracts-and-validation.md) R7。

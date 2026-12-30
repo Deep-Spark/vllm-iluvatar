@@ -96,7 +96,8 @@ class _Store:
         result = []
         for k, row, lens, gid in zip(keys, addrs, sizes, config.group_ids, strict=True):
             if k == self.fail_key:
-                result.append(-1)
+                # Use recoverable TRANSFER_FAIL (-800); INTERNAL_ERROR (-1) is fatal.
+                result.append(-800)
                 continue
             assert k not in self.values
             self.values[k] = [
@@ -978,8 +979,10 @@ def test_nonlogical_get_accepts_nonnegative_status(monkeypatch):
     db = layout.ChunkedTokenDatabase(
         layout.KeyMetadata("other", 0, 0, 0, 0, 0), WIDTH, HBS
     )
+    # Single-group non-HMA, non-logical loads still accept legacy 0 status;
+    # HMA and logical loads require exact byte counts.
     recv = threads.KVCacheStoreRecvingThread(
-        _Store(), NS(), [db], WIDTH, 0, threading.Event(), is_hma_required=True
+        _Store(), NS(), [db], WIDTH, 0, threading.Event(), is_hma_required=False
     )
     monkeypatch.setattr(
         recv, "_collect_load_keys", lambda *_: (["legacy"], [[0]], [[64]], [7])

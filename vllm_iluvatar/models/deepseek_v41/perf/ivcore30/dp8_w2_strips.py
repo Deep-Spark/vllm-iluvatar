@@ -10,6 +10,7 @@ import torch
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 from ...replay_policy import compact_replay_moe_enabled
+from .dp8_compact_replay import replay_collective_mode
 
 
 def prepare_w2_strips(method, layer) -> None:
@@ -50,16 +51,15 @@ def prepare_w2_strips(method, layer) -> None:
     ) or small_mode == "two":
         nsplit, widths_text = 2, "2048,3072"
 
-    # L20-39 bounded replay compact MoE (exact_mode=3) never uses 3-strip W2:
-    # - budget <= 4096 always runs 1-shot RS -> 1 unsplit [5120] view (0 extra HBM)
-    # - budget >= 8192 runs 2-chunk [2048, 3072] RS -> 2 contiguous strips (0 extra HBM)
+    # Keep a full W2 backing store for mode 3. Pre-create the common
+    # views and let replay select other widths from the same storage.
     layer_name = getattr(layer, "layer_name", "") or ""
     m_layer = re.search(r"\.layers\.(\d+)\.", layer_name)
     layer_idx = int(m_layer.group(1)) if m_layer is not None else -1
     if (
         layer_idx >= 20
         and compact_replay_moe_enabled(vllm_config)
-        and int(dp8_getenv("DP8_REPLAY_EXACT_COLLECTIVE", "1")) == 3
+        and replay_collective_mode() == 3
     ):
         split_requested = True
         if budget <= 4096:

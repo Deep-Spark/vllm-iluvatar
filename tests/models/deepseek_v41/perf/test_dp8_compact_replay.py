@@ -9,15 +9,62 @@ import pytest
 import torch
 
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_compact_replay import (
+    replay_collective_mode,
     replay_gemm_rows,
     run_shared_aux,
 )
 
 
+@pytest.mark.parametrize("mode", [None, "0", "1", "2", "3", "-1", "4", "bad"])
+def test_collective_mode(monkeypatch, mode):
+    from vllm_iluvatar.ilu_util import arch
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    key = "DP8_REPLAY_EXACT_COLLECTIVE"
+    if mode is None:
+        monkeypatch.delenv(key, raising=False)
+        assert replay_collective_mode() == 1
+    elif mode in ("0", "1", "2", "3"):
+        monkeypatch.setenv(key, mode)
+        assert replay_collective_mode() == int(mode)
+    else:
+        monkeypatch.setenv(key, mode)
+        with pytest.raises(ValueError, match=key):
+            replay_collective_mode()
+
+
+@pytest.mark.parametrize(
+    ("spec", "tokens", "expected"),
+    [
+        ("legacy", 512, (5120,)),
+        ("legacy", 1120, (2048, 3072)),
+        ("auto", 1120, (2560, 2560)),
+        ("5120", 1120, (5120,)),
+        ("2304,2816", 1120, (2304, 2816)),
+        ("2304,2816", 512, (5120,)),
+    ],
+)
+def test_replay_rs_widths(monkeypatch, spec, tokens, expected):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_moe_backend
+
+    monkeypatch.setattr(dp8_moe_backend, "dp8_getenv", lambda *_: spec)
+    assert dp8_moe_backend.resolve_replay_rs_widths(tokens, 2) == expected
+
+
+@pytest.mark.parametrize(
+    "spec", ["2049,3071", "0,5120", "-32,5152", "2048", "1,,2", "bad"]
+)
+def test_invalid_replay_rs_widths(monkeypatch, spec):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_moe_backend
+
+    monkeypatch.setattr(dp8_moe_backend, "dp8_getenv", lambda *_: spec)
+    with pytest.raises(ValueError, match="DP8_REPLAY_RS_STRIPS"):
+        dp8_moe_backend.resolve_replay_rs_widths(1120, 2)
+
+
 def _rows(sizes, **overrides):
-    options = dict(
-        exact_mode=3, xlayer_rs=False, w13_mode=None, w2_mode=0, decode_limit=768
-    )
+    options = dict(exact_mode=3, gemm_mode=None, decode_limit=768)
     options.update(overrides)
     return replay_gemm_rows(8 * 140 * 6, sizes, 6, **options)
 
@@ -36,10 +83,11 @@ def test_trim_bounds_all_routes_even_on_one_rank():
 @pytest.mark.parametrize(
     "overrides",
     [
+        {"exact_mode": 0},
+        {"exact_mode": 1},
         {"exact_mode": 2},
-        {"xlayer_rs": True},
-        {"w13_mode": 1},
-        {"w2_mode": 2},
+        {"gemm_mode": 1},
+        {"gemm_mode": 2},
     ],
 )
 def test_keep_full_views_for_other_gemm_or_collective_modes(overrides):
@@ -59,9 +107,7 @@ def test_keep_decode_dispatch_at_threshold(last, expected):
             6,
             decode_limit=768,
             exact_mode=3,
-            xlayer_rs=False,
-            w13_mode=None,
-            w2_mode=None,
+            gemm_mode=None,
         )
         == expected
     )

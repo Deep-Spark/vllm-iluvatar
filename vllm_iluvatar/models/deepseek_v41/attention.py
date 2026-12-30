@@ -147,13 +147,6 @@ def dp8_getenv(name: str, default: Any = None) -> Any:
     return os.environ.get(name, default)
 
 
-def _dp8_option_enabled(name: str, default: str = "0") -> bool:
-    """Return whether a DP8 option is on. The master switch gates every default."""
-    if not (is_ivcore30() and bool(ilu_envs.VLLM_ILU_DSV41_PERF)):
-        return False
-    return os.environ.get(name, default) == "1"
-
-
 _DP8_KV_ONLY_QUERY = dp8_getenv("DP8_KV_ONLY_QUERY", "0") == "1"
 _DP8_INVERSE_TILE = int(dp8_getenv("DP8_INVERSE_TILE", "0"))
 _DP8_WO_A_IXMM = dp8_getenv("DP8_WO_A_IXMM", "0") == "1"
@@ -406,7 +399,7 @@ class IluDeepseekV41IndexerCache(torch.nn.Module, AttentionLayerBase):
             self.record == "fp8"
             and not self.split_indexer
             and offload_replay_enabled(config)
-            and _dp8_option_enabled("DP8_REPLAY_CAND_TOPK")
+            and dp8_getenv("DP8_REPLAY_CAND_TOPK") == "1"
         ):
             from .perf.ivcore30.dp8_candidate_topk import try_candidate_topk
 
@@ -954,10 +947,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
     main_kv_scale_rows = None
     main_scale_transfer_width = 0
     # Stubs in unit tests use ``__new__`` and only fill fields they exercise.
-    _replay_split_attn = False
-    _replay_merge_o_proj = False
-    _replay_kv_only_proj = False
-    _replay_unify_mla = False
+    _offload_replay = False
     kv_source_layer_id = None
     index_source_layer_id = None
 
@@ -1148,17 +1138,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         device = current_platform.device_type
         dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else -1
         window_cols = max(256, ((self.window_size + 255) // 256) * 256)
-        if offload_replay_enabled(vllm_config):
-            self._replay_split_attn = _dp8_option_enabled(
-                "DP8_REPLAY_XLAYER_SPLIT_ATTN", "1"
-            )
-            self._replay_merge_o_proj = _dp8_option_enabled(
-                "DP8_REPLAY_MERGE_O_PROJ", "1"
-            )
-            self._replay_kv_only_proj = _dp8_option_enabled(
-                "DP8_REPLAY_L20_KV_ONLY_PROJ", "1"
-            )
-            self._replay_unify_mla = _dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1")
+        self._offload_replay = offload_replay_enabled(vllm_config)
         self._indexer_before_query = dp8_getenv("DP8_INDEXER_BEFORE_Q") == "1"
         self._share_q_projection_output = dp8_getenv("DP8_SHARED_Q_OUTPUT") == "1"
         self._reuse_fused_output = (
@@ -1753,15 +1733,8 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         cache_only: bool = False,
     ):
         """Check eligibility for split-half prefill attention preparation."""
-        allow_replay_split = (
-            not cache_only
-            and self.compressor is None
-            and num_tokens >= 128
-            and self._replay_split_attn
-        )
         if (
             num_tokens < 8192
-            and not allow_replay_split
             or self.kv_cache_dtype != "fp8_e4m3"
             or self.compressed_kv_format is not None
             or self.cos_sin.dtype != torch.float32
@@ -2210,7 +2183,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                         hasattr(self.wo_a, "W_repacked")
                         or (self.n_local_groups > 1 and hasattr(self.wo_a, "weight"))
                     )
-                    and self._replay_merge_o_proj
+                    and self._offload_replay
                 ):
                     projected = torch.empty(
                         (n_dec + n_pref, self.n_local_groups, self.o_lora_rank),
@@ -2342,7 +2315,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         h_scale: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Project only the KV columns of fused_wqa_wkv and RMSNorm (for cache_only)."""
-        if not self._replay_kv_only_proj:
+        if not self._offload_replay:
             return None
         from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
             lookup_activation_prequant,
@@ -2871,7 +2844,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             num_prefills > 0
             and num_decodes > 0
             and _unify_lidx >= 20
-            and self._replay_unify_mla
+            and self._offload_replay
             and selection is None
             and self.kv_cache_dtype == "fp8_e4m3"
             and self.compressed_kv_format is None

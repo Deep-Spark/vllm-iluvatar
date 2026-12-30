@@ -189,7 +189,7 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
             if (
                 plan is not None
                 and mode == CUDAGraphMode.NONE
-                and replay.prune_full_meta
+                and replay.producer_replay
             ):
                 cached = getattr(self, "_replay_prefix_attn_groups", None)
                 if cached is None or cached[0] is not attn_groups:

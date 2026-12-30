@@ -39,8 +39,9 @@
   - 全部开关语义、优先级、回退方式与 ModelZoo 部署配置见[支持模型说明](docs/models/supported_models.md#glm-53-flash-压缩-kv-与-pd-优化bi-v150s)。
 - 在统一配置中注册 `VLLM_ILU_V41_DECODER_REPLAY` 和 `VLLM_ILU_V41_DECODER_REPLAY_KEEP`。
   40 层 replay 仅对显式启用的 TG300 DP8/EP8 全深度 Offload producer 生效。
-  候选 Top-K 由该模型的缓存实例选择，其他模型沿用原路径。移除调试和未采用的实验开关，
-  原 `DP8_REPLAY_GEMM_MODE` 改用 `DP8_REPLAY_W13_MODE`。
+  候选 Top-K 由该模型的缓存实例选择，其他模型沿用原路径。后 20 层的内部调优参数由 24 个精简到 7 个。
+  固定 2K 空尾判断上限、完整共享专家计算和通信优先级，W13 和 W2 自动选择 GEMM 模式。
+  移除跨层和 CE 等实验路径。非法归约模式和不满足对齐要求的自定义分条会报错。
   两种启动方式及回退步骤见 [DP8/EP8 Offload Prefill 复现](docs/models/supported_models.md#dp8ep8-offload-prefill-复现)。
 - DeepSeek-V4.1 TG300 DP8/EP8 compact replay 支持在 2K 缩小路由专家 GEMM 视图，在 16K 并行执行共享专家。两项均默认关闭，回退时清除 `DP8_2K_REPLAY_TRIM_GEMM` 和 `DP8_16K_REPLAY_SHARED_AUX` 并重启。
 - 新增仅针对 Qwen4Exp MoE 的两个显式 opt-in 环境变量（默认均关闭，未设置或空白均回退为 `False`）：
@@ -54,7 +55,7 @@
 - DeepSeek-V4.1 TG300 DP8/EP8 40 层 prefill 增加 decoder bounded replay 优化：
   保留 140 行 decoder replay、跳过空尾、L20 复用 compact pre-attn、compact MoE、
   candidate compact topk，以及 L20 KV-only 投影和 mixed MLA 合并。这些路径只在
-  `VLLM_ILU_DSV41_PERF=1` 且对应 `DP8_*` 选项生效时启用。`DP8_16K_SYNC_GC`
+  `VLLM_ILU_DSV41_PERF=1` 且满足全深度 Offload producer replay 条件时启用。`DP8_16K_SYNC_GC`
   的 lockstep GC 现在覆盖 `max_num_batched_tokens >= 2048`。
   这条已认证的 DP8/EP8 Offload prefill 继续使用原来的 shared-expert SwiGLU，
   不启用 mainline 的 prefill 激活融合。

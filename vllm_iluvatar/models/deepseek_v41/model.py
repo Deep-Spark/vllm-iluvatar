@@ -252,9 +252,11 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         self._plan_4k = ""
         self._small_bound = 0
         self._compact_replay_moe = compact_replay_moe_enabled(vllm_config)
-        self._replay_ce_rs2 = (
-            self._compact_replay_moe and dp8_getenv("DP8_REPLAY_CE_RS2") == "1"
-        )
+        self._replay_exact_mode = 1
+        if self._compact_replay_moe:
+            from .perf.ivcore30.dp8_compact_replay import replay_collective_mode
+
+            self._replay_exact_mode = replay_collective_mode()
         self._trim_replay_2k = False
         self._replay_shared_aux = False
         self._small_full = False
@@ -632,13 +634,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 and getattr(_ec, "use_vllm_comm", False)
                 and getattr(_ec, "ixfd_group", None) is not None
             ):
-                get_t3_ce_comm(
-                    _dg,
-                    _ec,
-                    hidden_states.device,
-                    self._max_chunk,
-                    replay_rs2=self._replay_ce_rs2,
-                )
+                get_t3_ce_comm(_dg, _ec, hidden_states.device, self._max_chunk)
 
         dp_metadata = ctx.dp_metadata
         if dp_metadata is None or dp_metadata.all_ranks_decode_only:
@@ -807,13 +803,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             and (chunks or 4096 <= t_local <= 8192)
         )
         ce_comm = (
-            get_t3_ce_comm(
-                dist_group,
-                ep_comm,
-                device,
-                self._max_chunk,
-                replay_rs2=self._replay_ce_rs2,
-            )
+            get_t3_ce_comm(dist_group, ep_comm, device, self._max_chunk)
             if use_t3
             else None
         )
@@ -1807,6 +1797,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
             _CompactArena,
             get_p1_comm_ctx,
+            resolve_replay_rs_widths,
         )
 
         runner = self.experts
@@ -1849,85 +1840,28 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             and shared_fn.gate_up_proj.weight.dtype == torch.float8_e4m3fn
         )
 
-        # Reuse L0-19's already-allocated p1_comb buffer (0 extra HBM!).
-        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
-            get_t3_ce_comm,
-            resolve_replay_rs_widths,
-        )
-
-        rcfg = getattr(self, "_dp8_replay_cfg", None)
-        if rcfg is None:
-            rcfg = (
-                dp8_getenv("DP8_REPLAY_CE_AG", "0") == "1",
-                self._replay_ce_rs2,
-                dp8_getenv("DP8_T3_CE_AG", "0") == "1",
-                int(dp8_getenv("DP8_REPLAY_EXACT_COLLECTIVE", "1")),
-                dp8_getenv("DP8_REPLAY_FULL_W2", "0") == "1",
-                int(dp8_getenv("DP8_REPLAY_COMM_PRIO", "0")),
-                int(dp8_getenv("DP8_REPLAY_SHARED_PCT", "100")),
-            )
-            self._dp8_replay_cfg = rcfg
-        (
-            want_ce_ag,
-            want_ce_rs2,
-            has_t3_ce_ag,
-            _exact_mode_cfg,
-            want_full_w2,
-            comm_prio,
-            pct,
-        ) = rcfg
-        ce_comm = (
-            get_t3_ce_comm(
-                dist_group,
-                ep_comm,
-                device,
-                self._max_chunk,
-                replay_rs2=self._replay_ce_rs2,
-            )
-            if ((want_ce_ag or want_ce_rs2) and has_t3_ce_ag)
+        # The arena and the collective must use the same W2 strip widths.
+        exact_mode = self._replay_exact_mode
+        out_elem_sz = hs.element_size()
+        rs_widths = (
+            resolve_replay_rs_widths(t_glob, out_elem_sz, 5120)
+            if exact_mode == 3
             else None
         )
-        use_ce_ag = (
-            want_ce_ag and ce_comm is not None and tile * 5184 <= ce_comm.ag_shard_cap
-        )
-        out_elem_sz = hs.element_size()
-        _has_full_w2 = (
+        has_full_w2 = (
             runtime_weights.w2_weight is not None
             and runtime_weights.w2_weight_scale is not None
         )
-        _rs_widths = (
-            resolve_replay_rs_widths(t_glob, out_elem_sz, 5120)
-            if (_exact_mode_cfg == 3 and _has_full_w2)
-            else None
+        max_sw = (
+            max(rs_widths)
+            if rs_widths and has_full_w2
+            else max(w for _, _, _, w in strips)
         )
-        use_full_w2 = (
-            want_full_w2
-            or (_rs_widths is not None and len(_rs_widths) == 1)
-            or (
-                _exact_mode_cfg == 3
-                and _rs_widths is None
-                and t_glob * strips[0][3] * out_elem_sz < 4_500_000
-            )
-        ) and _has_full_w2
-
         rows = t_glob * 6
         w13_k = compute.config.w13_k
         w13_n = 2 * compute.intermediate
         fp8_w = max(compute._w2_padded_k(runtime_weights), compute.intermediate)
-        max_sw = (
-            5120
-            if use_full_w2
-            else (
-                max(_rs_widths)
-                if _rs_widths is not None
-                else (
-                    max(strips[0][3], strips[1][3] + strips[2][3])
-                    if (_exact_mode_cfg == 3 and len(strips) == 3 and _has_full_w2)
-                    else max(w for _, _, _, w in strips)
-                )
-            )
-        )
-        comb_offset = 0 if use_ce_ag else ((t_glob * 5184 + 255) // 256) * 256
+        comb_offset = ((t_glob * 5184 + 255) // 256) * 256
         peak_b = comb_offset + rows * (w13_k + w13_n * out_elem_sz) + 16384
         peak_d = (
             rows * fp8_w
@@ -1937,24 +1871,13 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         )
         buf_comb = _CompactArena.get_storage(device, "p1_comb", max(peak_b, peak_d))
 
-        comm_ctx = (
-            get_p1_comm_ctx(device, priority=comm_prio)
-            if comm_prio != 0
-            else get_p1_comm_ctx(device)
-        )
+        comm_ctx = get_p1_comm_ctx(device, priority=-1)
         compute_stream = torch.cuda.current_stream(device)
         comm_stream = comm_ctx["stream"]
-
-        if use_ce_ag:
-            packet = ce_comm.prepare_next_ag_input(
-                (tile, 5184), torch.int8, stream=compute_stream
-            )
-            gathered = None
-        else:
-            gathered, _ = _CompactArena.view_at(buf_comb, 0, (t_glob, 5184), torch.int8)
-            packet, _ = _CompactArena.view_at(
-                buf_comb, comb_offset, (tile, 5184), torch.int8
-            )
+        gathered, _ = _CompactArena.view_at(buf_comb, 0, (t_glob, 5184), torch.int8)
+        packet, _ = _CompactArena.view_at(
+            buf_comb, comb_offset, (tile, 5184), torch.int8
+        )
 
         if emit_sh_pq:
             q_sh = dp8_fast_ops.get_scratch(
@@ -1991,26 +1914,16 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             tail.zero_()
             tail[:, 5120 + 16 + 4 * 6 : 5120 + 16 + 8 * 6].fill_(-1)
 
-        if use_ce_ag:
-            ag_handle = ce_comm.launch_ag_zero_copy(
-                packet, stream=compute_stream, input_is_staged=True
+        comm_ctx["ev_pack"].record(compute_stream)
+        comm_stream.wait_event(comm_ctx["ev_pack"])
+        with torch.cuda.stream(comm_stream):
+            ixfd.all_gather_into_tensor(
+                gathered, packet, group=ep_comm.ixfd_group, async_op=True
             )
-        else:
-            comm_ctx["ev_pack"].record(compute_stream)
-            comm_stream.wait_event(comm_ctx["ev_pack"])
-            with torch.cuda.stream(comm_stream):
-                ixfd.all_gather_into_tensor(
-                    gathered, packet, group=ep_comm.ixfd_group, async_op=True
-                )
-            comm_ctx["ev_ag"].record(comm_stream)
-        t_split = (
-            t_local
-            if pct >= 100
-            else (((t_local * pct // 100) // 16) * 16 if pct > 0 else 0)
-        )
-        shared_out_0 = None
-        shared_tail = None
-        shared_tail_fn = shared_fn
+        comm_ctx["ev_ag"].record(comm_stream)
+
+        # Always run the complete shared expert before the first reduction.
+        shared_out = None
         shared_ready = None
         if shared_fn is not None:
 
@@ -2023,65 +1936,31 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                         unregister_activation_prequant(x_in)
                 return shared_fn(x_in)
 
-            if t_split >= t_local:
-                if (
-                    self._replay_shared_aux
-                    and _exact_mode_cfg == 3
-                    and pct == 100
-                    and not torch.cuda.is_current_stream_capturing()
-                ):
-                    from .perf.ivcore30.dp8_compact_replay import run_shared_aux
+            if (
+                self._replay_shared_aux
+                and exact_mode == 3
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from .perf.ivcore30.dp8_compact_replay import run_shared_aux
 
-                    shared_out_0, shared_ready = run_shared_aux(
-                        comm_ctx, compute_stream, _run_shared_with_pq, hs, q_sh, s_sh
-                    )
-                else:
-                    shared_out_0 = _run_shared_with_pq(hs, q_sh, s_sh)
-                shared_tail = None
-            elif t_split <= 0:
-                shared_out_0 = None
-                shared_tail = hs
-                if q_sh is not None and s_sh is not None:
-                    shared_tail_fn = lambda x_t, _q=q_sh, _s=s_sh: _run_shared_with_pq(
-                        x_t, _q, _s
-                    )
-            else:
-                shared_out_0 = _run_shared_with_pq(
-                    hs[:t_split],
-                    q_sh[:t_split] if q_sh is not None else None,
-                    s_sh[:t_split] if s_sh is not None else None,
+                shared_out, shared_ready = run_shared_aux(
+                    comm_ctx, compute_stream, _run_shared_with_pq, hs, q_sh, s_sh
                 )
-                shared_tail = hs[t_split:]
-                if q_sh is not None and s_sh is not None:
-                    q_t = q_sh[t_split:]
-                    s_t = s_sh[t_split:]
-                    shared_tail_fn = lambda x_t, _q=q_t, _s=s_t: _run_shared_with_pq(
-                        x_t, _q, _s
-                    )
+            else:
+                shared_out = _run_shared_with_pq(hs, q_sh, s_sh)
 
         deferred_cb = getattr(self, "_pending_deferred_mhc_cb", None)
         self._pending_deferred_mhc_cb = None
-        if deferred_cb is not None and shared_tail is None:
+        if deferred_cb is not None:
             deferred_cb()
-            deferred_cb = None
 
-        if use_ce_ag:
-            gathered = ce_comm.wait_ag_zero_copy(ag_handle, stream=compute_stream).view(
-                t_glob, 5184
-            )
-        else:
-            compute_stream.wait_event(comm_ctx["ev_ag"])
+        compute_stream.wait_event(comm_ctx["ev_ag"])
         g_weights, g_ids = ops.moe_ep_unpack_fp8_routed_meta(gathered, 5120, 6)
 
-        _exact_coll = _exact_mode_cfg >= 1
-        _shared_pre = (
-            shared_out_0
-            if (_exact_coll and shared_out_0 is not None and shared_tail is None)
-            else None
-        )
-        _defer_h1_wait = bool(getattr(self, "_defer_h1_wait", False))
+        # Mode 0 adds shared output locally after RS. Exact modes add it
+        # only to this rank's rows before RS, preserving the reduction order.
         self._defer_h1_wait = False
-        rs_s, shared_out_1 = compute.run_compact_replay(
+        rs_s = compute.run_compact_replay(
             gathered_fp8=gathered.view(torch.float8_e4m3fn),
             topk_weights=g_weights,
             topk_ids=g_ids,
@@ -2092,43 +1971,29 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             tile=tile,
             buf_comb=buf_comb,
             comb_offset=comb_offset,
-            shared_fn=shared_tail_fn,
-            shared_tail=shared_tail,
-            deferred_cb=deferred_cb,
             output_dtype=hs.dtype,
-            ce_comm=ce_comm,
+            exact_mode=exact_mode,
+            rs_widths=rs_widths,
             raw_sizes=raw_sizes,
             rank=dist_group.rank_in_group,
-            shared_out_pre=_shared_pre,
-            defer_h1_wait=_defer_h1_wait,
+            shared_out_pre=shared_out if exact_mode >= 1 else None,
             trim_gemm=self._trim_replay_2k,
             shared_ready=shared_ready,
         )
-        _xl_pending = getattr(compute, "_pending_xlayer_rs", None)
-        compute._pending_xlayer_rs = None
-        if _shared_pre is not None:
-            shared_out_0 = None
-        if _xl_pending is not None:
-            _p_t0, _p_h0, _p_h1, _p_evs = _xl_pending
-            if padded:
-                _p_h1 = [s[: t_local - _p_t0] for s in _p_h1]
-        else:
-            _p_t0, _p_h0, _p_h1, _p_evs = 0, None, None, ()
-            if padded:
-                rs_s = [s[:t_local] for s in rs_s]
+        if exact_mode >= 1:
+            shared_out = None
+        if padded:
+            rs_s = [s[:t_local] for s in rs_s]
 
         if not getattr(self, "_dp8_replay_compact_logged", False):
             self._dp8_replay_compact_logged = True
             logger.info(
-                "DP8_REPLAY_COMPACT_MOE_ACTIVE layer=%s sizes=%s tile=%d padded=%s shared_pct=%d ce_ag=%d full_w2=%d xlayer_t0=%d",
+                "DP8_REPLAY_COMPACT_MOE_ACTIVE layer=%s sizes=%s tile=%d padded=%s exact_mode=%d",
                 runner.layer_name,
                 tuple(raw_sizes),
                 tile,
                 padded,
-                pct,
-                int(use_ce_ag),
-                int(use_full_w2),
-                _p_t0,
+                exact_mode,
             )
 
         if len(rs_s) == 1 and not (
@@ -2139,31 +2004,22 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         ):
             rs_full = rs_s[0]
             final_out = torch.empty((t_local, 5120), device=device, dtype=hs.dtype)
-            if shared_out_0 is not None and shared_out_1 is not None:
-                torch.add(rs_full[:t_split], shared_out_0, out=final_out[:t_split])
-                torch.add(rs_full[t_split:], shared_out_1, out=final_out[t_split:])
-            elif shared_out_0 is not None:
-                torch.add(rs_full, shared_out_0, out=final_out)
-            elif shared_out_1 is not None:
-                torch.add(rs_full, shared_out_1, out=final_out)
+            if shared_out is not None:
+                torch.add(rs_full, shared_out, out=final_out)
             else:
                 final_out.copy_(rs_full)
             return runner._maybe_add_zero_expert_output(final_out).view(org_shape)
 
         result = dp8_fast_ops.FfnStripOutput(
             rs_strips=rs_s,
-            shared0=shared_out_0,
-            shared1=shared_out_1,
-            t_split=t_split,
+            shared0=shared_out,
+            shared1=None,
+            t_split=t_local,
             t_local=t_local,
             hidden=5120,
             org_shape=org_shape,
             dtype=hs.dtype,
             device=device,
-            pending_h1_events=_p_evs,
-            pending_t0=_p_t0,
-            h0_strips=_p_h0,
-            h1_strips=_p_h1,
         )
         if (
             dp8_fast_ops.FAST_MHC_STRIPS
@@ -4177,7 +4033,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                         _want_l20_pre = (
                             not skip_tail
                             and len(batch.rows) > 16
-                            and replay.reuse_pre_attn
+                            and replay.producer_replay
                         )
                         layer._capture_compact_pre_attn = (
                             batch if _want_l20_pre else None

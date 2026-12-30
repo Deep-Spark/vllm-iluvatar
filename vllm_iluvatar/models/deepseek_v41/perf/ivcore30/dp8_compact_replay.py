@@ -6,6 +6,16 @@ from collections.abc import Callable
 import torch
 
 
+def replay_collective_mode() -> int:
+    """Reject unknown modes before selecting where to add the shared expert."""
+    from .dp8_options import dp8_getenv
+
+    mode = dp8_getenv("DP8_REPLAY_EXACT_COLLECTIVE", "1").strip()
+    if mode not in ("0", "1", "2", "3"):
+        raise ValueError(f"Invalid DP8_REPLAY_EXACT_COLLECTIVE={mode!r}, expected 0..3")
+    return int(mode)
+
+
 def replay_gemm_rows(
     rows: int,
     raw_sizes: list[int] | None,
@@ -13,18 +23,10 @@ def replay_gemm_rows(
     *,
     decode_limit: int,
     exact_mode: int,
-    xlayer_rs: bool,
-    w13_mode: int | None,
-    w2_mode: int | None,
+    gemm_mode: int | None,
 ) -> int:
     """Bound every rank's grouped GEMM without reading a device row count."""
-    if (
-        raw_sizes is None
-        or exact_mode != 3
-        or xlayer_rs
-        or w13_mode not in (None, 0)
-        or w2_mode not in (None, 0)
-    ):
+    if raw_sizes is None or exact_mode != 3 or gemm_mode not in (None, 0):
         return rows
     # The packer fills each padded token's expert IDs with -1. The layout
     # compacts valid routes, even if all of them land on a single EP rank.

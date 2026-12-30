@@ -164,10 +164,20 @@ def resolve_replay_rs_widths(
         if hidden == 5120 and t_glob * 2048 * out_elem_sz >= 4_500_000:
             return (2048, 3072)
         return (hidden,)
-    widths = tuple(int(v) for v in spec.split(",") if v.strip())
-    if not (1 <= len(widths) <= 4 and sum(widths) == hidden):
-        raise ValueError(f"Invalid DP8_REPLAY_RS_STRIPS={spec!r} for hidden={hidden}")
-    if len(widths) >= 2 and t_glob * min(widths) * out_elem_sz >= 4_500_000:
+    try:
+        widths = tuple(int(v) for v in spec.split(","))
+    except ValueError as exc:
+        raise ValueError(f"Invalid DP8_REPLAY_RS_STRIPS={spec!r}") from exc
+    if (
+        not 1 <= len(widths) <= 4
+        or sum(widths) != hidden
+        or any(w <= 0 or w % 32 for w in widths)
+    ):
+        raise ValueError(
+            f"Invalid DP8_REPLAY_RS_STRIPS={spec!r}, expected 1 to 4 positive "
+            f"32-aligned widths totaling {hidden}"
+        )
+    if len(widths) == 1 or t_glob * min(widths) * out_elem_sz >= 4_500_000:
         return widths
     if hidden == 5120 and t_glob * 2048 * out_elem_sz >= 4_500_000:
         return (2048, 3072)
@@ -201,8 +211,6 @@ def get_t3_ce_comm(
     ep_comm,
     device: torch.device,
     max_chunk: int = 0,
-    *,
-    replay_rs2: bool = False,
 ):
     """Singleton Zero-SM 3-port 3D-Hypercube CE Pull AllGather communicator.
 
@@ -249,8 +257,6 @@ def get_t3_ce_comm(
         hybrid = dp8_getenv("DP8_RS2_MIXED", "0")
         if use_rs2 or use_h1_fp32 or hybrid in ("last", "all"):
             max_rs2 = max_half * max_strip_w * (4 if use_h1_fp32 else 2)
-        elif replay_rs2:
-            max_rs2 = 1024 * max_strip_w * 2
         else:
             max_rs2 = 0
         comm = HypercubeCECommunicator(
@@ -1725,18 +1731,15 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         tile: int,
         buf_comb: torch.Tensor,
         comb_offset: int,
-        shared_fn=None,
-        shared_tail: torch.Tensor | None = None,
-        deferred_cb=None,
+        exact_mode: int,
+        rs_widths: tuple[int, ...] | None,
         output_dtype: torch.dtype = torch.bfloat16,
-        ce_comm=None,
         raw_sizes: list[int] | None = None,
         rank: int = 0,
         shared_out_pre: torch.Tensor | None = None,
-        defer_h1_wait: bool = False,
         trim_gemm: bool = False,
         shared_ready: torch.cuda.Event | None = None,
-    ) -> tuple[list[torch.Tensor], torch.Tensor | None]:
+    ) -> list[torch.Tensor]:
         """Single-pass zero-extra-HBM Compact EP MoE for L20-39 bounded replay.
 
         Reuses L0-19's already-allocated ``p1_comb``, ``p1_rs``, ``s``, and
@@ -1757,7 +1760,6 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         )
 
         device = gathered_fp8.device
-        self._pending_xlayer_rs = None
         t_glob = gathered_fp8.shape[0]
         topk = topk_ids.shape[-1]
         numel = topk_ids.numel()
@@ -1783,18 +1785,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         layout_ws = dp8_fast_ops.get_scratch(
             device, "moe_layout_ws", (128 * self.local_num_experts,), torch.int32
         )
-        bcfg = getattr(self, "_dp8_replay_bcfg", None)
-        if bcfg is None:
-            exact_mode = int(dp8_getenv("DP8_REPLAY_EXACT_COLLECTIVE", "1"))
-            want_devrows = dp8_getenv("DP8_REPLAY_DEVROWS", "0") == "1"
-            w13_mode_env = dp8_getenv("DP8_REPLAY_W13_MODE", "")
-            w2_mode_env = dp8_getenv("DP8_REPLAY_W2_MODE", "")
-            want_xlayer_rs = dp8_getenv("DP8_REPLAY_XLAYER_RS", "0") == "1"
-            bcfg = (exact_mode, want_devrows, w13_mode_env, w2_mode_env, want_xlayer_rs)
-            self._dp8_replay_bcfg = bcfg
-        exact_mode, want_devrows, w13_mode_env, w2_mode_env, want_xlayer_rs = bcfg
-        exact_collective = exact_mode >= 1
-        use_devrows = (not exact_collective) or want_devrows
+        # Non-exact mode uses the device row count. Exact modes use the
+        # validity mask so their activation and reduction order stay stable.
+        use_devrows = exact_mode == 0
         _ids_c = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
         _emap_c = expert_map if expert_map.is_contiguous() else expert_map.contiguous()
         moe_ep_group_layout_fast(
@@ -1816,9 +1809,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         w13_n = 2 * self.intermediate
         fp8_w = max(padded_k, self.intermediate)
         out_elem_sz = 2 if output_dtype in (torch.bfloat16, torch.float16) else 4
-        auto_mode = self._decode_mode(rows, self.hidden, topk)
-        w13_mode = int(w13_mode_env) if w13_mode_env not in ("", "0") else auto_mode
-        w2_mode = int(w2_mode_env) if w2_mode_env not in ("", "0") else auto_mode
+        gemm_mode = self._decode_mode(rows, self.hidden, topk)
 
         buf_s = _CompactArena.get_storage(
             device, "s", rows * 4 + 4096, align=1024 * 1024
@@ -1857,9 +1848,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 topk,
                 decode_limit=_V41_DECODE["max_rows"],
                 exact_mode=exact_mode,
-                xlayer_rs=want_xlayer_rs,
-                w13_mode=w13_mode,
-                w2_mode=w2_mode,
+                gemm_mode=gemm_mode,
             )
         if gemm_rows < rows:
             q, scale = q[:gemm_rows], scale[:gemm_rows]
@@ -1870,7 +1859,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             "w13",
             layout,
             intermediate[:gemm_rows] if gemm_rows < rows else intermediate,
-            mode=w13_mode,
+            mode=gemm_mode,
         )
         del q, scale
 
@@ -1913,8 +1902,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         active_n_strips = None
         if exact_mode == 2:
             active_n_strips = strips
-        elif exact_mode == 3 and not (defer_h1_wait and want_xlayer_rs):
-            rs_widths = resolve_replay_rs_widths(t_glob, out_elem_sz, self.hidden)
+        elif exact_mode == 3:
+            assert rs_widths is not None
             if (
                 len(rs_widths) == len(strips)
                 and tuple(s[3] for s in strips) == rs_widths
@@ -1973,7 +1962,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     group_layout=layout,
                     output=g2_i[:gemm_rows] if gemm_rows < rows else g2_i,
                     backend="ixmm",
-                    mode=w2_mode,
+                    mode=gemm_mode,
                 )
                 ops.moe_gather_output_reduce_sum(
                     g2_i,
@@ -1996,16 +1985,13 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     )
                 ev_rs[i].record(comm_stream)
             del q2, s2
-            shared_out_tail = None
-            if shared_fn is not None and shared_tail is not None:
-                shared_out_tail = shared_fn(shared_tail)
-            if deferred_cb is not None:
-                deferred_cb()
             for i in range(len(active_n_strips)):
                 compute_stream.wait_event(ev_rs[i])
-            return rs_s, shared_out_tail
+            return rs_s
         if (
             exact_mode == 3
+            and rs_widths is not None
+            and len(rs_widths) >= 2
             and len(strips) in (2, 3)
             and t_glob * strips[0][3] * out_elem_sz >= 4_500_000
         ):
@@ -2041,7 +2027,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 group_layout=layout,
                 output=g2_0,
                 backend="ixmm",
-                mode=w2_mode,
+                mode=gemm_mode,
             )
             ops.moe_gather_output_reduce_sum(
                 g2_0,
@@ -2087,7 +2073,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     group_layout=layout,
                     output=g2_1,
                     backend="ixmm",
-                    mode=w2_mode,
+                    mode=gemm_mode,
                 )
                 ops.moe_gather_output_reduce_sum(
                     g2_1,
@@ -2113,7 +2099,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                         group_layout=layout,
                         output=g2_k,
                         backend="ixmm",
-                        mode=w2_mode,
+                        mode=gemm_mode,
                     )
                     ops.moe_gather_output_reduce_sum(
                         g2_k,
@@ -2130,68 +2116,6 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     shared_out_pre[:, w0 : w0 + w1]
                 )
 
-            min_local = min(raw_sizes) if raw_sizes else tile
-            t0 = int(dp8_getenv("DP8_REPLAY_XLAYER_T0", "0"))
-            if t0 <= 0:
-                t0 = 128 if tile >= 384 else 96
-            do_xlayer_rs = (
-                defer_h1_wait
-                and want_xlayer_rs
-                and min_local > t0
-                and tile - t0 >= 96
-                and 8 * t0 * w1 * out_elem_sz >= 4_500_000
-                and 8 * (tile - t0) * w1 * out_elem_sz >= 4_500_000
-            )
-            if do_xlayer_rs:
-                comb_1_3d = comb_1.view(8, tile, w1)
-                c1_h0, c_h1_off = _CompactArena.view_at(
-                    buf_comb, c_off, (8, t0, w1), output_dtype
-                )
-                c1_h0.copy_(comb_1_3d[:, :t0, :])
-                rs1_h0, r1_h1_off = _CompactArena.view_at(
-                    buf_rs, r_off, (t0, w1), output_dtype
-                )
-                rs1_h1, _ = _CompactArena.view_at(
-                    buf_rs, r1_h1_off, (tile - t0, w1), output_dtype
-                )
-                ev_c[1].record(compute_stream)
-                comm_stream.wait_event(ev_c[1])
-                with torch.cuda.stream(comm_stream):
-                    ixfd.reduce_scatter_tensor(
-                        rs1_h0, c1_h0.view(8 * t0, w1), group=ixfd_group, async_op=True
-                    )
-                ev_rs[0].record(comm_stream)
-
-                c1_h1, _ = _CompactArena.view_at(
-                    buf_comb, c_h1_off, (8, tile - t0, w1), output_dtype
-                )
-                c1_h1.copy_(comb_1_3d[:, t0:, :])
-                ev_c[2].record(compute_stream)
-                comm_stream.wait_event(ev_c[2])
-                with torch.cuda.stream(comm_stream):
-                    ixfd.reduce_scatter_tensor(
-                        rs1_h1,
-                        c1_h1.view(8 * (tile - t0), w1),
-                        group=ixfd_group,
-                        async_op=True,
-                    )
-                ev_rs[1].record(comm_stream)
-
-                shared_out_tail = None
-                if shared_fn is not None and shared_tail is not None:
-                    shared_out_tail = shared_fn(shared_tail)
-                if deferred_cb is not None:
-                    deferred_cb()
-
-                compute_stream.wait_event(ev_rs[0])
-                self._pending_xlayer_rs = (
-                    t0,
-                    [rs_0[:t0], rs1_h0],
-                    [rs_0[t0:], rs1_h1],
-                    (ev_rs[1],),
-                )
-                return [rs_0, rs_1], shared_out_tail
-
             ev_c[1].record(compute_stream)
             comm_stream.wait_event(ev_c[1])
             with torch.cuda.stream(comm_stream):
@@ -2200,21 +2124,15 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 )
             ev_rs[1].record(comm_stream)
 
-            shared_out_tail = None
-            if shared_fn is not None and shared_tail is not None:
-                shared_out_tail = shared_fn(shared_tail)
-            if deferred_cb is not None:
-                deferred_cb()
-
             compute_stream.wait_event(ev_rs[0])
             compute_stream.wait_event(ev_rs[1])
-            return [rs_0, rs_1], shared_out_tail
+            return [rs_0, rs_1]
         if exact_mode in (1, 3):
             comb_full, c_off = _CompactArena.view_at(
                 buf_comb, off_q2, (t_glob, self.hidden), output_dtype
             )
             use_full_w2_exact = (
-                (dp8_getenv("DP8_REPLAY_FULL_W2", "0") == "1" or exact_mode == 3)
+                exact_mode == 3
                 and weights.w2_weight is not None
                 and weights.w2_weight_scale is not None
             )
@@ -2222,7 +2140,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 g2_full, _ = _CompactArena.view_at(
                     buf_comb, c_off, (rows, self.hidden), output_dtype
                 )
-                self.gemm(weights, q2, s2, "w2", layout, g2_full, mode=w2_mode)
+                self.gemm(weights, q2, s2, "w2", layout, g2_full, mode=gemm_mode)
                 ops.moe_gather_output_reduce_sum(
                     g2_full,
                     topk_w_f32,
@@ -2245,7 +2163,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                         group_layout=layout,
                         output=g2_i,
                         backend="ixmm",
-                        mode=w2_mode,
+                        mode=gemm_mode,
                     )
                     ops.moe_gather_output_reduce_sum(
                         g2_i,
@@ -2270,137 +2188,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 )
             ev_rs[0].record(comm_stream)
 
-            shared_out_tail = None
-            if shared_fn is not None and shared_tail is not None:
-                shared_out_tail = shared_fn(shared_tail)
-            if deferred_cb is not None:
-                deferred_cb()
-
             compute_stream.wait_event(ev_rs[0])
-            return [rs_full], shared_out_tail
-        use_ce_rs2 = (
-            ce_comm is not None
-            and bool(getattr(ce_comm, "has_rs2", False))
-            and dp8_getenv("DP8_REPLAY_CE_RS2", "0") == "1"
-            and len(strips) == 3
-            and tile * max(s[3] for s in strips) * out_elem_sz <= ce_comm.rs2_shard_cap
-        )
-        if use_ce_rs2:
-            rs_s = []
-            r_off = 0
-            for _, _, _, width in strips:
-                rs, r_off = _CompactArena.view_at(
-                    buf_rs, r_off, (tile, width), output_dtype
-                )
-                rs_s.append(rs)
-
-            # Widest-first (2048 -> 1792 -> 1280) so S1[0] overlaps W2[1],
-            # and S2[0]+S1[1] overlap W2[2] with 0 SM contention!
-            order_rs2 = list(range(len(strips)))
-            h_s1 = [None] * len(strips)
-            h_s2 = [None] * len(strips)
-            for k, i in enumerate(order_rs2):
-                w_s, s_s, _, width = strips[i]
-                ce_comm.wait_rs2_slot_free(k, stream=compute_stream)
-                v = ce_comm.rs2_input_view(k, (tile, width), output_dtype)
-                g2_i, _ = _CompactArena.view_at(
-                    buf_comb, off_q2, (rows, width), output_dtype
-                )
-                _w2_strip_gemm(
-                    a=q2,
-                    scale_a=s2,
-                    weight=w_s,
-                    scale_weight=s_s,
-                    group_layout=layout,
-                    output=g2_i,
-                    backend="ixmm",
-                    mode=w2_mode,
-                )
-                ops.moe_gather_output_reduce_sum(
-                    g2_i,
-                    topk_w_f32,
-                    inverse,
-                    output=v,
-                    extra_residual=None,
-                    scaling_factor=self.output_scale,
-                )
-                if k > 0:
-                    prev_i = order_rs2[k - 1]
-                    h_s2[prev_i] = ce_comm.run_rs2_mid_and_launch_stage2(
-                        h_s1[prev_i], stream=compute_stream
-                    )
-                h_s1[i] = ce_comm.launch_rs2_stage1(
-                    v, slot_idx=k, stream=compute_stream, input_is_staged=True
-                )
-
-            del q2, s2
-            i0, i1, i2 = order_rs2[0], order_rs2[1], order_rs2[2]
-            ce_comm.finish_rs2_stage2(h_s2[i0], rs_s[i0], stream=compute_stream)
-
-            shared_out_tail = None
-            if shared_fn is not None and shared_tail is not None:
-                shared_out_tail = shared_fn(shared_tail)
-            if deferred_cb is not None:
-                deferred_cb()
-
-            h_s2[i2] = ce_comm.run_rs2_mid_and_launch_stage2(
-                h_s1[i2], stream=compute_stream
-            )
-            ce_comm.finish_rs2_stage2(h_s2[i1], rs_s[i1], stream=compute_stream)
-            ce_comm.finish_rs2_stage2(h_s2[i2], rs_s[i2], stream=compute_stream)
-            return rs_s, shared_out_tail
-
-        use_full_w2 = (
-            dp8_getenv("DP8_REPLAY_FULL_W2", "0") == "1"
-            and weights.w2_weight is not None
-            and weights.w2_weight_scale is not None
-        )
-        if use_full_w2:
-            comb_full, c_off = _CompactArena.view_at(
-                buf_comb, off_q2, (t_glob, self.hidden), output_dtype
-            )
-            rs_full, _ = _CompactArena.view_at(
-                buf_rs, 0, (tile, self.hidden), output_dtype
-            )
-            g2_full, _ = _CompactArena.view_at(
-                buf_comb, c_off, (rows, self.hidden), output_dtype
-            )
-            ops.group_gemm_fp4(
-                a=q2,
-                scale_a=s2,
-                weight=weights.w2_weight,
-                scale_weight=weights.w2_weight_scale,
-                group_layout=layout,
-                output=g2_full,
-                backend="ixmm",
-                mode=w2_mode,
-            )
-            ops.moe_gather_output_reduce_sum(
-                g2_full,
-                topk_w_f32,
-                inverse,
-                output=comb_full,
-                extra_residual=None,
-                scaling_factor=self.output_scale,
-            )
-            ev_c[0].record(compute_stream)
-            comm_stream.wait_event(ev_c[0])
-            with torch.cuda.stream(comm_stream):
-                ixfd.reduce_scatter_tensor(
-                    rs_full, comb_full, group=ixfd_group, async_op=True
-                )
-            ev_rs[0].record(comm_stream)
-            del q2, s2, g2_full
-
-            shared_out_tail = None
-            if shared_fn is not None and shared_tail is not None:
-                shared_out_tail = shared_fn(shared_tail)
-            if deferred_cb is not None:
-                deferred_cb()
-
-            compute_stream.wait_event(ev_rs[0])
-            return [rs_full], shared_out_tail
-
+            return [rs_full]
+        # Mode 0 reduces in increasing strip-width order.
         comb_s = []
         rs_s = []
         c_off = off_q2
@@ -2429,7 +2219,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 group_layout=layout,
                 output=g2_i,
                 backend="ixmm",
-                mode=w2_mode,
+                mode=gemm_mode,
             )
             ops.moe_gather_output_reduce_sum(
                 g2_i,
@@ -2449,16 +2239,10 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
 
         del q2, s2
 
-        shared_out_tail = None
-        if shared_fn is not None and shared_tail is not None:
-            shared_out_tail = shared_fn(shared_tail)
-        if deferred_cb is not None:
-            deferred_cb()
-
         for i in range(len(strips)):
             compute_stream.wait_event(ev_rs[i])
 
-        return rs_s, shared_out_tail
+        return rs_s
 
     def run_standard(
         self,

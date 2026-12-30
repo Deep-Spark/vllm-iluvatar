@@ -29,10 +29,9 @@ def _skip_empty_for_budget(scheduler):
 
     if dp8_getenv("DP8_REPLAY_SKIP_EMPTY_TAIL") != "1":
         return False
-    limit = int(dp8_getenv("DP8_REPLAY_SKIP_EMPTY_TAIL_MAX_BUDGET", "0"))
-    if limit < 0:
-        raise ValueError("DP8_REPLAY_SKIP_EMPTY_TAIL_MAX_BUDGET must be nonnegative")
-    if limit and scheduler.max_num_batched_tokens > limit:
+    # Larger budgets do not benefit from the extra cross-rank skip vote.
+    limit = 2048
+    if scheduler.max_num_batched_tokens > limit:
         logger.info(
             "DP8_REPLAY_SKIP_EMPTY_TAIL_BUDGET_BYPASS budget=%d limit=%d",
             scheduler.max_num_batched_tokens,
@@ -275,16 +274,11 @@ class PrefillReplay:
         skip_empty_tail=False,
         producer_replay=False,
     ):
-        self.prune_full_meta = self.reuse_pre_attn = False
+        self.producer_replay = producer_replay
         self._replay_cpu_scope = None
         if producer_replay:
-            from .perf.ivcore30.dp8_options import dp8_getenv
             from .perf.ivcore30.runtime.attn_step_cache import replay_start_cpu_scope
 
-            self.prune_full_meta = dp8_getenv("DP8_REPLAY_PRUNE_FULL_META", "1") == "1"
-            self.reuse_pre_attn = (
-                dp8_getenv("DP8_REPLAY_L20_REUSE_PRE_ATTN", "1") == "1"
-            )
             self._replay_cpu_scope = replay_start_cpu_scope
         self.cut = cut
         self.tail_horizon = tail_horizon

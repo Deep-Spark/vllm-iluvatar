@@ -444,45 +444,30 @@ def test_sync_gc_telemetry_creates_missing_parents_and_handles_oserror(
 
 
 @pytest.mark.parametrize("master", [None, "0"])
-def test_default_on_attention_options_stay_off_without_master(monkeypatch, master):
+def test_empty_tail_vote_requires_master_switch(monkeypatch, master):
     from vllm_iluvatar.ilu_util import arch
-    from vllm_iluvatar.models.deepseek_v41 import attention
+    from vllm_iluvatar.models.deepseek_v41.prefill_replay import _skip_empty_for_budget
 
     monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
-    monkeypatch.setattr(attention, "is_ivcore30", lambda: True)
-    monkeypatch.setattr(attention.ilu_envs, "VLLM_ILU_DSV41_PERF", False)
     if master is None:
         monkeypatch.delenv("VLLM_ILU_DSV41_PERF", raising=False)
     else:
         monkeypatch.setenv("VLLM_ILU_DSV41_PERF", master)
-    monkeypatch.delenv("DP8_REPLAY_L20_KV_ONLY_PROJ", raising=False)
-    monkeypatch.delenv("DP8_UNIFY_MIXED_MLA", raising=False)
-    monkeypatch.delenv("DP8_REPLAY_MERGE_O_PROJ", raising=False)
-    monkeypatch.delenv("DP8_REPLAY_XLAYER_SPLIT_ATTN", raising=False)
-
-    assert attention._dp8_option_enabled("DP8_REPLAY_L20_KV_ONLY_PROJ", "1") is False
-    assert attention._dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1") is False
-    assert attention._dp8_option_enabled("DP8_REPLAY_MERGE_O_PROJ", "1") is False
-    assert attention._dp8_option_enabled("DP8_REPLAY_XLAYER_SPLIT_ATTN", "1") is False
-
-    attn = attention.IluDeepseekV41Attention.__new__(attention.IluDeepseekV41Attention)
-    assert attn._project_kv_only_and_norm(None) is None
+    monkeypatch.setenv("DP8_REPLAY_SKIP_EMPTY_TAIL", "1")
+    assert not _skip_empty_for_budget(SimpleNamespace(max_num_batched_tokens=2048))
 
 
-def test_default_on_attention_options_follow_master_switch(monkeypatch):
-    from vllm_iluvatar.models.deepseek_v41 import attention
+@pytest.mark.parametrize("budget", [2048, 4096, 8192, 16384])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_empty_tail_vote_budget(monkeypatch, budget, enabled):
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.models.deepseek_v41.prefill_replay import _skip_empty_for_budget
 
-    monkeypatch.setattr(attention, "is_ivcore30", lambda: True)
-    monkeypatch.setattr(attention.ilu_envs, "VLLM_ILU_DSV41_PERF", True)
-    monkeypatch.delenv("DP8_REPLAY_L20_KV_ONLY_PROJ", raising=False)
-    monkeypatch.delenv("DP8_UNIFY_MIXED_MLA", raising=False)
-    assert attention._dp8_option_enabled("DP8_REPLAY_L20_KV_ONLY_PROJ", "1") is True
-    assert attention._dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1") is True
-
-    monkeypatch.setenv("DP8_REPLAY_L20_KV_ONLY_PROJ", "0")
-    monkeypatch.setenv("DP8_UNIFY_MIXED_MLA", "0")
-    assert attention._dp8_option_enabled("DP8_REPLAY_L20_KV_ONLY_PROJ", "1") is False
-    assert attention._dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1") is False
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("DP8_REPLAY_SKIP_EMPTY_TAIL", "1" if enabled else "0")
+    scheduler = SimpleNamespace(max_num_batched_tokens=budget)
+    assert _skip_empty_for_budget(scheduler) is (enabled and budget == 2048)
 
 
 def test_indexer_keeps_one_fused_topk_helper():

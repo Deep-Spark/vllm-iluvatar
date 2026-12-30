@@ -74,8 +74,13 @@ GLM-5.3 与 GLM-5.2 共用 GLM DSA 实现。ivcore30 上的 MTP 将残差相加�
 | --- | --- | --- |
 | `VLLM_ILU_V41_DECODER_REPLAY` | `0` | 允许 TG300 上 TP1/PP1、DP8/EP8 的 OffloadingConnector 单向 producer 在 L20 到 L39 做有界 replay。需要 V2 Runner、`--swa-bounded-replay` 和 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=1`。不改变独立推理、Push-PD 或 consumer 的执行方式。 |
 | `VLLM_ILU_V41_DECODER_REPLAY_KEEP` | 未设置 | 开启 producer replay 后可指定每个请求保留的尾部 token 数。未设置时使用模型滑窗，归档配置为 `140`。小于滑窗会退出该 replay 路径，非整数会报错。 |
-| `DP8_2K_REPLAY_TRIM_GEMM` | `0` | TG300 2K 多尺寸 CE、compact replay、exact collective 3 下，设为 `1` 后用补齐前的全局路由数限制 W13 和分条 W2 的 GEMM 视图，保留通信和归约形状。等长、跨层 RS、有效路由数不超过 768 或强制指定非零 GEMM 模式时不裁剪。 |
-| `DP8_16K_REPLAY_SHARED_AUX` | `0` | TG300 16K 多尺寸 CE、compact replay、exact collective 3 且 `DP8_REPLAY_SHARED_PCT=100` 时，设为 `1` 将完整共享专家放到辅助流，与路由专家计算重叠。图捕获、共享专家拆分和其他预算沿用原路径。 |
+| `DP8_REPLAY_SKIP_EMPTY_TAIL` | `0` | 预算不超过 2048 时，允许所有 rank 一致确认没有有效尾窗后跳过后 20 层。 |
+| `DP8_REPLAY_CAND_TOPK` | `0` | 满足索引缓存、布局和算子条件时启用紧凑候选 Top-K。 |
+| `DP8_REPLAY_COMPACT_MOE` | `0` | 对后 20 层的尾窗使用紧凑 MoE 和复用的临时缓冲区。 |
+| `DP8_REPLAY_EXACT_COLLECTIVE` | `1` | compact MoE 的归约模式。0 在本地归约后加入共享专家，1 在单次归约前加入，2 按预置分条归约，3 根据消息大小选分条。2 和 3 也在归约前加入共享专家。 |
+| `DP8_REPLAY_RS_STRIPS` | `legacy` | 模式 3 的 W2 和 ReduceScatter 分条策略。可选 `legacy`、`auto` 或逗号分隔的 1 到 4 个正整数，每项为 32 的倍数且合计 5120。多条消息过小时回退到安全分条或单次归约。 |
+| `DP8_2K_REPLAY_TRIM_GEMM` | `0` | 2K 多尺寸 CE、compact MoE、模式 3 下，使用补齐前的全局路由数限制 W13 和分条 W2 的 GEMM 视图，保留通信和归约形状。等长、有效路由数不超过 768 或命中非零 GEMM 模式时不裁剪。 |
+| `DP8_16K_REPLAY_SHARED_AUX` | `0` | 16K 多尺寸 CE、compact MoE、模式 3 下，在辅助流上执行完整共享专家，与路由专家计算重叠。图捕获和其他预算沿用原路径。 |
 | `VLLM_ILU_V41_PREFILL_FP8_O_PROJ` | `0` | 在 Push-PD 的 P 端与 `VLLM_ILU_PREFILL_MHC_FUSE_300=1` 配合使用。纯 Prefill 超过 128 个 token、8 组且 WO-B 为逐通道 FP8 时可用 Tensor 接口。混合批次、需跨卡归约或缺少接口时保留原投影。 |
 | `VLLM_ILU_W4A8_PREFILL_W2_V2` | `0` | 仅 P 端 IxMM W4A8 的 NN 布局，W2 展开后至少 4096 行、输入 INT8 且输出 BF16。在线量化使用 NN 方法分配输出，计算后端复用已有输出缓冲区。旧版 IxMM 缺少 V2 符号时使用原 GEMM。 |
 | `DSV41_SERIAL_ENGRAM` | `0` | 启用 DP 共享内存且所有 rank 都同意时，按 rank 串行加载 Engram 的权重和缩放表。需串行注册的部署请显式设为 `1`。任一 rank 加载失败时整组终止。 |
@@ -139,8 +144,12 @@ llm-modelzoo PR #409
 
 `PREFILL_MODE` 只供脚本使用。手动配置时，关闭 `VLLM_ILU_V41_DECODER_REPLAY` 不会改变 producer 深度。
 要回到 KV-only，需同时设置 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=0` 和 `VLLM_ILU_PD_PREFILL_KV_ONLY=1`。
-内部调优开关沿用 `DP8_*` 命名，布尔值用 `0` 或 `1`。指定 W13 模式使用 `DP8_REPLAY_W13_MODE`，
-替代已移除的 `DP8_REPLAY_GEMM_MODE` 别名。
+
+后 20 层 replay 仅保留上表中的 7 个内部 `DP8_*` 参数。ModelZoo 的 replay 模式启用空尾判断、
+候选 Top-K 和 compact MoE，归约使用模式 3 和 `legacy` 分条。所有 rank 必须使用相同配置。
+元数据裁剪、L20 复用和 KV 投影、输出投影合并及混合 MLA 由 producer replay 和各自的算子条件控制。
+通信流优先级固定为 `-1`，共享专家始终完整计算，W13 和 W2 自动选择 GEMM 模式。
+旧版针对这些路径的开关及跨层、CE 通信实验选项已移除。升级时请同步更新启动脚本。
 
 历史 KV-only 脚本 `11275f505fff` 记录的配套版本是插件 `510a513bbba08c669be0f8d101bad8a4fa69a9c8` 和
 `ds4.1f-iluvatar` `e367a9c92ff24684e9614e943e052211116bc605`。

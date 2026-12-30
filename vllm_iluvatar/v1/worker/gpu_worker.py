@@ -816,16 +816,6 @@ class IluWorker(Worker):
                     if hasattr(self, "available_kv_cache_memory_bytes"):
                         self.available_kv_cache_memory_bytes = available
             self._indexer_kv_available_memory = available
-            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import (
-                dp8_getenv,
-            )
-
-            if dp8_getenv("DP8_REPLAY_KV_AUDIT") == "1":
-                logger.info(
-                    "CQ23_REPLAY_KV_BYTES rank=%d bytes=%d",
-                    self.vllm_config.parallel_config.data_parallel_rank,
-                    available,
-                )
             return available
         finally:
             self.model_runner.__class__ = orig_cls

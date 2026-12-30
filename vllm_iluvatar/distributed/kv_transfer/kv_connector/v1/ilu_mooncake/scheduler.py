@@ -362,15 +362,21 @@ class IluMooncakeStoreScheduler:
             if tracker and tracker.failed_logical_load and same_request:
                 self.client.discard(request.request_id)
                 return 0, False
-        if max_num_new_tokens is not None and max_num_new_tokens <= 0:
+        align = self._hit_alignment
+        keyed_tokens = len(request.block_hashes) * self._hash_block_size
+        prompt_cap = (request.num_tokens - 1) // align * align
+        new_cap = (
+            (num_computed_tokens + max_num_new_tokens) // align * align
+            if max_num_new_tokens is not None
+            else None
+        )
+        max_usable_tokens = min(prompt_cap, keyed_tokens // align * align)
+        if new_cap is not None:
+            max_usable_tokens = min(max_usable_tokens, new_cap)
+        if max_usable_tokens <= max(0, num_computed_tokens):
             self.client.discard(request.request_id)
             return 0, False
 
-        align = self._hit_alignment
-        keyed_tokens = len(request.block_hashes) * self._hash_block_size
-        if keyed_tokens <= num_computed_tokens:
-            self.client.discard(request.request_id)
-            return 0, False
         max_total_tokens = min(
             request.num_tokens,
             keyed_tokens + self._hash_block_size - 1,
@@ -379,35 +385,31 @@ class IluMooncakeStoreScheduler:
             max_total_tokens = min(
                 max_total_tokens, num_computed_tokens + max_num_new_tokens + 1
             )
-        if max_total_tokens < align:
-            self.client.discard(request.request_id)
-            return 0, False
 
+        start_tokens = num_computed_tokens // self._block_size * self._block_size
+        lookup_kwargs = {"start_tokens": start_tokens} if start_tokens > 0 else {}
         lookup_result = self.client.lookup(
             request.request_id,
             max_total_tokens,
             request.block_hashes,
             non_block=self.lookup_async,
+            **lookup_kwargs,
         )
         if lookup_result is None:
             return None, False
 
         num_external_hit_tokens = lookup_result.hit_length
         if num_external_hit_tokens >= request.num_tokens:
-            num_external_hit_tokens = (request.num_tokens - 1) // align * align
-        if max_num_new_tokens is not None:
-            capped = (num_computed_tokens + max_num_new_tokens) // align * align
-            num_external_hit_tokens = min(num_external_hit_tokens, capped)
+            num_external_hit_tokens = prompt_cap
+        if new_cap is not None:
+            num_external_hit_tokens = min(num_external_hit_tokens, new_cap)
 
         ext_junction = int(getattr(lookup_result, "shared_prefix_boundary", 0) or 0)
         if ext_junction >= request.num_tokens:
-            ext_junction = (request.num_tokens - 1) // align * align
-        if max_num_new_tokens is not None:
-            capped_junction = (
-                (num_computed_tokens + max_num_new_tokens) // align * align
-            )
-            ext_junction = min(ext_junction, capped_junction)
-        if ext_junction > num_external_hit_tokens:
+            ext_junction = prompt_cap
+        if new_cap is not None:
+            ext_junction = min(ext_junction, new_cap)
+        if ext_junction > max(num_external_hit_tokens, num_computed_tokens):
             local_junction = int(getattr(request, "shared_prefix_boundary", 0) or 0)
             merged_junction = max(local_junction, ext_junction)
             self._shared_prefix_boundaries[request.request_id] = merged_junction

@@ -88,8 +88,18 @@ class LookupKeyServer:
                         num_tokens = int.from_bytes(frames[1], byteorder="big")
                         hash_len = int.from_bytes(frames[2], byteorder="big")
                         blob = frames[3].buffer
+                        start_tokens = (
+                            int.from_bytes(frames[4], byteorder="big")
+                            if len(frames) >= 5
+                            else 0
+                        )
                         block_hashes = BlobBlockHashes(blob, hash_len)
-                        result = self.store_worker.lookup(num_tokens, block_hashes)
+                        lookup_kwargs = (
+                            {"start_tokens": start_tokens} if start_tokens > 0 else {}
+                        )
+                        result = self.store_worker.lookup(
+                            num_tokens, block_hashes, **lookup_kwargs
+                        )
                         response = encode_lookup_response(result)
                     elif msg_type == RESET_MSG:
                         ok = self.store_worker.reset_store()
@@ -148,7 +158,9 @@ class LookupKeyClient:
             max_workers=1,
             thread_name_prefix="MooncakeLookupClient",
         )
-        self.futures: dict[str, Future[MooncakeLookupResult]] = {}
+        self.futures: dict[
+            str, tuple[tuple[int, int, int, bytes], Future[MooncakeLookupResult]]
+        ] = {}
 
     def _create_socket(self) -> zmq.Socket:
         sock = make_zmq_socket(
@@ -191,16 +203,20 @@ class LookupKeyClient:
         self,
         num_tokens: int,
         block_hashes: list[BlockHash],
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult:
         if self._closed:
             return MooncakeLookupResult(0)
         hash_len = len(block_hashes[0]) if block_hashes else 0
-        frames = (
+        start_tokens = max(0, int(start_tokens))
+        frames: tuple[bytes, ...] = (
             LOOKUP_MSG,
             num_tokens.to_bytes(4, byteorder="big"),
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),
         )
+        if start_tokens > 0:
+            frames += (start_tokens.to_bytes(4, byteorder="big"),)
         try:
             self.socket.send_multipart(frames, copy=False)
             resp = self._recv_with_cancel()
@@ -217,17 +233,30 @@ class LookupKeyClient:
         num_tokens: int,
         block_hashes: list[BlockHash],
         non_block: bool = False,
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult | None:
         if self._closed:
             return MooncakeLookupResult(0)
-        future = self.futures.get(req_id)
+        start_tokens = max(0, int(start_tokens))
+        last_hash = bytes(block_hashes[-1]) if block_hashes else b""
+        lookup_key = (start_tokens, num_tokens, len(block_hashes), last_hash)
+        entry = self.futures.get(req_id)
+        future: Future[MooncakeLookupResult] | None = None
+        if entry is not None:
+            cached_key, cached_future = entry
+            if cached_key == lookup_key:
+                future = cached_future
+            else:
+                cached_future.cancel()
+                self.futures.pop(req_id, None)
         if future is None:
             future = self.executor.submit(
                 self._lookup_blocking,
                 num_tokens,
                 list(block_hashes),
+                start_tokens,
             )
-            self.futures[req_id] = future
+            self.futures[req_id] = (lookup_key, future)
         if non_block and not future.done():
             return None
         try:
@@ -239,9 +268,9 @@ class LookupKeyClient:
             self.futures.pop(req_id, None)
 
     def discard(self, req_id: str) -> None:
-        future = self.futures.pop(req_id, None)
-        if future is not None:
-            future.cancel()
+        entry = self.futures.pop(req_id, None)
+        if entry is not None:
+            entry[1].cancel()
 
     def _reset_blocking(self) -> bool:
         if self._closed:
@@ -265,7 +294,7 @@ class LookupKeyClient:
         if self._closed:
             return
         self._closed = True
-        for fut in self.futures.values():
+        for _, fut in self.futures.values():
             fut.cancel()
         self.futures.clear()
 

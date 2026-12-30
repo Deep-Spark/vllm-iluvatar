@@ -1241,18 +1241,31 @@ class IluMooncakeStoreWorker:
         )
 
     def lookup(
-        self, num_tokens: int, block_hashes: Sequence[BlockHash]
+        self,
+        num_tokens: int,
+        block_hashes: Sequence[BlockHash],
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult:
         if self._capacity_only or self._decode_writer or self.store is None:
             return MooncakeLookupResult(0)
 
         keyed_tokens = len(block_hashes) * self.hash_block_size
-        token_len = self.coord.align_lookup_length(min(num_tokens, keyed_tokens))
-        if not block_hashes or token_len <= 0:
+        usable = self.coord.align_lookup_length(num_tokens - 1)
+        max_probe_tokens = min(num_tokens, keyed_tokens)
+        if not self.coord.eagle_group_ids and not self.coord.enable_partial_hash_hits:
+            max_probe_tokens = min(max_probe_tokens, num_tokens - 1)
+        token_len = self.coord.align_lookup_length(max_probe_tokens)
+        if not block_hashes or token_len <= 0 or usable <= 0:
+            return MooncakeLookupResult(0)
+
+        width = self.coord.lcm_block_size
+        start = min(token_len, max(0, int(start_tokens) // width * width))
+        if start >= min(token_len, usable):
             return MooncakeLookupResult(0)
 
         candidate_keys: list[str] = []
         candidate_meta: list[tuple[int, bytes, int]] = []
+        local_exists: set[tuple[int, bytes]] = set()
         fine_grained = self.coord.enable_partial_hash_hits
         lookup_masks = None if fine_grained else self.coord.lookup_mask(token_len)
 
@@ -1268,7 +1281,9 @@ class IluMooncakeStoreWorker:
                 for g in self.coord.attention_groups
             )
         ):
-            result = self._lookup_logical_pages(num_tokens, token_len, block_hashes)
+            result = self._lookup_logical_pages(
+                token_len, block_hashes, start_tokens=start
+            )
             if result is not None:
                 return result
 
@@ -1283,6 +1298,7 @@ class IluMooncakeStoreWorker:
                 max_units = min(len(block_hashes), token_len // self.hash_block_size)
                 unit_ids: range | list[int] = range(max_units)
                 group_hashes: Sequence[BlockHash] = block_hashes
+                unit_stride = self.hash_block_size
             else:
                 assert lookup_masks is not None
                 lookup_mask = lookup_masks[g_idx]
@@ -1300,8 +1316,15 @@ class IluMooncakeStoreWorker:
                     for cid in range(mask_limit)
                     if lookup_mask is None or lookup_mask[cid]
                 ]
+                unit_stride = spec_block_size
             for cid in unit_ids:
                 h = group_hashes[cid]
+                if start > 0 and (cid + 1) * unit_stride <= start:
+                    # Prefix [0, start) is already resident in local GPU HBM and
+                    # is never fetched by KVCacheStoreRecvingThread (mask_num).
+                    # Relies on parent-chained prefix block hashes being unique.
+                    local_exists.add((g_idx, bytes(h)))
+                    continue
                 hash_hex = h.hex()
                 for prefix in key_prefixes:
                     candidate_keys.append(build_pool_key_string(prefix, hash_hex))
@@ -1325,7 +1348,7 @@ class IluMooncakeStoreWorker:
             res = [by_key[key] for key in candidate_keys]
         present = [status == 1 for status in res]
 
-        exists_set: set[tuple[int, bytes]] = set()
+        exists_set: set[tuple[int, bytes]] = local_exists
         pos = 0
         for g_idx, hash_bytes, count in candidate_meta:
             if all(present[pos : pos + count]):
@@ -1341,9 +1364,6 @@ class IluMooncakeStoreWorker:
             )
         )
         if hit_length >= num_tokens:
-            usable = self.coord.align_lookup_length(num_tokens - 1)
-            if usable <= 0:
-                return MooncakeLookupResult(0)
             _, hit_length, shared_prefix_boundary = (
                 self.coord.find_longest_cache_hit_with_junction(
                     block_hashes,
@@ -1351,9 +1371,11 @@ class IluMooncakeStoreWorker:
                     cached_block_pool,
                 )
             )
+        if start > 0 and hit_length <= start:
+            hit_length = 0
         if shared_prefix_boundary >= num_tokens:
-            shared_prefix_boundary = self.coord.align_lookup_length(num_tokens - 1)
-        if shared_prefix_boundary <= hit_length:
+            shared_prefix_boundary = usable
+        if shared_prefix_boundary <= max(hit_length, start):
             shared_prefix_boundary = 0
         return MooncakeLookupResult(
             hit_length,
@@ -1362,7 +1384,11 @@ class IluMooncakeStoreWorker:
         )
 
     def _lookup_logical_pages(
-        self, num_tokens: int, token_len: int, block_hashes: Sequence[BlockHash]
+        self,
+        token_len: int,
+        block_hashes: Sequence[BlockHash],
+        *,
+        start_tokens: int = 0,
     ) -> MooncakeLookupResult | None:
         """Probe full MLA pages once per source, keeping every PP destination."""
         width = self.coord.lcm_block_size
@@ -1388,14 +1414,11 @@ class IluMooncakeStoreWorker:
                 for prefix in prefixes:
                     pages[i].setdefault(prefix, None)
 
-        hashes = [
-            block_hashes[i].hex() for i in range(token_len // self.hash_block_size)
-        ]
+        start_hash_idx = start_tokens // self.hash_block_size
+        end_hash_idx = token_len // self.hash_block_size
+        hashes = [block_hashes[i].hex() for i in range(start_hash_idx, end_hash_idx)]
         if len(set(hashes)) != len(hashes):
             return None
-        limit = self.coord.align_lookup_length(num_tokens - 1)
-        if limit <= 0:
-            return MooncakeLookupResult(0)
         entries = [
             (hashes[i], prefix)
             for i in range(len(hashes))
@@ -1413,10 +1436,12 @@ class IluMooncakeStoreWorker:
         # No partial hits, masked groups or Eagle drop. Every page in each
         # consecutive block must exist, including all indexers and scales.
         missing = next((i for i, status in enumerate(res) if status != 1), len(res))
-        hit = min(missing // keys_per_block * width, limit)
+        matched_suffix = missing // keys_per_block * width
+        hit = (start_tokens + matched_suffix) if matched_suffix > 0 else 0
         logger.debug(
-            "Mooncake logical prefix blocks=%d hit=%d",
-            token_len // width,
+            "Mooncake logical prefix start=%d blocks=%d hit=%d",
+            start_tokens,
+            (token_len - start_tokens) // width,
             hit,
         )
         return MooncakeLookupResult(hit)

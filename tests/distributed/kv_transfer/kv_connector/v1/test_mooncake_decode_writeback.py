@@ -2897,3 +2897,121 @@ def test_decode_writer_reset_cache_and_pause_lifecycle(monkeypatch):
 
     sched_non_writer.client = NS(reset=lambda: True)
     assert sched_non_writer.reset_store() is True
+
+
+def test_logical_lookup_skips_local_prefix_and_exact_boundary(monkeypatch):
+    """Logical lookup trims unreachable exact-multiple tail blocks and skips
+    already GPU-cached prefixes [0, start_tokens) even when Block 0 is evicted."""
+    store = _Store()
+    d = _stage(monkeypatch, store, fill=True)
+    hashes = _hashes()
+    _put(d, layout.ReqMeta("seed", 4096, d.ids, hashes, can_save=True, store_job_id=0))
+    assert len(store.values) == 60  # 4 blocks x 15 keys
+
+    reader = _stage(monkeypatch, store, 0)
+    worker = reader.worker
+    probed: list[list[str]] = []
+
+    def _probe(keys, lease):
+        assert lease == "none"
+        probed.append(list(keys))
+        return store.batch_is_exist(keys)
+
+    monkeypatch.setattr(store, "batch_probe_key", _probe, raising=False)
+
+    # Exact alignment multiple 4096 only probes 3 usable blocks (45 keys, not 60).
+    assert worker.lookup(4096, hashes).hit_length == 3072
+    assert len(probed[-1]) == 45
+    assert worker.lookup(4097, hashes).hit_length == 4096
+    assert len(probed[-1]) == 60
+    # Combined exact-multiple boundary + local prefix skip: only block 2 (15 keys).
+    assert worker.lookup(4096, hashes, start_tokens=2048).hit_length == 3072
+    assert len(probed[-1]) == 15
+    probed.clear()
+    assert worker.lookup(WIDTH, hashes).hit_length == 0
+    assert probed == []
+
+    # With local GPU hit 2048, only suffix blocks [2048, 4096) (30 keys) are probed.
+    assert worker.lookup(4582, hashes, start_tokens=2048).hit_length == 4096
+    assert len(probed[-1]) == 30
+    # Non-aligned start_tokens floors to WIDTH (2048).
+    assert worker.lookup(4582, hashes, start_tokens=2560).hit_length == 4096
+    assert len(probed[-1]) == 30
+    # When local GPU hit already covers all usable blocks, zero Mooncake probes occur.
+    probed.clear()
+    assert worker.lookup(2500, hashes, start_tokens=2048).hit_length == 0
+    assert probed == []
+
+    # Evict blocks 0..1 (hashes[0..7]) from Mooncake while keeping blocks 2..3 alive.
+    prefix_hexes = {h.hex() for h in hashes[:8]}
+    for k in [k for k in store.values if k.rsplit("@", 1)[-1] in prefix_hexes]:
+        del store.values[k]
+    assert len(store.values) == 30
+
+    # Probing from Block 0 misses because Block 0 was evicted.
+    assert worker.lookup(4582, hashes, start_tokens=0).hit_length == 0
+    # Probing from start_tokens=2048 skips evicted blocks 0..1 and hits blocks 2..3!
+    probed.clear()
+    assert worker.lookup(4582, hashes, start_tokens=2048).hit_length == 4096
+    assert len(probed) == 1 and len(probed[0]) == 30
+    assert set(probed[0]) == set(store.values)
+
+    # If block 2 (hashes[8..11]) is also missing, return 0 (never falsely return start).
+    block2_hexes = {h.hex() for h in hashes[8:12]}
+    for k in [k for k in store.values if k.rsplit("@", 1)[-1] in block2_hexes]:
+        del store.values[k]
+    assert worker.lookup(4582, hashes, start_tokens=2048).hit_length == 0
+
+
+def test_scheduler_lookup_short_circuits_unaligned_keyed_tokens(monkeypatch):
+    """When hash_block_size < align (e.g. 256 < 1024) and num_computed < keyed_tokens
+    < num_computed + align, Scheduler short-circuits without sending a ZMQ RPC."""
+    p = _stage(monkeypatch, _Store(), 0)
+    monkeypatch.setattr(
+        scheduler, "resolve_kv_cache_block_sizes", lambda *_: (WIDTH, HBS)
+    )
+    calls = []
+    discarded = []
+    client = NS(
+        lookup=lambda *a, **kw: (
+            calls.append((a, kw)) or NS(hit_length=3072, tail_key_boundaries=())
+        ),
+        discard=discarded.append,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(scheduler, "LookupKeyClient", lambda _: client)
+    cfg = _config(enable_lookup=True, load_async=False)
+    cfg.kv_transfer_config.kv_role = "kv_both"
+    cfg.parallel_config.pipeline_parallel_size = cfg.parallel_config.world_size = 8
+    sched = scheduler.IluMooncakeStoreScheduler(
+        cfg,
+        NS(
+            kv_cache_groups=p.groups,
+            prefix_cacheable_group_ids=tuple(range(len(p.groups))),
+            prefix_cacheable_groups=p.groups,
+        ),
+    )
+
+    hashes = _hashes()
+    # 9 hashes * 256 = 2304 keyed tokens: 2048 < 2304 < 3072, so keyed_tokens
+    # aligned down to 1024 is 2048 <= num_computed_tokens (2048) -> 0 RPCs.
+    req_short = NS(
+        request_id="unaligned-keyed",
+        num_tokens=3200,
+        prompt_token_ids=[1] * 3200,
+        block_hashes=hashes[:9],
+    )
+    assert sched.get_num_new_matched_tokens(req_short, 2048) == (0, False)
+    assert calls == []
+    assert discarded == ["unaligned-keyed"]
+
+    # 12 hashes * 256 = 3072 keyed tokens: 3072 > 2048 -> issues RPC with start=2048.
+    req_ok = NS(
+        request_id="aligned-keyed",
+        num_tokens=3200,
+        prompt_token_ids=[1] * 3200,
+        block_hashes=hashes[:12],
+    )
+    assert sched.get_num_new_matched_tokens(req_ok, 2048) == (1024, True)
+    assert len(calls) == 1
+    assert calls[0][1] == {"non_block": False, "start_tokens": 2048}

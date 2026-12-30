@@ -110,6 +110,7 @@ def test_mixed_replay_keeps_verification_rows_and_boundaries(
             state, batch, (), slots, [], SimpleNamespace(kv_cache_groups=[])
         )
     assert kept is not None
+    assert replay._h2d_ring is None
     small, kept_slots = build.call_args.args[1], build.call_args.args[4]
     rows = torch.tensor(
         [*range(decode_rows), *range(total - window, total)], device=device

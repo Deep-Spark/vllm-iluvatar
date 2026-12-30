@@ -91,22 +91,6 @@ class ReplayBatch:
     def restore(
         self, tensor: torch.Tensor, size: int, *, reuse_arena: bool = False
     ) -> torch.Tensor:
-        if reuse_arena and tensor.is_cuda and tensor.dim() == 2:
-            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
-                _CompactArena,
-            )
-
-            buf = _CompactArena._cache.get((tensor.device, "p1_comb"))
-            need = size * tensor.shape[1] * tensor.element_size()
-            if buf is not None and buf.numel() >= need:
-                out, _ = _CompactArena.view_at(
-                    buf, 0, (size, tensor.shape[1]), tensor.dtype
-                )
-                if self.row_slice is not None:
-                    out[self.row_slice].copy_(tensor)
-                else:
-                    out.index_copy_(0, self.rows, tensor)
-                return out
         out = tensor.new_zeros((size, *tensor.shape[1:]))
         if self.row_slice is not None:
             out[self.row_slice].copy_(tensor)
@@ -391,48 +375,56 @@ class PrefillReplay:
             )
             else None
         )
-        replay_info = getattr(state, "_replay", None)
-        replay_start_np_table = getattr(state, "_replay_start_np", None)
-        if (
-            replay_start_np_table is not None
-            and replay_info is not None
-            and replay_info[0] > 0
-        ):
-            original_np = np.where(
-                batch.is_prefilling_np[:n],
-                replay_start_np_table[batch.idx_mapping_np[:n]],
-                0,
-            ).astype(np.int32)
-        else:
-            original_np = np.zeros(n, dtype=np.int32)
-        late_np = np.maximum(original_np, floors).astype(np.int32)
-
+        original_np = None
+        late_np = None
         has_draft = bool(batch.num_draft_tokens)
-        n_meta = (n + 1) + n + ((n + 1) if has_draft else 0)
-        pin_idx, gpu_idx, pin_meta, gpu_meta, h2d_ev = self._get_h2d_slot(
-            state.device, n_idx, n_meta
-        )
-        pin_idx[:n_idx].numpy()[:] = indices
-        meta_np = pin_meta[:n_meta].numpy()
-        meta_np[: n + 1] = compact
-        meta_np[n + 1 : 2 * n + 1] = late_np
-        if has_draft:
-            meta_np[2 * n + 1 : n_meta] = starts - compact
-        rows = gpu_idx[:n_idx]
-        rows.copy_(pin_idx[:n_idx], non_blocking=True)
-        meta_gpu = gpu_meta[:n_meta]
-        meta_gpu.copy_(pin_meta[:n_meta], non_blocking=True)
-        if h2d_ev is not None:
-            h2d_ev.record()
         counts = np.diff(compact)
+        if self.producer_replay:
+            replay_info = getattr(state, "_replay", None)
+            replay_start_np_table = getattr(state, "_replay_start_np", None)
+            if (
+                replay_start_np_table is not None
+                and replay_info is not None
+                and replay_info[0] > 0
+            ):
+                original_np = np.where(
+                    batch.is_prefilling_np[:n],
+                    replay_start_np_table[batch.idx_mapping_np[:n]],
+                    0,
+                ).astype(np.int32)
+                late_np = np.maximum(original_np, floors).astype(np.int32)
+
+            n_meta = (n + 1) + n + ((n + 1) if has_draft else 0)
+            pin_idx, gpu_idx, pin_meta, gpu_meta, h2d_ev = self._get_h2d_slot(
+                state.device, n_idx, n_meta
+            )
+            pin_idx[:n_idx].numpy()[:] = indices
+            meta_np = pin_meta[:n_meta].numpy()
+            meta_np[: n + 1] = compact
+            meta_np[n + 1 : 2 * n + 1] = late_np if late_np is not None else floors
+            if has_draft:
+                meta_np[2 * n + 1 : n_meta] = starts - compact
+            rows = gpu_idx[:n_idx]
+            rows.copy_(pin_idx[:n_idx], non_blocking=True)
+            meta_gpu = gpu_meta[:n_meta]
+            meta_gpu.copy_(pin_meta[:n_meta], non_blocking=True)
+            if h2d_ev is not None:
+                h2d_ev.record()
+            if has_draft:
+                dropped_before = meta_gpu[2 * n + 1 : n_meta]
+            else:
+                query_start_loc = meta_gpu[: n + 1]
+        else:
+            rows = torch.from_numpy(indices).to(state.device)
+            if has_draft:
+                dropped_before = torch.from_numpy(starts - compact).to(state.device)
+            else:
+                query_start_loc = torch.from_numpy(compact).to(state.device)
         if has_draft:
             # Verification requests lead the batch and keep every row. Adaptive
             # verification can move their internal boundaries on device while
             # preserving the total size of that prefix.
-            dropped_before = meta_gpu[2 * n + 1 : n_meta]
             query_start_loc = batch.query_start_loc[: n + 1] - dropped_before
-        else:
-            query_start_loc = meta_gpu[: n + 1]
         small_positions = (
             batch.positions[row_slice]
             if row_slice is not None
@@ -464,13 +456,22 @@ class PrefillReplay:
             with set_current_vllm_config(state.vllm_config):
                 self.groups = self._copy_groups(state, groups, kv_config)
         original = state._replay_start[:n]
-        late = meta_gpu[n + 1 : 2 * n + 1]
-        if late.dtype != original.dtype:
-            late = late.to(dtype=original.dtype)
+        if self.producer_replay:
+            late = meta_gpu[n + 1 : 2 * n + 1]
+            if late.dtype != original.dtype:
+                late = late.to(dtype=original.dtype)
+            if original_np is None:
+                late = torch.maximum(original, late)
+        else:
+            late = torch.maximum(original, torch.from_numpy(floors).to(original))
         replay_metadata = _TailReplayMetadata(late, original, self.first)
 
         scope = nullcontext()
-        if self._replay_cpu_scope is not None:
+        if (
+            self._replay_cpu_scope is not None
+            and original_np is not None
+            and late_np is not None
+        ):
             scope = self._replay_cpu_scope(
                 {
                     original.data_ptr(): torch.from_numpy(original_np),

@@ -1812,9 +1812,6 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         device = hs.device
 
         runner.routed_experts._ensure_moe_quant_config_init()
-        self._dp8_route_sizes = tuple(raw_sizes)
-        self._dp8_route_source_rank = dist_group.rank_in_group
-
         gate = runner.gate if runner.gate is not None else self.gate
         gate_input = hs
         if gate_pad is not None and t_local <= 512 < sum(raw_sizes):
@@ -1823,12 +1820,18 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         logits, _ = gate(gate_input)
         if gate_input is not hs:
             logits = logits[:t_local]
-        weights, ids = runner.router.select_experts(
-            hidden_states=hs,
-            router_logits=logits,
-            topk_indices_dtype=torch.int32,
-            input_ids=self._router_input_ids(runner, flat_input_ids),
-        )
+        self._dp8_route_sizes = tuple(raw_sizes)
+        self._dp8_route_source_rank = dist_group.rank_in_group
+        try:
+            weights, ids = runner.router.select_experts(
+                hidden_states=hs,
+                router_logits=logits,
+                topk_indices_dtype=torch.int32,
+                input_ids=self._router_input_ids(runner, flat_input_ids),
+            )
+        finally:
+            self._dp8_route_sizes = None
+            self._dp8_route_source_rank = -1
         shared_experts = runner.shared_experts
         shared_fn = shared_experts._layer if shared_experts is not None else None
         emit_sh_pq = (

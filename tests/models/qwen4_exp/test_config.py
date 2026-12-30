@@ -60,6 +60,28 @@ def test_qwen4_exp_qsa_preserves_indexer_config() -> None:
     assert config.indexer_compress_ratio == 4
 
 
+def test_qwen4_exp_declares_pd_handoff_requirements() -> None:
+    plain = _text_config()
+    assert plain.pd_handoff_alignment == 1
+    assert plain.pd_required_connectors == (
+        "IluNixlConnector",
+        "IluNixlPullConnector",
+    )
+
+    qsa = _text_config(
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+    )
+    assert qsa.pd_handoff_alignment == 4
+    assert qsa.pd_required_connectors == (
+        "IluNixlConnector",
+        "IluNixlPullConnector",
+    )
+
+
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
@@ -292,6 +314,7 @@ def _supported_vllm_config(**overrides) -> SimpleNamespace:
             dtype=torch.bfloat16,
             hf_text_config=SimpleNamespace(mamba_ssm_dtype="float32"),
         ),
+        "kv_transfer_config": None,
     }
     config.update(overrides)
     return SimpleNamespace(**config)

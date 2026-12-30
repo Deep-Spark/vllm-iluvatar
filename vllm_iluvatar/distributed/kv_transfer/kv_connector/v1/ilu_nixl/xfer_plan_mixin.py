@@ -7,10 +7,14 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from math import prod
 from typing import Any
 
 import numpy as np
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineTransferInfo
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    NixlBaseConnectorWorker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
     _is_attention_spec,
@@ -18,6 +22,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     compute_tp_mapping,
 )
 from vllm.logger import init_logger
+from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
 
 from ..ilu_nixl_common.dsv41 import validate_dsv41_peer_handshake
 from ..ilu_nixl_common.memory_registration import validate_64bit_span
@@ -268,6 +274,277 @@ class IluNixlXferPlanMixin:
             )
         return np.concatenate(parts) if parts else np.empty((0, 3), dtype=np.uint64)
 
+    def _packed_ssm_region_ids(self) -> list[int]:
+        """SSM region ids for a packed virtual layout.
+
+        Packed registration never walks per-layer ``MambaSpec`` entries, so
+        upstream leaves ``_ssm_region_indices`` empty and local Mamba descs
+        would otherwise collapse to ``range(len(base_addresses))`` == ``[0]``.
+        """
+        indices = [int(i) for i in (getattr(self, "_ssm_region_indices", None) or [])]
+        if not indices:
+            raise RuntimeError(
+                "Packed virtual Mamba registration left _ssm_region_indices empty"
+            )
+        return indices
+
+    @staticmethod
+    def _mamba_page_tail_bytes(block_len: int, conv_size: int, ssm_size: int) -> int:
+        return int(block_len) - int(conv_size) - int(ssm_size)
+
+    def _ple_window_bytes(self) -> int:
+        """TP-replicated PLE window size from the third MambaSpec state."""
+        sizes: list[int] = []
+        for spec in self._iter_kv_cache_specs():
+            shapes = getattr(spec, "shapes", ())
+            dtypes = getattr(spec, "dtypes", ())
+            if not isinstance(spec, MambaSpec) or len(shapes) <= 2:
+                continue
+            if len(dtypes) <= 2:
+                raise RuntimeError("MambaSpec PLE window is missing a dtype")
+            sizes.append(int(prod(shapes[2])) * int(get_dtype_size(dtypes[2])))
+        if not sizes:
+            return 0
+        if any(size != sizes[0] for size in sizes):
+            raise RuntimeError(f"MambaSpec PLE window sizes disagree: {sizes}")
+        return sizes[0]
+
+    def _require_matching_ple_window(self, nixl_agent_meta: Any) -> None:
+        """PLE pages are copied by raw bytes, so both ends need the same window."""
+        local_ple = self._ple_window_bytes()
+        remote_ple = int(getattr(nixl_agent_meta, "ple_window_bytes", 0) or 0)
+        if local_ple == remote_ple:
+            return
+        raise RuntimeError(
+            "PD PLE window size mismatch: "
+            f"local={local_ple}B remote={remote_ple}B. "
+            "Both endpoints must allocate the same PLE state_len; check the "
+            "prefill/decode speculative config."
+        )
+
+    def _packed_mamba_xfer_tail_len(
+        self, block_len: int, conv_size: int, ssm_size: int
+    ) -> int:
+        """Bytes to copy after conv+SSM on a packed GDN page.
+
+        Ordinary padded Mamba pages keep the remainder so both ends still
+        agree under isomorphic TP. Qwen4 pages store a TP-replicated PLE
+        window after SSM; only that window is transferred, not the unified
+        page padding, so hetero-TP page sizes can differ.
+        """
+        remainder = self._mamba_page_tail_bytes(block_len, conv_size, ssm_size)
+        if remainder < 0 or not self._gdn_pages_carry_ple_window():
+            return remainder
+        ple = self._ple_window_bytes()
+        if ple <= 0:
+            raise RuntimeError(
+                "Packed Qwen4 GDN page carries a PLE window, but MambaSpec "
+                "does not expose the third state size"
+            )
+        if remainder < ple:
+            raise RuntimeError(
+                "Packed mamba page tail is shorter than the PLE window: "
+                f"tail={remainder}B ple={ple}B block_len={block_len} "
+                f"conv={conv_size} ssm={ssm_size}"
+            )
+        return ple
+
+    def _packed_mamba_page_tails(self) -> list[int]:
+        """Transfer tail bytes on each local packed GDN page."""
+        if not getattr(self, "_virtual_packed_regions", False):
+            return []
+        if self._conv_decomp is None or not getattr(self, "transfer_regions", None):
+            return []
+        conv_size, ssm_size = self._mamba_ssm_size
+        regions = self._regions_by_id(self.transfer_regions)
+        tails: list[int] = []
+        for region_id in self._packed_ssm_region_ids():
+            region = regions[region_id]
+            tails.append(
+                self._packed_mamba_xfer_tail_len(region.block_len, conv_size, ssm_size)
+            )
+        return tails
+
+    def _uniform_packed_mamba_tail(self) -> int:
+        tails = self._packed_mamba_page_tails()
+        if not tails:
+            return 0
+        if any(tail != tails[0] for tail in tails):
+            raise RuntimeError(
+                f"Packed local mamba pages disagree on the transfer tail: {tails}"
+            )
+        return tails[0]
+
+    def _iter_kv_cache_specs(self):
+        specs = getattr(self, "_layer_specs", None) or {}
+        for spec in specs.values():
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                yield from spec.kv_cache_specs.values()
+            else:
+                yield spec
+
+    def _gdn_pages_carry_ple_window(self) -> bool:
+        """True when a Mamba page stores a third PLE window state."""
+        flags = [
+            len(getattr(spec, "shapes", ())) > 2
+            for spec in self._iter_kv_cache_specs()
+            if isinstance(spec, MambaSpec)
+        ]
+        if flags:
+            if any(flags) and not all(flags):
+                raise RuntimeError(
+                    f"MambaSpec PLE window presence disagrees across layers: {flags}"
+                )
+            if all(flags):
+                return True
+        cfg = getattr(self, "vllm_config", None)
+        text = getattr(getattr(cfg, "model_config", None), "hf_text_config", None)
+        return bool(list(getattr(text, "ple_layer_ids", None) or []))
+
+    def _require_unpacked_mamba_region_indices(
+        self, region_indices: list[int] | None = None
+    ) -> list[int]:
+        if region_indices is None:
+            region_indices = [
+                int(i) for i in (getattr(self, "_ssm_region_indices", None) or [])
+            ]
+        if getattr(self, "_has_mamba", False) and not region_indices:
+            raise RuntimeError(
+                "Unpacked IluNixl Mamba registration left _ssm_region_indices "
+                "empty; refusing the community fallback that can drop page tails"
+            )
+        return list(region_indices)
+
+    def _reject_unpacked_mamba_page_tail(
+        self,
+        block_lens: list[int] | tuple[int, ...] | None = None,
+        region_indices: list[int] | None = None,
+    ) -> None:
+        """Qwen4 stores the PLE window in GDN page padding.
+
+        Packed registration copies that tail. The community 3-read path
+        stops at conv+SSM, so an unpacked Qwen4 page with leftover bytes
+        must fail. Ordinary hybrid padding on a 2-state Mamba page is not
+        a PLE window and stays on the 3-read path.
+
+        Callers already skip this check for a packed endpoint. Do not key
+        off the local ``_virtual_packed_regions`` flag: a packed local
+        worker can still handshake with an unpacked remote peer.
+        """
+        if self._conv_decomp is None:
+            return
+        indices = self._require_unpacked_mamba_region_indices(region_indices)
+        if not self._gdn_pages_carry_ple_window():
+            return
+        conv_size, ssm_size = self._mamba_ssm_size
+        if block_lens is None:
+            lens = list(getattr(self, "block_len_per_layer", None) or [])
+        else:
+            lens = list(block_lens)
+        if not lens:
+            raise RuntimeError(
+                "Unpacked IluNixl Mamba PLE tail check needs block_lens; "
+                "refusing to infer page length from block_strides"
+            )
+        for region_id in indices:
+            if region_id < 0 or region_id >= len(lens):
+                raise RuntimeError(
+                    "Unpacked IluNixl Mamba PLE tail check is missing "
+                    f"block_lens[{region_id}] (len={len(lens)})"
+                )
+            tail = self._mamba_page_tail_bytes(lens[region_id], conv_size, ssm_size)
+            if tail > 0:
+                raise RuntimeError(
+                    "Unpacked IluNixl Mamba registration cannot transfer "
+                    f"GDN page tails (region={region_id} tail={tail}B). "
+                    "Qwen4 PLE windows require packed virtual regions."
+                )
+
+    def _packed_mamba_has_page_tail(self) -> bool:
+        tails = self._packed_mamba_page_tails()
+        if not tails:
+            return False
+        if any(tail < 0 for tail in tails):
+            raise RuntimeError(
+                f"Packed mamba page is shorter than conv+SSM: tails={tails}"
+            )
+        positive = [tail > 0 for tail in tails]
+        if any(positive) and not all(positive):
+            raise RuntimeError(
+                f"Packed mamba pages disagree on the post-SSM tail: tails={tails}"
+            )
+        return all(positive)
+
+    def _mamba_desc_regions_per_layer(self) -> int:
+        """Conv splits + SSM, plus the packed page tail when one is registered."""
+        assert self._conv_decomp is not None
+        count = len(self._conv_decomp.local_conv_offsets) + 1
+        if self._packed_mamba_has_page_tail():
+            count += 1
+        return count
+
+    def _build_mamba_local(self, base_addresses: list[int]) -> np.ndarray:
+        if not getattr(self, "_virtual_packed_regions", False):
+            self._require_unpacked_mamba_region_indices()
+            self._reject_unpacked_mamba_page_tail()
+            return super()._build_mamba_local(base_addresses)
+        assert base_addresses, "Local KV cache base addresses must not be empty."
+        assert self._conv_decomp is not None
+        conv_offsets = self._conv_decomp.local_conv_offsets
+        conv_size, ssm_size = self._mamba_ssm_size
+        num_blocks = self._logical_num_blocks
+        physical_per_logical = self._physical_blocks_per_logical_kv_block
+        device_id = self.device_id
+        block_arange = np.arange(num_blocks, dtype=np.uint64)
+        stack_fn = getattr(self, "_stack_descs", self._stack_descs_static)
+        regions = self._regions_by_id(self.transfer_regions)
+        parts: list[np.ndarray] = []
+        for region_id in self._packed_ssm_region_ids():
+            region = regions[region_id]
+            if region.physical_backing_id >= len(base_addresses):
+                raise ValueError(
+                    "Packed virtual Mamba region references an unregistered "
+                    f"physical backing: region={region_id}, "
+                    f"backing={region.physical_backing_id}"
+                )
+            base_addr = int(base_addresses[region.physical_backing_id]) + int(
+                region.byte_offset
+            )
+            block_stride = int(region.block_stride) * physical_per_logical
+            validate_64bit_span(
+                base_addr,
+                max(0, num_blocks * block_stride),
+                label=f"local_mamba_r{region_id}",
+            )
+            blk_addrs = np.uint64(base_addr) + block_arange * np.uint64(block_stride)
+            for off, sz in conv_offsets:
+                parts.append(stack_fn(blk_addrs + np.uint64(off), sz, device_id))
+            parts.append(
+                stack_fn(blk_addrs + np.uint64(conv_size), ssm_size, device_id)
+            )
+            # GDN pages may append a TP-replicated tail (Qwen4 PLE window)
+            # after conv+SSM, plus page padding up to the unified page size.
+            # The 3-read path stops at SSM, so copy the PLE window when the
+            # page carries one; otherwise copy the padded remainder.
+            tail = self._packed_mamba_xfer_tail_len(
+                region.block_len, conv_size, ssm_size
+            )
+            if tail < 0:
+                raise RuntimeError(
+                    "Packed mamba page is shorter than conv+SSM: "
+                    f"region={region_id} block_len={region.block_len} "
+                    f"conv={conv_size} ssm={ssm_size}"
+                )
+            if tail > 0:
+                parts.append(
+                    stack_fn(
+                        blk_addrs + np.uint64(conv_size + ssm_size),
+                        tail,
+                        device_id,
+                    )
+                )
+        return np.concatenate(parts) if parts else np.empty((0, 3), dtype=np.uint64)
+
     def _remote_transfer_regions(
         self,
         engine_id: str,
@@ -332,6 +609,7 @@ class IluNixlXferPlanMixin:
                 "Both endpoints must allocate the same conv taps; check the "
                 "prefill/decode speculative config."
             )
+        self._require_matching_ple_window(nixl_agent_meta)
         local_offset = self.tp_rank % max(tp_ratio, 1)
         conv_offsets = conv.remote_conv_offsets(local_offset, tp_ratio)
         ssm_read_size = (
@@ -343,7 +621,15 @@ class IluNixlXferPlanMixin:
         block_strides = nixl_agent_meta.block_strides or nixl_agent_meta.block_lens
         stack_fn = getattr(self, "_stack_descs", self._stack_descs_static)
         virtual_packed = self._metadata_uses_virtual_packed_regions(nixl_agent_meta)
+        if not virtual_packed and selected_remote_region_ids:
+            remote_lens = list(nixl_agent_meta.block_lens or [])
+            self._reject_unpacked_mamba_page_tail(
+                remote_lens, list(selected_remote_region_ids)
+            )
         remote_regions = self._regions_by_id(nixl_agent_meta.transfer_regions)
+        local_tail = (
+            self._uniform_packed_mamba_tail() if selected_remote_region_ids else 0
+        )
         parts: list[np.ndarray] = []
         for region_id in selected_remote_region_ids:
             region = remote_regions.get(region_id)
@@ -387,6 +673,40 @@ class IluNixlXferPlanMixin:
                 nixl_agent_meta.ssm_sizes[0] + local_offset * ssm_read_size
             )
             parts.append(stack_fn(ssm_addrs, ssm_read_size, nixl_agent_meta.device_id))
+            if not virtual_packed:
+                if local_tail > 0:
+                    raise RuntimeError(
+                        "Packed local mamba page tail cannot transfer to an "
+                        f"unpacked remote peer (local_tail={local_tail}B). "
+                        "Both endpoints must use packed virtual regions."
+                    )
+                continue
+            remote_conv = int(nixl_agent_meta.ssm_sizes[0])
+            remote_ssm = int(nixl_agent_meta.ssm_sizes[1])
+            remote_len = int(region.block_len)
+            tail = self._packed_mamba_xfer_tail_len(remote_len, remote_conv, remote_ssm)
+            if tail < 0:
+                raise RuntimeError(
+                    "Packed remote mamba page is shorter than conv+SSM: "
+                    f"remote_tail={tail} region={region_id} "
+                    f"block_len={remote_len} conv={remote_conv} ssm={remote_ssm}"
+                )
+            if tail != local_tail:
+                raise RuntimeError(
+                    "Packed mamba page-tail length mismatch: "
+                    f"local={local_tail} remote={tail} region={region_id} "
+                    f"tp_ratio={tp_ratio}"
+                )
+            if tail > 0:
+                # Tail is TP-replicated, so the remote read starts after the
+                # remote rank's full conv+SSM, not after this rank's shard.
+                parts.append(
+                    stack_fn(
+                        block_addrs + np.uint64(remote_conv + remote_ssm),
+                        tail,
+                        nixl_agent_meta.device_id,
+                    )
+                )
         return np.concatenate(parts) if parts else np.empty((0, 3), dtype=np.uint64)
 
     def _register_pp_remote_xfer_handle(
@@ -521,6 +841,96 @@ class IluNixlXferPlanMixin:
             not getattr(self, "use_mla", False)
             or len(getattr(plan, "all_source_ranks", ())) > 1
         )
+
+    def _packed_mamba_tail_desc_indices(
+        self, num_descs: int, num_fa_descs: int
+    ) -> frozenset[int]:
+        """Descriptor indices of TP-replicated packed Mamba page tails."""
+        if not getattr(self, "_virtual_packed_regions", False):
+            return frozenset()
+        if not self._packed_mamba_has_page_tail():
+            return frozenset()
+        n_log = int(getattr(self, "_logical_num_blocks", 0) or 0)
+        regions_per_layer = self._mamba_desc_regions_per_layer()
+        mamba_descs = num_descs - num_fa_descs
+        if n_log <= 0 or regions_per_layer <= 0 or mamba_descs <= 0:
+            return frozenset()
+        stride = regions_per_layer * n_log
+        if mamba_descs % stride != 0:
+            raise RuntimeError(
+                "Packed Mamba descriptor count is not a multiple of "
+                f"regions_per_layer*logical_blocks: mamba={mamba_descs} "
+                f"regions_per_layer={regions_per_layer} logical_blocks={n_log}"
+            )
+        tail_comp = regions_per_layer - 1
+        indices: list[int] = []
+        for region in range(mamba_descs // stride):
+            start = num_fa_descs + (region * regions_per_layer + tail_comp) * n_log
+            indices.extend(range(start, start + n_log))
+        return frozenset(indices)
+
+    def _ssm_only_local_splits_from_plan(
+        self,
+        plan,
+        src_blocks_data: np.ndarray,
+        num_fa_descs: int,
+    ):
+        """Split a Mamba-only PP stage; upstream requires an attention group."""
+        group_types = tuple(getattr(self, "_group_spec_types", ()) or ())
+        has_ssm_descs = num_fa_descs < len(src_blocks_data)
+        ssm_idx = next(
+            (i for i, t in enumerate(group_types) if _is_ssm_spec(t)),
+            None,
+        )
+        ssm_num_splits = (
+            len(plan.source_ranks_per_group[ssm_idx])
+            if has_ssm_descs and ssm_idx is not None
+            else 0
+        )
+        sharded_desc_end = len(src_blocks_data) - (
+            int(getattr(self, "_logical_num_blocks", 0) or 0)
+            if getattr(self, "_ple_region_index", None) is not None
+            else 0
+        )
+        assert num_fa_descs <= sharded_desc_end
+        src_blocks_list = src_blocks_data.tolist()
+        for p_idx, _p_rank in enumerate(plan.all_source_ranks):
+            handle: list[tuple[int, int, int]] = []
+            for j, (addr, local_len, dev) in enumerate(src_blocks_list):
+                if j < sharded_desc_end:
+                    chunk = local_len // ssm_num_splits
+                    handle.append((addr + p_idx * chunk, chunk, dev))
+                else:
+                    handle.append((addr, local_len, dev))
+            yield handle
+
+    def _build_local_splits_from_plan(
+        self,
+        plan,
+        src_blocks_data: np.ndarray,
+        num_fa_descs: int,
+        block_size_ratio: int = 1,
+    ):
+        tail_indices = self._packed_mamba_tail_desc_indices(
+            len(src_blocks_data), num_fa_descs
+        )
+        src_blocks_list = src_blocks_data.tolist()
+        group_types = tuple(getattr(self, "_group_spec_types", ()) or ())
+        # Call the upstream builder directly: mixin-only test stubs do not
+        # inherit NixlBaseConnectorWorker, so super() would miss it.
+        if any(_is_attention_spec(spec_type) for spec_type in group_types):
+            handles = NixlBaseConnectorWorker._build_local_splits_from_plan(
+                self, plan, src_blocks_data, num_fa_descs, block_size_ratio
+            )
+        else:
+            handles = self._ssm_only_local_splits_from_plan(
+                plan, src_blocks_data, num_fa_descs
+            )
+        for handle in handles:
+            for idx in tail_indices:
+                addr, local_len, dev = src_blocks_list[idx]
+                handle[idx] = (addr, local_len, dev)
+            yield handle
 
     def _ensure_pp_local_split_handles(
         self, engine_id: str, remote_tp_size: int
@@ -725,6 +1135,31 @@ class IluNixlXferPlanMixin:
                 not is_ssm and self._is_region_replicated(l_rid)
             )
             expected_remote_len = local_block_len // block_size_ratio
+            packed_ple_ssm = (
+                is_ssm
+                and getattr(self, "_virtual_packed_regions", False)
+                and self._metadata_uses_virtual_packed_regions(nixl_agent_meta)
+                and self._gdn_pages_carry_ple_window()
+            )
+            if packed_ple_ssm:
+                # Page length includes a TP-replicated PLE window plus unified
+                # padding, so it does not scale with tp_ratio. Width and tail
+                # agreement are checked in _build_pp_mamba_remote.
+                ssm_sizes = getattr(nixl_agent_meta, "ssm_sizes", None) or ()
+                if len(ssm_sizes) < 2:
+                    raise RuntimeError(
+                        "Packed Qwen4 PLE handshake is missing remote ssm_sizes"
+                    )
+                min_remote = (
+                    int(ssm_sizes[0]) + int(ssm_sizes[1]) + self._ple_window_bytes()
+                )
+                if remote_block_len < min_remote:
+                    raise RuntimeError(
+                        "Packed Qwen4 PLE page is shorter than conv+SSM+PLE: "
+                        f"remote_region={r_rid} remote={remote_block_len}B "
+                        f"need>={min_remote}B"
+                    )
+                return
             if not replicated:
                 if is_ssm:
                     # SSM follows TP world-size sharding, not KV heads.
@@ -1293,7 +1728,7 @@ class IluNixlXferPlanMixin:
                 return np.zeros(0, dtype=np.int64)
             assert self._conv_decomp is not None
             num_logical = num_phys_blocks // phys_per_logical
-            regions_per_layer = len(self._conv_decomp.local_conv_offsets) + 1
+            regions_per_layer = self._mamba_desc_regions_per_layer()
             return (
                 num_fa_regions * num_phys_blocks
                 + (
@@ -1652,7 +2087,7 @@ class IluNixlXferPlanMixin:
             return np.asarray([], dtype=np.int64)
         assert self._conv_decomp is not None
         num_logical_blocks = num_physical_blocks // physical_blocks_per_logical
-        regions_per_layer = len(self._conv_decomp.local_conv_offsets) + 1
+        regions_per_layer = self._mamba_desc_regions_per_layer()
         return (
             num_fa_regions * num_fa_components * num_physical_blocks
             + (

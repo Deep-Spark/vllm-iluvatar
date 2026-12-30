@@ -151,5 +151,12 @@ def test_prefix_caching_is_rejected_with_prefix_match_unit() -> None:
 def test_checks_are_skipped_without_prefix_caching() -> None:
     vllm_config = _vllm_config(enable_prefix_caching=False)
     vllm_config.model_config.hf_text_config.ple_layer_ids = [2]
-    vllm_config.kv_transfer_config = object()
+    _verify_prefix_caching_support(vllm_config)
+
+    # Prefix caching off still admits PD resume, but only through a pull
+    # connector that copies the packed PLE window.
+    vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="IluNixlConnector",
+        kv_role="kv_consumer",
+    )
     _verify_prefix_caching_support(vllm_config)

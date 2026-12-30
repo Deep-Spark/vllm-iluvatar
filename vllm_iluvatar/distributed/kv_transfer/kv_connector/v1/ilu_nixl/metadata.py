@@ -86,6 +86,9 @@ class IluNixlAgentMetadata(NixlAgentMetadata):
     indexer_kv_layout: str = "legacy"
     supports_remote_block_starts: bool = False
     supports_structured_notif: bool = False
+    # Qwen4 PLE window bytes. Default 0 keeps old peers compatible; Qwen4 PD
+    # requires both ends to advertise the same third-state size.
+    ple_window_bytes: int = 0
 
 
 def encode_structured_notif(

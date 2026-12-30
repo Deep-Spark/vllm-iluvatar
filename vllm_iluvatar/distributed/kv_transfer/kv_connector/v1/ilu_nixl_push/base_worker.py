@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
 
 from vllm_iluvatar.models.glm5next.state_layout import (
     is_glm5next_config,
@@ -595,6 +596,24 @@ class IluNixlPushWorkerMixin:
             )
         return regions
 
+    def _mamba_pages_carry_ple_window(self) -> bool:
+        specs = getattr(self, "_layer_specs", None) or {}
+        for spec in specs.values():
+            layer_specs = (
+                spec.kv_cache_specs.values()
+                if isinstance(spec, UniformTypeKVCacheSpecs)
+                else (spec,)
+            )
+            for layer_spec in layer_specs:
+                if (
+                    isinstance(layer_spec, MambaSpec)
+                    and len(getattr(layer_spec, "shapes", ())) > 2
+                ):
+                    return True
+        cfg = getattr(self, "vllm_config", None)
+        text = getattr(getattr(cfg, "model_config", None), "hf_text_config", None)
+        return bool(list(getattr(text, "ple_layer_ids", None) or []))
+
     def _build_pp_mamba_remote(
         self,
         nixl_agent_meta: IluNixlPushAgentMetadata,
@@ -651,6 +670,18 @@ class IluNixlPushWorkerMixin:
             parts.append(
                 self._stack_descs(ssm_addrs, ssm_size, nixl_agent_meta.device_id)
             )
+            if virtual_packed and region is not None:
+                remote_tail = (
+                    int(region.block_len)
+                    - int(nixl_agent_meta.ssm_sizes[0])
+                    - int(nixl_agent_meta.ssm_sizes[1])
+                )
+                if remote_tail > 0 and self._mamba_pages_carry_ple_window():
+                    raise RuntimeError(
+                        "IluNixlPushConnector does not transfer packed mamba "
+                        f"page tails (region={region_id} tail={remote_tail}B). "
+                        "Use IluNixlConnector for Qwen4 PLE windows."
+                    )
         return np.concatenate(parts) if parts else np.empty((0, 3), dtype=np.uint64)
 
     def _register_pp_remote_xfer_handle(

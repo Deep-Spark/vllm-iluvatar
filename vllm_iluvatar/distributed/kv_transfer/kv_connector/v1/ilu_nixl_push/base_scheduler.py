@@ -31,6 +31,7 @@ from ..ilu_nixl_common.dsv41 import (
     resolve_dsv41_layout,
     validate_decode_pp_split,
 )
+from ..ilu_nixl_common.pd_handoff import check_pd_connector_support
 from .metadata import (
     DISCONNECT_ALL_ENGINE_ID,
     TEARDOWN_COMPLETE_MSG,
@@ -74,6 +75,19 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        connector_name = (
+            getattr(
+                getattr(vllm_config, "kv_transfer_config", None),
+                "kv_connector",
+                None,
+            )
+            or "IluNixlPushConnector"
+        )
+        check_pd_connector_support(
+            vllm_config,
+            connector_name=str(connector_name),
+            supports_keep_alignment=False,
+        )
         self.dsv41_layout = resolve_dsv41_layout(vllm_config)
         validate_decode_pp_split(vllm_config, self.dsv41_layout)
         is_consumer = (

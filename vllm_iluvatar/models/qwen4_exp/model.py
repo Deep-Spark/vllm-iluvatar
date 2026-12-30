@@ -887,10 +887,23 @@ def _verify_prefix_caching_support(vllm_config: VllmConfig) -> None:
     unsupported.
     """
     cache_config = vllm_config.cache_config
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
     if not getattr(cache_config, "enable_prefix_caching", False):
+        # PD decode resumes with prefix caching off. Only pull connectors that
+        # copy the packed GDN PLE window may open that path.
+        if kv_cfg is not None:
+            from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.pd_handoff import (
+                pd_endpoint_satisfies_requirements,
+            )
+
+            if not pd_endpoint_satisfies_requirements(vllm_config):
+                raise NotImplementedError(
+                    "Qwen4Exp PD requires IluNixlConnector or "
+                    "IluNixlPullConnector so the packed PLE window is transferred"
+                )
         return
 
-    if vllm_config.kv_transfer_config is not None:
+    if kv_cfg is not None:
         # QSA declares supports_kv_connector() == False: the compressed-K side
         # cache is not part of what a connector transfers.
         raise NotImplementedError(

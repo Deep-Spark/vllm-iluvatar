@@ -16,6 +16,10 @@ _QSA_CONFIG_FIELDS = (
     "indexer_compress_ratio",
 )
 
+# Pull connectors that copy the packed GDN PLE window. Qwen4 PD resumes need
+# one of them, so the model declares the allowed connector names here.
+_QWEN4_PD_CONNECTORS = ("IluNixlConnector", "IluNixlPullConnector")
+
 
 def _strip_mrope(*rope_dicts: dict[str, Any] | None) -> None:
     """Drop the M-RoPE fields so positions stay one-dimensional.
@@ -189,6 +193,17 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         if not self.ple_layer_ids:
             return 0
         return max(int(self.ngram_size) - 1, 0)
+
+    @property
+    def pd_handoff_alignment(self) -> int:
+        """Token alignment a PD prefiller keep count must land on."""
+        ratio = getattr(self, "indexer_compress_ratio", None)
+        return int(ratio) if ratio is not None else 1
+
+    @property
+    def pd_required_connectors(self) -> tuple[str, ...]:
+        """Connectors that can carry the packed GDN PLE window."""
+        return _QWEN4_PD_CONNECTORS
 
 
 class Qwen4MoeTextConfig(Qwen4ExpTextConfig):

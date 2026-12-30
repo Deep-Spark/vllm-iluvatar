@@ -499,6 +499,9 @@ class IluNixlRegistrationMixin:
             indexer_kv_layout=idx_kv_layout,
             supports_remote_block_starts=True,
             supports_structured_notif=True,
+            ple_window_bytes=(
+                self._ple_window_bytes() if hasattr(self, "_ple_window_bytes") else 0
+            ),
         )
         assert self.compat_hash is not None
         self.xfer_handshake_metadata = IluNixlHandshakePayload(

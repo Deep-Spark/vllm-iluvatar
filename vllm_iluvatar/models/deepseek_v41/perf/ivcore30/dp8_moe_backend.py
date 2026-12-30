@@ -153,8 +153,8 @@ def resolve_replay_rs_widths(
     t_glob: int, out_elem_sz: int, hidden: int = 5120
 ) -> tuple[int, ...]:
     """Select exact-protocol (>=4.5 MB/chunk) W2+RS strip widths for replay MoE."""
-    spec = dp8_getenv("DP8_REPLAY_RS_STRIPS", "legacy").strip()
-    if spec in ("", "auto"):
+    spec = dp8_getenv("DP8_REPLAY_RS_STRIPS", "legacy").strip() or "legacy"
+    if spec == "auto":
         if hidden == 5120 and t_glob * 2048 * out_elem_sz >= 8_000_000:
             return (2048, 3072)
         if hidden == 5120 and t_glob * 2560 * out_elem_sz >= 4_500_000:
@@ -182,28 +182,6 @@ def resolve_replay_rs_widths(
     if hidden == 5120 and t_glob * 2048 * out_elem_sz >= 4_500_000:
         return (2048, 3072)
     return (hidden,)
-
-
-_DTYPE_ITEMSIZE: dict[torch.dtype, int] = {
-    torch.int8: 1,
-    torch.uint8: 1,
-    torch.float8_e4m3fn: 1,
-    torch.bfloat16: 2,
-    torch.float16: 2,
-    torch.int32: 4,
-    torch.float32: 4,
-    torch.int64: 8,
-    torch.float64: 8,
-}
-
-
-def _dtype_itemsize(dtype: torch.dtype) -> int:
-    sz = _DTYPE_ITEMSIZE.get(dtype)
-    if sz is not None:
-        return sz
-    sz = dtype.itemsize
-    _DTYPE_ITEMSIZE[dtype] = sz
-    return sz
 
 
 def get_t3_ce_comm(

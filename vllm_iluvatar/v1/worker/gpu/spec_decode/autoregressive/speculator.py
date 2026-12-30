@@ -1284,14 +1284,17 @@ def make_multi_step_decode(
         seq_lens_cpu_upper_bound,
     ):
         if _use_tp1_full_draft_graph(self):
-            return orig_msd(
-                self,
-                num_reqs,
-                skip_attn,
-                batch_desc,
-                num_tokens_across_dp,
-                seq_lens_cpu_upper_bound,
-            )
+            try:
+                return orig_msd(
+                    self,
+                    num_reqs,
+                    skip_attn,
+                    batch_desc,
+                    num_tokens_across_dp,
+                    seq_lens_cpu_upper_bound,
+                )
+            finally:
+                _set_draft_multi_step_active(self, False)
         mgr = self.decode_cudagraph_manager
         orig_rfg = None if mgr is None else mgr.run_fullgraph
 
@@ -1318,6 +1321,7 @@ def make_multi_step_decode(
         finally:
             if mgr is not None and orig_rfg is not None:
                 mgr.run_fullgraph = orig_rfg  # type: ignore[method-assign]
+            _set_draft_multi_step_active(self, False)
 
     return _multi_step_decode
 
@@ -1433,3 +1437,50 @@ def make_capture_eager(orig_capture: Callable[..., None]) -> Callable[..., None]
         orig_capture(self)
 
     return capture
+
+
+def _set_draft_multi_step_active(speculator: Any, active: bool) -> None:
+    """Notify a draft model entering or leaving unverified multi-step decode."""
+    model = getattr(speculator, "model", None)
+    setter = getattr(model, "set_draft_multi_step_active", None)
+    if callable(setter):
+        setter(active)
+
+
+def make_on_prefill_begin(orig_fn: Callable[..., None]) -> Callable[..., None]:
+    """Mark verified Step-0 draft prefill as non-multi-step."""
+
+    @functools.wraps(orig_fn)
+    def on_prefill_begin(self, num_reqs: int) -> None:
+        _set_draft_multi_step_active(self, False)
+        orig_fn(self, num_reqs)
+
+    return on_prefill_begin
+
+
+def make_on_multi_step_decode_begin(
+    orig_fn: Callable[..., None],
+) -> Callable[..., None]:
+    """Notify the draft model before unverified Steps 1..K-1."""
+
+    @functools.wraps(orig_fn)
+    def on_multi_step_decode_begin(self, num_reqs: int) -> None:
+        orig_fn(self, num_reqs)
+        _set_draft_multi_step_active(self, True)
+
+    return on_multi_step_decode_begin
+
+
+def make_on_multi_step_decode_end(
+    orig_fn: Callable[..., None],
+) -> Callable[..., None]:
+    """Clear multi-step draft state after multi-step draft decode."""
+
+    @functools.wraps(orig_fn)
+    def on_multi_step_decode_end(self, num_reqs: int) -> None:
+        try:
+            orig_fn(self, num_reqs)
+        finally:
+            _set_draft_multi_step_active(self, False)
+
+    return on_multi_step_decode_end

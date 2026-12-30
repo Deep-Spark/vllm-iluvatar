@@ -173,7 +173,8 @@ def sync_cudagraph_and_dp_padding(
             None,
         )
 
-    set_last_all_ranks_decode_only(bool(torch.all((tensor[6] & 1) != 0).item()))
+    agreed_decode_only = bool(torch.all((tensor[6] & 1) != 0).item())
+    set_last_all_ranks_decode_only(agreed_decode_only)
 
     num_tokens_across_dp = tensor[0]
     cg_mode_across_dp = tensor[1]
@@ -242,7 +243,7 @@ def sync_cudagraph_and_dp_padding(
             if ubatch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert ubatch_desc.num_reqs is not None
                 num_reqs = ubatch_desc.num_reqs
-            return ubatch_desc, DPSyncState(
+            state = DPSyncState(
                 num_tokens_across_dp=torch.full_like(
                     num_tokens_across_dp, ubatch_num_tokens
                 ),
@@ -250,11 +251,20 @@ def sync_cudagraph_and_dp_padding(
                 eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
                 num_reqs=num_reqs,
             )
+            object.__setattr__(state, "_ilu_all_ranks_decode_only", agreed_decode_only)
+            return ubatch_desc, state
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min().item()))
 
     # If any rank wants to run eager, all ranks run eager
     if synced_cg_mode == CUDAGraphMode.NONE:
+        state = DPSyncState(
+            num_tokens_across_dp=num_tokens_across_dp,
+            uniform_token_count=synced_uniform_token_count,
+            eager=True,
+            num_reqs=int(num_reqs_across_dp.max()),
+        )
+        object.__setattr__(state, "_ilu_all_ranks_decode_only", agreed_decode_only)
         return (
             BatchExecutionDescriptor(
                 cg_mode=CUDAGraphMode.NONE,
@@ -262,12 +272,7 @@ def sync_cudagraph_and_dp_padding(
                 num_reqs=num_reqs,
                 num_active_loras=desired_batch_desc.num_active_loras,
             ),
-            DPSyncState(
-                num_tokens_across_dp=num_tokens_across_dp,
-                uniform_token_count=synced_uniform_token_count,
-                eager=True,
-                num_reqs=int(num_reqs_across_dp.max()),
-            ),
+            state,
         )
 
     assert cudagraph_manager is not None, (
@@ -296,7 +301,7 @@ def sync_cudagraph_and_dp_padding(
     # Update num_tokens_across_dp to reflect padded size.
     num_tokens_across_dp[:] = synced_desc.num_tokens
 
-    return synced_desc, DPSyncState(
+    state = DPSyncState(
         num_tokens_across_dp=num_tokens_across_dp,
         uniform_token_count=synced_uniform_token_count,
         eager=False,
@@ -307,3 +312,5 @@ def sync_cudagraph_and_dp_padding(
             else int(num_reqs_across_dp.max())
         ),
     )
+    object.__setattr__(state, "_ilu_all_ranks_decode_only", agreed_decode_only)
+    return synced_desc, state

@@ -1578,6 +1578,8 @@ def _extract_w8a8_shared_params(
     shared_layer: Any, hidden_size: int, intermediate_size: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float] | None:
     """Return ``(w13, s13, w2, s2, swiglu_limit)`` for fused TP1 shared dispatch."""
+    if getattr(shared_layer, "expert_gate", None) is not None:
+        return None
     gate_up = getattr(shared_layer, "gate_up_proj", None)
     down = getattr(shared_layer, "down_proj", None)
     act_fn = getattr(shared_layer, "act_fn", None)
@@ -1608,7 +1610,9 @@ def try_fused_router_gate_topk(
     runner: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Run ``ixmm.fused.router_gate_topk`` into preallocated runtime scratch."""
-    if not envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK:
+    if not envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK or getattr(
+        gate_mod, "use_fp32_router_gate", False
+    ):
         return None
     runtime = state.runtime
     router_fn = getattr(runtime.ops, "router_gate_topk", None)

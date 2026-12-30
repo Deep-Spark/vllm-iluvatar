@@ -2239,6 +2239,7 @@ def _push_packed_mamba_worker(*, ple: bool):
     worker = object.__new__(IluNixlPushWorkerMixin)
     worker.world_size = 1
     worker.tp_rank = 0
+    worker._has_mamba = True
     worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 1)
     worker._conv_decomp = conv
     worker._mamba_ssm_size = conv.ssm_sizes
@@ -2289,10 +2290,19 @@ def test_push_packed_mamba_padding_without_ple_is_allowed():
     assert descs.shape == (4, 3)
 
 
-def test_push_packed_mamba_ple_tail_is_rejected():
+def test_push_packed_mamba_ple_tail_is_transferred_or_rejected_on_mismatch():
     worker = _push_packed_mamba_worker(ple=True)
-    with pytest.raises(RuntimeError, match="page tails"):
+    # Peer missing mamba_aux_sizes must be rejected fail-fast.
+    with pytest.raises(ValueError, match="Incompatible Push auxiliary Mamba"):
         worker._build_pp_mamba_remote(_push_packed_mamba_peer(), [0], remote_tp_size=1)
+
+    # Peer declaring matching PLE aux size transfers (conv, ssm, ple) per block.
+    peer = _push_packed_mamba_peer()
+    peer.mamba_aux_sizes = (64,)
+    descs = worker._build_pp_mamba_remote(peer, [0], remote_tp_size=1)
+    assert descs.shape == (6, 3)
+    assert descs[4].tolist() == [10_000 + 48 + 128, 64, 0]
+    assert descs[5].tolist() == [10_000 + 1024 + 48 + 128, 64, 0]
 
 
 def test_draining_session_retains_dlists_until_inflight_read_finishes():

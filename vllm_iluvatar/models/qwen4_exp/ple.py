@@ -692,8 +692,27 @@ class Qwen4ExpPLELayer(nn.Module):
         nn.init.zeros_(self.conv1d.weight)
         self.conv1d.weight._no_reinit = True
         # Filled by _install_ple_window_states after all decoder layers exist.
-        self.state_host: nn.Module | None = None
+        # Kept out of nn.Module._modules so named_parameters()/load_weights()
+        # never see the shared GDN layer aliased under ``*.ple.state_host.*``.
+        self._state_host_ref: tuple[nn.Module, ...] = ()
         self.state_group_row: int | None = None
+
+    @property
+    def state_host(self) -> nn.Module | None:
+        ref = getattr(self, "_state_host_ref", ())
+        return ref[0] if ref else None
+
+    @state_host.setter
+    def state_host(self, host: nn.Module | None) -> None:
+        self._state_host_ref = () if host is None else (host,)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "state_host":
+            # Bypass nn.Module.__setattr__, which intercepts nn.Module values
+            # into self._modules before descriptor dispatch.
+            object.__setattr__(self, name, value)
+            return
+        super().__setattr__(name, value)
 
     def _resolve_conv_state(
         self,

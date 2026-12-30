@@ -29,6 +29,31 @@ def pd_required_connectors(vllm_config: Any) -> frozenset[str]:
     return frozenset(str(name) for name in declared)
 
 
+def _connector_names_from_config(vllm_config: Any) -> tuple[str, ...]:
+    """Return concrete KV connector names (expanding MultiConnector)."""
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_cfg is None:
+        return ()
+    connector = getattr(kv_cfg, "kv_connector", None)
+    if not connector:
+        return ()
+    if str(connector) == "MultiConnector":
+        extra = getattr(kv_cfg, "kv_connector_extra_config", None) or {}
+        sub_names = tuple(
+            str(entry["kv_connector"])
+            for entry in (extra.get("connectors") or ())
+            if isinstance(entry, dict) and entry.get("kv_connector")
+        )
+        return sub_names
+    return (str(connector),)
+
+
+def pd_supports_aux_state_handoff(vllm_config: Any) -> bool:
+    """True when the model persists sub-alignment tail state in Mamba aux slots."""
+    text = _hf_text_config(vllm_config)
+    return bool(getattr(text, "pd_supports_aux_state_handoff", False))
+
+
 def pd_endpoint_satisfies_requirements(vllm_config: Any) -> bool:
     """True when PD is active and its connector satisfies the model declaration."""
     if not is_pd_endpoint(vllm_config):
@@ -36,8 +61,8 @@ def pd_endpoint_satisfies_requirements(vllm_config: Any) -> bool:
     required = pd_required_connectors(vllm_config)
     if not required:
         return True
-    connector = getattr(vllm_config.kv_transfer_config, "kv_connector", None)
-    return connector in required
+    names = _connector_names_from_config(vllm_config)
+    return bool(names) and all(name in required for name in names)
 
 
 def pd_keep_tokens(num_prompt_tokens: int, backoff: int, alignment: int) -> int:
@@ -62,16 +87,27 @@ def check_pd_connector_support(
     *,
     connector_name: str,
     supports_keep_alignment: bool,
+    supports_aux_mamba_states: bool = False,
 ) -> None:
     """Reject a connector that cannot satisfy the model's PD requirements."""
     alignment = pd_handoff_alignment(vllm_config)
-    if alignment > 1 and not supports_keep_alignment:
+    can_carry_aux = supports_aux_mamba_states and pd_supports_aux_state_handoff(
+        vllm_config
+    )
+    if alignment > 1 and not supports_keep_alignment and not can_carry_aux:
         raise ValueError(
             f"{connector_name} cannot honour the model's PD handoff alignment "
             f"{alignment}; it does not implement prefiller keep rounding."
         )
     required = pd_required_connectors(vllm_config)
-    if required and connector_name not in required:
+    if not required:
+        return
+    names = (
+        _connector_names_from_config(vllm_config)
+        if connector_name == "MultiConnector"
+        else (connector_name,)
+    )
+    if not names or not all(name in required for name in names):
         raise ValueError(
             f"{connector_name} cannot satisfy the model's PD transport "
             f"requirements; use one of {sorted(required)}."

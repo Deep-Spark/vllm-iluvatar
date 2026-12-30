@@ -42,7 +42,11 @@ from vllm.distributed.parallel_state import get_pp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+)
 
 from ..ilu_nixl_common.dsv41 import (
     evaluate_pre_quorum,
@@ -2874,10 +2878,6 @@ class IluNixlPushConnectorWorkerMixin(
 
         num_local_groups = len(local_logical_ids)
         group_spec_types = getattr(self, "_group_spec_types", ())
-        replicate_mla = self.use_mla and tp_ratio < 0
-        skip_replicated_mla_follower = (
-            self.use_mla and tp_ratio > 1 and (self.tp_rank % tp_ratio != 0)
-        )
 
         handles = []
         active_rkeys: list[int] = []
@@ -2921,10 +2921,31 @@ class IluNixlPushConnectorWorkerMixin(
                             g < len(plan.source_ranks_per_group)
                             and _remote_tp_rank in plan.source_ranks_per_group[g]
                         )
-                    if skip_replicated_mla_follower:
-                        return False
-                    if replicate_mla:
-                        return True
+                    is_mla_grp = self.use_mla or (
+                        g < len(group_spec_types)
+                        and issubclass(
+                            group_spec_types[g],
+                            (MLAAttentionSpec, SlidingWindowMLASpec),
+                        )
+                    )
+                    if is_mla_grp:
+                        if tp_ratio > 1 and (self.tp_rank % tp_ratio != 0):
+                            return False
+                        if tp_ratio < 0:
+                            return True
+                    elif tp_ratio < 0:
+                        return _remote_tp_rank in plan.all_source_ranks
+                    else:
+                        group_kv_heads = self._group_total_kv_heads(g)
+                        gqa_dup_stride = (
+                            min(tp_ratio, self.world_size // group_kv_heads)
+                            if tp_ratio > 1
+                            and group_kv_heads > 0
+                            and self.world_size > group_kv_heads
+                            else 1
+                        )
+                        if gqa_dup_stride > 1 and (self.tp_rank % gqa_dup_stride != 0):
+                            return False
                     return (
                         g < len(plan.source_ranks_per_group)
                         and _remote_tp_rank in plan.source_ranks_per_group[g]

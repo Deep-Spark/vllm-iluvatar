@@ -30,6 +30,7 @@ from ..ilu_nixl_common.dsv41 import (
     validate_dsv41_peer_handshake,
 )
 from ..ilu_nixl_common.memory_registration import validate_64bit_span
+from ..ilu_nixl_common.pp_topology import is_mtp_layer_name
 from ..ilu_nixl_common.semantic_pairing import (
     align_hma_transfer_regions,
     build_mamba_hma_transfer_routes,
@@ -60,6 +61,47 @@ from .metadata import (
 )
 
 logger = init_logger(__name__)
+
+
+def _select_asymmetric_pull_transfer_group_ids(
+    t_groups: list[Any] | tuple[Any, ...],
+    *,
+    num_remote_groups: int,
+    target_total_layers: int | None = None,
+) -> list[int]:
+    """Select consumer KV groups matching a producer with fewer groups (e.g. no MTP).
+
+    Prefer dropping only draft-only EAGLE/MTP groups so shared target+MTP groups
+    marked ``is_eagle_group=True`` for APC block-drop are never dropped.
+    """
+
+    def _is_draft_only_eagle_group(group: Any) -> bool:
+        if not group.is_eagle_group:
+            return False
+        layer_names = getattr(group, "layer_names", None) or ()
+        return bool(layer_names) and all(
+            is_mtp_layer_name(ln, target_total_layers=target_total_layers)
+            for ln in layer_names
+        )
+
+    transfer_group_ids = [
+        group_id
+        for group_id, group in enumerate(t_groups)
+        if not _is_draft_only_eagle_group(group)
+    ]
+    if len(transfer_group_ids) != num_remote_groups:
+        transfer_group_ids = [
+            group_id
+            for group_id, group in enumerate(t_groups)
+            if not group.is_eagle_group
+        ]
+    if len(transfer_group_ids) != num_remote_groups:
+        raise RuntimeError(
+            "Cannot align producer and consumer KV cache groups: "
+            f"producer={num_remote_groups}, consumer={len(t_groups)}, "
+            f"transferable_consumer={len(transfer_group_ids)}"
+        )
+    return transfer_group_ids
 
 
 @dataclass(frozen=True)
@@ -2296,17 +2338,17 @@ class IluNixlXferPlanMixin:
                         )
         elif len(remote_block_ids) < len(local_block_ids):
             t_groups = transfer_groups_of(self.kv_cache_config)
-            transfer_group_ids = [
-                group_id
-                for group_id, group in enumerate(t_groups)
-                if not group.is_eagle_group
-            ]
-            if len(transfer_group_ids) != len(remote_block_ids):
-                raise RuntimeError(
-                    "Cannot align producer and consumer KV cache groups: "
-                    f"producer={len(remote_block_ids)}, consumer={len(local_block_ids)}, "
-                    f"transferable_consumer={len(transfer_group_ids)}"
-                )
+            hf_text_cfg = getattr(
+                getattr(getattr(self, "vllm_config", None), "model_config", None),
+                "hf_text_config",
+                None,
+            )
+            target_total_layers = getattr(hf_text_cfg, "num_hidden_layers", None)
+            transfer_group_ids = _select_asymmetric_pull_transfer_group_ids(
+                t_groups,
+                num_remote_groups=len(remote_block_ids),
+                target_total_layers=target_total_layers,
+            )
 
         notified_remote_pp_ranks: set[int] = set()
         for remote_key in active_remote_keys:

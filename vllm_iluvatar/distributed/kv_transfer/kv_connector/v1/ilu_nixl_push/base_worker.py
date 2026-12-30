@@ -18,11 +18,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     _is_attention_spec,
+    _is_ssm_spec,
     compute_tp_mapping,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import (
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+    UniformTypeKVCacheSpecs,
+)
 
 from vllm_iluvatar.models.glm5next.state_layout import (
     is_glm5next_config,
@@ -74,6 +79,7 @@ from .metadata import (
     RegionPairing,
     resolve_push_registration_timeout,
 )
+from .registration import _sharded_attention_group_idx, resolve_mamba_aux_sizes
 from .xfer_plan import CompiledXferPlan, compile_xfer_plan, nixl_block_size_ratio
 
 logger = init_logger(__name__)
@@ -102,11 +108,9 @@ class IluNixlPushWorkerMixin:
         kv_cache_config = getattr(self, "kv_cache_config", None)
         for group in getattr(kv_cache_config, "kv_cache_groups", ()):
             layer_names = getattr(group, "layer_names", ())
-            if getattr(group, "is_eagle_group", False) or any(
-                "draft_model" in layer_name
-                or ".mtp_block." in layer_name
-                or ".mtp.layers." in layer_name
-                for layer_name in layer_names
+            is_eagle = bool(getattr(group, "is_eagle_group", False))
+            if is_eagle or any(
+                is_mtp_layer_name(layer_name) for layer_name in layer_names
             ):
                 return True
         return (
@@ -203,16 +207,21 @@ class IluNixlPushWorkerMixin:
         assert self.transfer_topo is not None
         xfer_buffers = self.host_xfer_buffers if self.use_host_buffer else kv_caches
         base_addrs = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
-        base_addr_to_actual_region = {
-            base_addr: region_id for region_id, base_addr in enumerate(base_addrs)
-        }
+        base_addr_to_actual_region: dict[int, int] = {}
+        for region_id, base_addr in enumerate(base_addrs):
+            base_addr_to_actual_region.setdefault(base_addr, region_id)
+        explicit_region_by_layer = (
+            getattr(self, "_explicit_layer_region_id", None) or {}
+        )
         actual_to_virtual = self._actual_to_virtual_region_ids()
 
         layer_region_ids: dict[str, list[int]] = defaultdict(list)
         for layer_name, cache in xfer_buffers.items():
             if self._layer_specs.get(layer_name) is None:
                 continue
-            actual_region_id = base_addr_to_actual_region.get(cache.data_ptr())
+            actual_region_id = explicit_region_by_layer.get(layer_name)
+            if actual_region_id is None:
+                actual_region_id = base_addr_to_actual_region.get(cache.data_ptr())
             if actual_region_id is None:
                 continue
             for region_id in actual_to_virtual[actual_region_id]:
@@ -530,6 +539,31 @@ class IluNixlPushWorkerMixin:
             self.transfer_topo.block_size, nixl_agent_meta.block_size
         )
         tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
+        kv_head_ratio: int | None = None
+        total_kv_heads = getattr(self.transfer_topo, "total_num_kv_heads", 0)
+        if not getattr(self, "use_mla", False) and total_kv_heads > 0:
+            local_kv_heads = max(1, total_kv_heads // self.world_size)
+            remote_kv_heads = max(1, total_kv_heads // remote_tp_size)
+            kv_head_ratio = (
+                remote_kv_heads // local_kv_heads
+                if remote_kv_heads >= local_kv_heads
+                else -(local_kv_heads // remote_kv_heads)
+            )
+        kv_head_ratio_by_region: dict[int, int] = {}
+        region_gids = getattr(self, "region_group_ids", None) or ()
+        if not getattr(self, "use_mla", False) and region_gids:
+            for rid, gid in enumerate(region_gids):
+                if gid < 0:
+                    continue
+                grp_heads = self._group_total_kv_heads(int(gid))
+                if grp_heads > 0:
+                    l_heads = max(1, grp_heads // self.world_size)
+                    r_heads = max(1, grp_heads // remote_tp_size)
+                    kv_head_ratio_by_region[rid] = (
+                        r_heads // l_heads
+                        if r_heads >= l_heads
+                        else -(l_heads // r_heads)
+                    )
         replicated_region_ids = {
             rid
             for rid in range(len(self.block_len_per_layer))
@@ -546,6 +580,8 @@ class IluNixlPushWorkerMixin:
             selected_remote_region_ids=selected_remote_region_ids,
             block_size_ratio=block_size_ratio,
             tp_ratio=tp_ratio,
+            kv_head_ratio=kv_head_ratio,
+            kv_head_ratio_by_region=kv_head_ratio_by_region or None,
             replicated_region_ids=replicated_region_ids,
             hybrid_mla_mamba=hybrid_mla_mamba,
             group_spec_types=getattr(self, "_group_spec_types", ()),
@@ -603,6 +639,114 @@ class IluNixlPushWorkerMixin:
             require_glm_state=is_glm5next_config(getattr(self, "vllm_config", None)),
         )
 
+    def _group_total_kv_heads(self, group_idx: int) -> int:
+        """Resolve total KV head count across TP for attention group ``group_idx``."""
+        group_spec_types = getattr(self, "_group_spec_types", ())
+        if 0 <= group_idx < len(group_spec_types):
+            spec_type = group_spec_types[group_idx]
+            if issubclass(spec_type, (MLAAttentionSpec, SlidingWindowMLASpec)):
+                return 1
+            if _is_ssm_spec(spec_type):
+                return 0
+        kv_cfg = getattr(self, "kv_cache_config", None)
+        groups = getattr(kv_cfg, "kv_cache_groups", None) or ()
+        if 0 <= group_idx < len(groups):
+            spec = groups[group_idx].kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs) and spec.kv_cache_specs:
+                spec = next(iter(spec.kv_cache_specs.values()))
+            if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
+                return 1
+            spec_total = getattr(spec, "total_num_kv_heads", None)
+            if spec_total is not None and int(spec_total) > 0:
+                return int(spec_total)
+            local_heads = int(getattr(spec, "num_kv_heads", 0) or 0)
+            if local_heads > 1:
+                # Multiple local KV heads per TP rank implies no TP duplication.
+                return local_heads * int(getattr(self, "world_size", 1) or 1)
+        return int(getattr(self.transfer_topo, "total_num_kv_heads", 0) or 0)
+
+    def _region_attention_group_idx(
+        self,
+        region_id: int,
+        fallback_group_idx: int | None,
+    ) -> int | None:
+        """Return the attention group index owning ``region_id``."""
+        group_spec_types = getattr(self, "_group_spec_types", ())
+        region_gids = getattr(self, "region_group_ids", None)
+        if region_gids is not None and 0 <= region_id < len(region_gids):
+            gid = int(region_gids[region_id])
+            if 0 <= gid < len(group_spec_types) and _is_attention_spec(
+                group_spec_types[gid]
+            ):
+                return gid
+        return fallback_group_idx
+
+    def _region_rank_offset_factor(
+        self,
+        plan: Any,
+        reg_group: int | None,
+        nixl_agent_meta: IluNixlPushAgentMetadata,
+    ) -> int:
+        """Compute per-group head offset factor for ``P_TP > D_TP`` writes."""
+        default_factor = int(getattr(plan, "rank_offset_factor", 0) or 0)
+        if reg_group is None or self.transfer_topo is None:
+            return default_factor
+        remote_tp_size = getattr(nixl_agent_meta, "tp_size", None)
+        if remote_tp_size is None:
+            engine_id = getattr(nixl_agent_meta, "engine_id", None)
+            get_info = getattr(self.transfer_topo, "get_engine_info", None)
+            if engine_id and callable(get_info):
+                with suppress(KeyError, ValueError):
+                    engine_info = get_info(engine_id)
+                    remote_tp_size = getattr(engine_info, "remote_tp_size", None)
+        if not remote_tp_size:
+            return default_factor
+        tp_ratio = self.transfer_topo.tp_ratio(int(remote_tp_size))
+        if tp_ratio <= 1:
+            return default_factor
+        group_kv_heads = self._group_total_kv_heads(reg_group)
+        if group_kv_heads <= 0:
+            return default_factor
+        dup_stride = (
+            min(tp_ratio, self.world_size // group_kv_heads)
+            if self.world_size > group_kv_heads
+            else 1
+        )
+        return (self.tp_rank % tp_ratio) // dup_stride
+
+    def _fa_desc_group_ids(
+        self, num_fa_descs: int, fallback_group_idx: int | None
+    ) -> list[int | None]:
+        """Map each FA descriptor index ``0..num_fa_descs-1`` to its attention group."""
+        if num_fa_descs <= 0:
+            return []
+        xfer_indices = getattr(self, "_transfer_layer_region_indices", ())
+        region_num_blocks = getattr(self, "region_num_blocks", None)
+        if xfer_indices and region_num_blocks:
+            region_order = list(xfer_indices)
+            counts = [int(region_num_blocks[i]) for i in region_order]
+        elif region_num_blocks:
+            # Upstream _build_fa_local builds descriptors across all regions
+            # (0..num_regions-1) including SSM placeholders when layer-name
+            # routing is inactive; try full region order first.
+            region_order = list(range(len(region_num_blocks)))
+            counts = [int(region_num_blocks[i]) for i in region_order]
+            if sum(counts) != num_fa_descs:
+                ssm_set = set(getattr(self, "_ssm_region_indices", None) or ())
+                region_order = [
+                    i for i in range(len(region_num_blocks)) if i not in ssm_set
+                ]
+                counts = [int(region_num_blocks[i]) for i in region_order]
+        else:
+            return [fallback_group_idx] * num_fa_descs
+        if sum(counts) != num_fa_descs:
+            return [fallback_group_idx] * num_fa_descs
+        out: list[int | None] = []
+        for rid, count in zip(region_order, counts):
+            gid = self._region_attention_group_idx(rid, fallback_group_idx)
+            out.extend([gid] * count)
+        return out
+
     def _remote_transfer_regions(
         self,
         engine_id: str,
@@ -628,11 +772,14 @@ class IluNixlPushWorkerMixin:
             ]
 
         assert self.transfer_topo is not None
-        fa_group_idx = next(
-            i for i, t in enumerate(self._group_spec_types) if _is_attention_spec(t)
-        )
+        fa_group_idx = _sharded_attention_group_idx(self._group_spec_types)
         plan = self.tp_mappings[engine_id]
-        split_reads = len(plan.source_ranks_per_group[fa_group_idx])
+        default_split_reads = (
+            len(plan.source_ranks_per_group[fa_group_idx])
+            if fa_group_idx is not None
+            and fa_group_idx < len(plan.source_ranks_per_group)
+            else 0
+        )
         block_size_ratio = self.transfer_topo.block_size_ratio(
             nixl_agent_meta.block_size
         )
@@ -642,37 +789,200 @@ class IluNixlPushWorkerMixin:
             selected_local_region_ids, selected_remote_region_ids
         ):
             replicated = self._is_region_replicated(local_region_id)
+            reg_group = self._region_attention_group_idx(local_region_id, fa_group_idx)
+            split_reads = (
+                len(plan.source_ranks_per_group[reg_group])
+                if reg_group is not None
+                and reg_group < len(plan.source_ranks_per_group)
+                else default_split_reads
+            )
             local_block_len = self.block_len_per_layer[local_region_id]
             remote_kv_block_len = local_block_len // block_size_ratio
             if block_size_ratio > 1:
                 local_block_len = remote_kv_block_len
 
-            num_reads = 1 if replicated else split_reads
-            rank_offset = (
-                0 if replicated else plan.rank_offset_factor * remote_kv_block_len
-            )
+            if replicated or split_reads == 0:
+                num_reads = 1
+                rank_offset = 0
+            else:
+                num_reads = split_reads
+                rank_offset = (
+                    self._region_rank_offset_factor(plan, reg_group, nixl_agent_meta)
+                    * remote_kv_block_len
+                )
             regions.append(
                 (remote_region_id, local_block_len // num_reads, rank_offset)
             )
         return regions
 
-    def _mamba_pages_carry_ple_window(self) -> bool:
-        specs = getattr(self, "_layer_specs", None) or {}
-        for spec in specs.values():
-            layer_specs = (
-                spec.kv_cache_specs.values()
-                if isinstance(spec, UniformTypeKVCacheSpecs)
-                else (spec,)
+    def _build_mamba_local(self, base_addresses: list[int]) -> np.ndarray:
+        aux_sizes = resolve_mamba_aux_sizes(self)
+        if not aux_sizes:
+            return super()._build_mamba_local(base_addresses)
+        assert base_addresses, "Local KV cache base addresses must not be empty."
+        assert self._conv_decomp is not None
+        conv_offsets = self._conv_decomp.local_conv_offsets
+        conv_size, ssm_size = self._mamba_ssm_size
+        num_blocks = self._logical_num_blocks
+        physical_per_logical = self._physical_blocks_per_logical_kv_block
+        device_id = self.device_id
+        block_arange = np.arange(num_blocks, dtype=np.uint64)
+        parts: list[np.ndarray] = []
+
+        region_indices = (
+            self._ssm_region_indices
+            if getattr(self, "_ssm_region_indices", None) is not None
+            else range(len(base_addresses))
+        )
+        for i in region_indices:
+            base_addr = base_addresses[i]
+            block_stride = self.block_stride_per_layer[i] * physical_per_logical
+            blk_addrs = base_addr + block_arange * block_stride
+            for off, sz in conv_offsets:
+                parts.append(self._stack_descs(blk_addrs + off, sz, device_id))
+            parts.append(self._stack_descs(blk_addrs + conv_size, ssm_size, device_id))
+            aux_off = conv_size + ssm_size
+            for aux_sz in aux_sizes:
+                parts.append(self._stack_descs(blk_addrs + aux_off, aux_sz, device_id))
+                aux_off += aux_sz
+
+        if (region_index := self._ple_region_index) is not None:
+            block_len = self.block_len_per_layer[region_index] * physical_per_logical
+            block_stride = (
+                self.block_stride_per_layer[region_index] * physical_per_logical
             )
-            for layer_spec in layer_specs:
-                if (
-                    isinstance(layer_spec, MambaSpec)
-                    and len(getattr(layer_spec, "shapes", ())) > 2
-                ):
-                    return True
-        cfg = getattr(self, "vllm_config", None)
-        text = getattr(getattr(cfg, "model_config", None), "hf_text_config", None)
-        return bool(list(getattr(text, "ple_layer_ids", None) or []))
+            block_addrs = base_addresses[region_index] + block_arange * block_stride
+            parts.append(self._stack_descs(block_addrs, block_len, self.device_id))
+
+        return np.concatenate(parts) if parts else np.empty((0, 3), dtype=np.uint64)
+
+    def _build_local_splits_from_plan(
+        self,
+        plan: Any,
+        src_blocks_data: np.ndarray,
+        num_fa_descs: int,
+        block_size_ratio: int = 1,
+    ):
+        aux_sizes = resolve_mamba_aux_sizes(self)
+        attn_groups = [
+            i for i, t in enumerate(self._group_spec_types) if _is_attention_spec(t)
+        ]
+        first_attn_idx = attn_groups[0] if attn_groups else None
+        fa_idx = _sharded_attention_group_idx(self._group_spec_types)
+        fa_ranks = (
+            plan.source_ranks_per_group[fa_idx]
+            if fa_idx is not None and fa_idx < len(plan.source_ranks_per_group)
+            else ()
+        )
+        fa_num_splits = len(fa_ranks)
+        num_targets = len(plan.all_source_ranks)
+        uniform_attn_splits = (
+            len(
+                {
+                    tuple(plan.source_ranks_per_group[g])
+                    for g in attn_groups
+                    if g < len(plan.source_ranks_per_group)
+                }
+            )
+            <= 1
+        )
+        if (
+            not aux_sizes
+            and uniform_attn_splits
+            and fa_idx is not None
+            and fa_idx == first_attn_idx
+            and fa_num_splits == num_targets
+            and fa_num_splits > 0
+        ):
+            yield from super()._build_local_splits_from_plan(
+                plan, src_blocks_data, num_fa_descs, block_size_ratio
+            )
+            return
+        has_ssm_descs = num_fa_descs < len(src_blocks_data)
+        ssm_idx = next(
+            (i for i, t in enumerate(self._group_spec_types) if _is_ssm_spec(t)),
+            None,
+        )
+        ssm_num_splits = (
+            len(plan.source_ranks_per_group[ssm_idx])
+            if has_ssm_descs and ssm_idx is not None
+            else 0
+        )
+        fa_desc_replicated = self._fa_desc_replicated(num_fa_descs)
+        fa_desc_groups = self._fa_desc_group_ids(num_fa_descs, fa_idx)
+        sharded_desc_end = len(src_blocks_data) - (
+            self._logical_num_blocks if self._ple_region_index is not None else 0
+        )
+        assert num_fa_descs <= sharded_desc_end
+        if num_fa_descs < sharded_desc_end:
+            assert ssm_num_splits > 0, (
+                "Non-FA sharded descriptors require at least one SSM target rank"
+            )
+        max_fa_splits = max(
+            (
+                len(plan.source_ranks_per_group[g])
+                for g in set(fa_desc_groups)
+                if g is not None and g < len(plan.source_ranks_per_group)
+            ),
+            default=fa_num_splits,
+        )
+        assert block_size_ratio == 1 or max_fa_splits <= 1 or all(fa_desc_replicated), (
+            "Head-sharded attention reads with P_TP > D_TP and heterogeneous "
+            "block sizes are not supported"
+        )
+
+        num_sharded_sub = 0
+        total_ssm_sub = 0
+        num_logical = getattr(self, "_logical_num_blocks", 0)
+        if aux_sizes and num_fa_descs < sharded_desc_end:
+            assert self._conv_decomp is not None
+            num_sharded_sub = len(self._conv_decomp.local_conv_offsets) + 1
+            total_ssm_sub = num_sharded_sub + len(aux_sizes)
+        src_blocks_list = src_blocks_data.tolist()
+        group_rank_maps: dict[int | None, tuple[int, dict[int, int]]] = {}
+        for g in set(fa_desc_groups) | {fa_idx}:
+            ranks = (
+                plan.source_ranks_per_group[g]
+                if g is not None and g < len(plan.source_ranks_per_group)
+                else ()
+            )
+            group_rank_maps[g] = (len(ranks), {r: slot for slot, r in enumerate(ranks)})
+
+        for p_idx, p_rank in enumerate(plan.all_source_ranks):
+            slot_by_group: dict[int | None, tuple[int, int]] = {}
+            for g, (g_splits, rank_to_slot) in group_rank_maps.items():
+                if g_splits == 0:
+                    g_slot = 0
+                elif p_rank in rank_to_slot:
+                    g_slot = rank_to_slot[p_rank]
+                else:
+                    g_slot = (p_idx * g_splits) // num_targets
+                slot_by_group[g] = (g_splits, g_slot)
+            handle: list[tuple[int, int, int]] = []
+            for j, (addr, local_len, dev) in enumerate(src_blocks_list):
+                if j < num_fa_descs:
+                    g_splits, g_slot = slot_by_group[fa_desc_groups[j]]
+                    if fa_desc_replicated[j] or g_splits == 0:
+                        handle.append((addr, local_len, dev))
+                    else:
+                        chunk = local_len // g_splits
+                        handle.append((addr + g_slot * chunk, chunk, dev))
+                elif j < sharded_desc_end:
+                    if total_ssm_sub > 0:
+                        ssm_sub = ((j - num_fa_descs) // num_logical) % total_ssm_sub
+                        if ssm_sub < num_sharded_sub:
+                            chunk = local_len // ssm_num_splits
+                            handle.append((addr + p_idx * chunk, chunk, dev))
+                        else:
+                            # Trailing MambaSpec states (e.g. PLE window, QSA carry)
+                            # are TP-replicated and transfer in full.
+                            handle.append((addr, local_len, dev))
+                    else:
+                        chunk = local_len // ssm_num_splits
+                        handle.append((addr + p_idx * chunk, chunk, dev))
+                else:
+                    handle.append((addr, local_len, dev))
+            yield handle
 
     def _build_pp_mamba_remote(
         self,
@@ -683,6 +993,16 @@ class IluNixlPushWorkerMixin:
         if not selected_remote_region_ids:
             return np.empty((0, 3), dtype=np.uint64)
         assert self.transfer_topo is not None and self._conv_decomp is not None
+        local_aux_sizes = resolve_mamba_aux_sizes(self)
+        remote_aux_sizes = tuple(
+            int(x) for x in (getattr(nixl_agent_meta, "mamba_aux_sizes", None) or ())
+        )
+        if local_aux_sizes != remote_aux_sizes:
+            raise ValueError(
+                "Incompatible Push auxiliary Mamba state layout: "
+                f"local mamba_aux_sizes={local_aux_sizes}, "
+                f"remote mamba_aux_sizes={remote_aux_sizes}."
+            )
         local_conv_bytes = self._mamba_ssm_size[0]
         remote_conv_bytes = nixl_agent_meta.ssm_sizes[0]
         if local_conv_bytes * self.world_size != remote_conv_bytes * remote_tp_size:
@@ -694,6 +1014,7 @@ class IluNixlPushWorkerMixin:
             )
         tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
         local_offset = self.tp_rank % max(tp_ratio, 1)
+        skip_aux = tp_ratio > 1 and local_offset != 0
         conv_offsets = self._conv_decomp.remote_conv_offsets(local_offset, tp_ratio)
         ssm_size = (
             self._mamba_ssm_size[1] if tp_ratio >= 1 else nixl_agent_meta.ssm_sizes[1]
@@ -730,18 +1051,15 @@ class IluNixlPushWorkerMixin:
             parts.append(
                 self._stack_descs(ssm_addrs, ssm_size, nixl_agent_meta.device_id)
             )
-            if virtual_packed and region is not None:
-                remote_tail = (
-                    int(region.block_len)
-                    - int(nixl_agent_meta.ssm_sizes[0])
-                    - int(nixl_agent_meta.ssm_sizes[1])
-                )
-                if remote_tail > 0 and self._mamba_pages_carry_ple_window():
-                    raise RuntimeError(
-                        "IluNixlPushConnector does not transfer packed mamba "
-                        f"page tails (region={region_id} tail={remote_tail}B). "
-                        "Use IluNixlConnector for Qwen4 PLE windows."
+            if not skip_aux:
+                aux_off = nixl_agent_meta.ssm_sizes[0] + nixl_agent_meta.ssm_sizes[1]
+                for aux_sz in local_aux_sizes:
+                    parts.append(
+                        self._stack_descs(
+                            block_addrs + aux_off, aux_sz, nixl_agent_meta.device_id
+                        )
                     )
+                    aux_off += aux_sz
         return np.concatenate(parts) if parts else np.empty((0, 3), dtype=np.uint64)
 
     def _register_pp_remote_xfer_handle(
@@ -938,13 +1256,20 @@ class IluNixlPushWorkerMixin:
             .get(engine_id, {})
             .get(remote_key)
         )
+        xfer_indices = getattr(self, "_transfer_layer_region_indices", ())
+        tp_ratio = self.transfer_topo.tp_ratio(remote_info.remote_tp_size)
+        skip_mamba_aux = tp_ratio > 1 and (self.tp_rank % tp_ratio != 0)
         compiled = compile_xfer_plan(
             local_num_blocks=self.dst_num_blocks[self.engine_id],
             remote_num_blocks=self.dst_num_blocks[engine_id],
             local_physical_per_logical=self._physical_blocks_per_logical_kv_block,
             remote_physical_per_logical=remote_info.remote_physical_blocks_per_logical,
             block_size_ratio=block_size_ratio,
-            num_local_fa_regions=int(getattr(self, "num_regions", 0)),
+            num_local_fa_regions=(
+                len(xfer_indices)
+                if xfer_indices
+                else int(getattr(self, "num_regions", 0))
+            ),
             num_remote_fa_regions=num_remote_fa,
             group_spec_types=getattr(self, "_group_spec_types", ()),
             conv_decomp=getattr(self, "_conv_decomp", None),
@@ -966,6 +1291,8 @@ class IluNixlPushWorkerMixin:
             pairings=pairings,
             local_region_ids_by_group=local_groups,
             remote_region_ids_by_group=remote_groups,
+            num_mamba_aux_states=len(resolve_mamba_aux_sizes(self)),
+            skip_mamba_aux=skip_mamba_aux,
         )
         if not hasattr(self, "_compiled_xfer_plans"):
             self._compiled_xfer_plans = {}

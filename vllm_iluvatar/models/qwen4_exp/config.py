@@ -16,9 +16,14 @@ _QSA_CONFIG_FIELDS = (
     "indexer_compress_ratio",
 )
 
-# Pull connectors that copy the packed GDN PLE window. Qwen4 PD resumes need
-# one of them, so the model declares the allowed connector names here.
-_QWEN4_PD_CONNECTORS = ("IluNixlConnector", "IluNixlPullConnector")
+# Connectors that copy the packed GDN PLE window (Pull via aligned keep
+# rounding, Push/Mooncake via multi-state Mamba aux regions + QSA tail carry).
+_QWEN4_PD_CONNECTORS = (
+    "IluNixlConnector",
+    "IluNixlPullConnector",
+    "IluNixlPushConnector",
+    "IluMooncakeStoreConnector",
+)
 
 
 def _strip_mrope(*rope_dicts: dict[str, Any] | None) -> None:
@@ -204,6 +209,11 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
     def pd_required_connectors(self) -> tuple[str, ...]:
         """Connectors that can carry the packed GDN PLE window."""
         return _QWEN4_PD_CONNECTORS
+
+    @property
+    def pd_supports_aux_state_handoff(self) -> bool:
+        """Push/Mooncake connectors transfer sub-group QSA tail carry in Mamba aux."""
+        return True
 
 
 class Qwen4MoeTextConfig(Qwen4ExpTextConfig):

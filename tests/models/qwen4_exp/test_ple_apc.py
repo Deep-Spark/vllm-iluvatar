@@ -668,3 +668,58 @@ def test_deterministic_ar_ctx_scopes_and_restores_communicator(monkeypatch) -> N
         qwen4_model._deterministic_ar_ctx(True),
     ):
         pass
+
+
+def test_non_first_pp_raw_input_ids_buffer_persists_for_full_cudagraph(
+    monkeypatch,
+) -> None:
+    """Non-first PP stages with PLE stage raw_input_ids in-place for FULL replay."""
+    monkeypatch.setattr(
+        MambaHybridModelState,
+        "prepare_dummy_inputs",
+        lambda self, num_reqs, num_tokens: {},
+    )
+    monkeypatch.setattr(
+        MambaHybridModelState,
+        "prepare_inputs",
+        lambda self, input_batch, req_states: {},
+    )
+    state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
+    state.ple = object()
+    state._ple_state_indices_ready = True
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
+    state.ngram_ctx_len = 2
+    state.ngram_eos_token_id = 42
+    state.device = torch.device("cpu")
+    state._state_indices_buf = torch.full((4,), -1, dtype=torch.int32)
+    state._query_start_loc_buf = torch.zeros(5, dtype=torch.int32)
+    state._ngram_ctx_buf = torch.full((4, 2), 42, dtype=torch.int32)
+    state._ple_idx_buf = torch.zeros((1, 4), dtype=torch.int32)
+    state._ple_start_buf = torch.zeros(4, dtype=torch.long)
+    state._ple_has_initial_state_buf = torch.zeros(4, dtype=torch.uint8)
+    state._raw_input_ids_buf = torch.full((8,), 99, dtype=torch.int32)
+    state._build_ngram_context = lambda slots, starts, all_token_ids, out: out.fill_(7)
+
+    captured = state.prepare_dummy_inputs(4, 4)
+    captured_ptr = captured["raw_input_ids"].data_ptr()
+    assert captured["raw_input_ids"].tolist() == [0, 0, 0, 0]
+
+    input_batch = SimpleNamespace(
+        num_reqs=3,
+        num_reqs_after_padding=4,
+        num_tokens_after_padding=4,
+        input_ids=torch.tensor([11, 22, 33], dtype=torch.int32),
+        idx_mapping=torch.tensor([0, 1, 2], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2, 3, 3], dtype=torch.int32),
+    )
+    req_states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(
+            gpu=torch.tensor([0, 5, 0, 0], dtype=torch.int32)
+        ),
+        all_token_ids=SimpleNamespace(gpu=torch.zeros((4, 8), dtype=torch.int32)),
+    )
+    live = state.prepare_inputs(input_batch, req_states)
+    assert live["raw_input_ids"].data_ptr() == captured_ptr
+    assert live["raw_input_ids"].tolist() == [11, 22, 33, 0]
+    assert captured["raw_input_ids"].tolist() == [11, 22, 33, 0]
+    assert live["ple_has_initial_state"].tolist() == [0, 1, 0, 0]

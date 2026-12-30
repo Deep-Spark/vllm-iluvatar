@@ -78,6 +78,60 @@ def test_compressed_key_page_is_unpadded_without_prefix_caching() -> None:
     assert spec.page_size_bytes == (BLOCK_SIZE // COMPRESS_RATIO * INDEX_HEAD_DIM * 2)
 
 
+def test_compressed_key_page_is_unpadded_for_kv_connector_without_prefix_caching() -> (
+    None
+):
+    vllm_config = _vllm_config(enable_prefix_caching=False)
+    vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="IluNixlPushConnector",
+        kv_role="kv_producer",
+    )
+    spec = _compressed_key_cache(vllm_config, "qsa.0").get_kv_cache_spec(vllm_config)
+
+    main_spec = _main_kv_spec()
+    assert spec.page_size_padded is None
+    assert spec.page_size_bytes == (BLOCK_SIZE // COMPRESS_RATIO * INDEX_HEAD_DIM * 2)
+    aligned_mamba = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((4, 64), (2, 16, 16)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+        page_size_padded=main_spec.page_size_bytes,
+    )
+    unified = unify_kv_cache_spec_page_size(
+        {"attn": main_spec, "mamba": aligned_mamba, "compressed": spec}
+    )
+    page_ratio = main_spec.page_size_bytes // spec.page_size_bytes
+    assert unified["attn"].block_size == BLOCK_SIZE
+    assert unified["mamba"].block_size == BLOCK_SIZE
+    assert unified["compressed"].block_size == BLOCK_SIZE * page_ratio
+    assert unified["compressed"].page_size_bytes == main_spec.page_size_bytes
+
+
+def test_compressed_key_page_is_padded_for_kv_connector_with_prefix_caching() -> None:
+    vllm_config = _vllm_config(enable_prefix_caching=True)
+    vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="IluNixlPushConnector",
+        kv_role="kv_producer",
+    )
+    spec = _compressed_key_cache(vllm_config, "qsa.0").get_kv_cache_spec(vllm_config)
+
+    main_spec = _main_kv_spec()
+    assert spec.page_size_padded == main_spec.page_size_bytes
+    assert spec.page_size_bytes == main_spec.page_size_bytes
+    aligned_mamba = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((4, 64), (2, 16, 16)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+        page_size_padded=main_spec.page_size_bytes,
+    )
+    unified = unify_kv_cache_spec_page_size(
+        {"attn": main_spec, "mamba": aligned_mamba, "compressed": spec}
+    )
+    assert {s.block_size for s in unified.values()} == {BLOCK_SIZE}
+
+
 def test_compressed_key_page_matches_main_kv_page_with_prefix_caching() -> None:
     vllm_config = _vllm_config(enable_prefix_caching=True)
     spec = _compressed_key_cache(vllm_config, "qsa.0").get_kv_cache_spec(vllm_config)
@@ -134,11 +188,28 @@ def test_prefix_caching_accepts_ple() -> None:
     _verify_prefix_caching_support(vllm_config)
 
 
-def test_prefix_caching_is_rejected_with_kv_connector() -> None:
-    vllm_config = _vllm_config(enable_prefix_caching=True)
-    vllm_config.kv_transfer_config = object()
-    with pytest.raises(NotImplementedError, match="KV"):
+def test_prefix_caching_accepts_kv_connector() -> None:
+    from vllm_iluvatar.models.qwen4_exp.attention import Qwen4ExpQSAIxformerBackend
+    from vllm_iluvatar.models.qwen4_exp.qsa_cache import QSAStateBackend
+
+    for kv_role in ("kv_producer", "kv_consumer"):
+        vllm_config = _vllm_config(enable_prefix_caching=True)
+        vllm_config.kv_transfer_config = SimpleNamespace(
+            kv_connector="IluNixlPushConnector",
+            kv_role=kv_role,
+        )
         _verify_prefix_caching_support(vllm_config)
+
+    pull_apc_config = _vllm_config(enable_prefix_caching=True)
+    pull_apc_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="IluNixlConnector",
+        kv_role="kv_consumer",
+    )
+    with pytest.raises(NotImplementedError, match="Pull PD"):
+        _verify_prefix_caching_support(pull_apc_config)
+
+    assert Qwen4ExpQSAIxformerBackend.supports_kv_connector() is True
+    assert QSAStateBackend.supports_kv_connector() is True
 
 
 def test_prefix_caching_is_rejected_with_prefix_match_unit() -> None:

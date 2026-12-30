@@ -12,7 +12,17 @@ from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
-from vllm.distributed import get_pp_group, get_tp_group
+from vllm.distributed import (
+    get_ep_group,
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+)
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+from vllm.model_executor.layers.fused_moe.utils import (
+    resolve_layer_fused_shared_expert,
+)
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -23,6 +33,9 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
     get_temporal_copy_spec,
+)
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    get_quark_ocp_mx_group_size,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -46,6 +59,7 @@ from vllm.model_executor.models.qwen3_next import (
     Qwen3NextAttention,
     Qwen3NextMLP,
     Qwen3NextSparseMoeBlock,
+    _should_replicate_misaligned_shared_expert,
 )
 from vllm.model_executor.models.qwen3_vl import (
     Qwen3_VisionTransformer,
@@ -55,6 +69,7 @@ from vllm.model_executor.models.qwen3_vl import (
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
+    PPMissingLayer,
     StageMissingLayer,
     WeightsMapper,
     _merge_multimodal_embeddings,
@@ -70,6 +85,9 @@ from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+    IluFusedMoEEP,
+)
 
 from .attention import Qwen4ExpQSAAttention
 from .config import Qwen4ExpConfig, Qwen4ExpTextConfig
@@ -77,35 +95,52 @@ from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .indexer import QSAPoolCarry
 from .loading import verify_quantized_weights_loaded
 from .ple import Qwen4ExpPLELayer
-from .ple_utils import ple_conv_window_state_shape
+from .ple_utils import (
+    assign_gdn_host_layer_ids,
+    is_kv_producer_only,
+    ixformer_supports_req_indexed_block_table,
+    ple_conv_window_state_shape,
+    qsa_carry_window_state_shape,
+    resolve_num_speculative_tokens,
+    uses_qsa_carry_pd_connector,
+)
 
 
 class _Qwen4ExpGDNStateMixin:
-    """Add the PLE convolution window as a third state in each GDN page."""
+    """Add PLE conv-window and PD QSA tail-carry views in each GDN page."""
 
+    _base_state_count: int = 2
     ple_window_shape: tuple[int, int] | None = None
     ple_window_dtype: torch.dtype | None = None
     hosts_ple_window = False
+    qsa_carry_shape: tuple[int, int] | None = None
+    qsa_carry_dtype: torch.dtype | None = None
+    hosts_qsa_carry = False
     _gdn_internal_state_view = False
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
-        shapes = tuple(super().get_state_shape())
-        if self.ple_window_shape is None or self._gdn_internal_state_view:
-            return shapes
-        return (*shapes, self.ple_window_shape)
+        shapes = list(super().get_state_shape())
+        if self._gdn_internal_state_view:
+            return tuple(shapes)
+        if self.ple_window_shape is not None:
+            shapes.append(self.ple_window_shape)
+        if self.qsa_carry_shape is not None:
+            shapes.append(self.qsa_carry_shape)
+        return tuple(shapes)
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
-        dtypes = tuple(super().get_state_dtype())
-        if self.ple_window_shape is None or self._gdn_internal_state_view:
-            return dtypes
-        assert self.ple_window_dtype is not None
-        return (*dtypes, self.ple_window_dtype)
+        dtypes = list(super().get_state_dtype())
+        if self._gdn_internal_state_view:
+            return tuple(dtypes)
+        if self.ple_window_shape is not None:
+            assert self.ple_window_dtype is not None
+            dtypes.append(self.ple_window_dtype)
+        if self.qsa_carry_shape is not None:
+            assert self.qsa_carry_dtype is not None
+            dtypes.append(self.qsa_carry_dtype)
+        return tuple(dtypes)
 
     def _warmup_prefill_kernels(self, *args, **kwargs) -> None:
-        # Upstream GDN owns only the first two states and unpacks their dtypes
-        # as a fixed pair during warmup. Keep the extra PLE declaration visible
-        # to vLLM cache allocation while presenting the native pair inside that
-        # GDN implementation detail.
         self._gdn_internal_state_view = True
         try:
             super()._warmup_prefill_kernels(*args, **kwargs)
@@ -118,17 +153,28 @@ class _Qwen4ExpGDNStateMixin:
 
         if self.ple_window_shape is None:
             raise RuntimeError("PLE window state is not installed")
-        return self.kv_cache[2]
+        return self.kv_cache[self._base_state_count]
+
+    @property
+    def qsa_carry_window(self) -> torch.Tensor:
+        """The ``[num_blocks, carry_rows, indexer_head_dim]`` QSA carry view."""
+
+        if self.qsa_carry_shape is None:
+            raise RuntimeError("QSA carry state is not installed")
+        return self.kv_cache[
+            self._base_state_count + int(self.ple_window_shape is not None)
+        ]
 
 
 _QWEN4_EXP_GDN_STATE_CLASSES: dict[type, type] = {}
 
 
 def _install_ple_window_states(model: nn.Module, vllm_config: VllmConfig) -> None:
-    """Install and assign the GDN-page-backed state used by every PLE layer."""
+    """Install GDN-page-backed PLE conv-window and PD QSA tail-carry states."""
 
-    shape = ple_conv_window_state_shape(vllm_config)
-    if shape is None:
+    ple_shape = ple_conv_window_state_shape(vllm_config)
+    qsa_shape = qsa_carry_window_state_shape(vllm_config)
+    if ple_shape is None and qsa_shape is None:
         return
 
     gdn_layers = sorted(
@@ -139,9 +185,17 @@ def _install_ple_window_states(model: nn.Module, vllm_config: VllmConfig) -> Non
         ),
         key=lambda module: int(module.layer_idx),
     )
-    ple_layers = sorted(
-        (module for module in model.modules() if isinstance(module, Qwen4ExpPLELayer)),
-        key=lambda module: int(module.layer_idx),
+    ple_layers = (
+        sorted(
+            (
+                module
+                for module in model.modules()
+                if isinstance(module, Qwen4ExpPLELayer)
+            ),
+            key=lambda module: int(module.layer_idx),
+        )
+        if ple_shape is not None
+        else []
     )
     if len(ple_layers) > len(gdn_layers):
         raise ValueError(
@@ -160,13 +214,47 @@ def _install_ple_window_states(model: nn.Module, vllm_config: VllmConfig) -> Non
                 {"__module__": __name__},
             )
             _QWEN4_EXP_GDN_STATE_CLASSES[base_cls] = state_cls
+        base_state_count = len(layer.get_state_shape())
         layer.__class__ = state_cls
-        layer.ple_window_shape = shape
-        layer.ple_window_dtype = dtype
+        layer._base_state_count = base_state_count
+        layer.ple_window_shape = ple_shape
+        layer.ple_window_dtype = dtype if ple_shape is not None else None
+        layer.qsa_carry_shape = qsa_shape
+        layer.qsa_carry_dtype = torch.bfloat16 if qsa_shape is not None else None
 
-    for ple_layer, host in zip(ple_layers, gdn_layers):
-        ple_layer.state_host = host
-        host.hosts_ple_window = True
+    gdn_by_idx = {int(layer.layer_idx): layer for layer in gdn_layers}
+    if ple_layers:
+        text_config = vllm_config.model_config.hf_text_config
+        layer_types = getattr(text_config, "layer_types", None)
+        if layer_types:
+            gdn_global = [
+                i for i, t in enumerate(layer_types) if t == "linear_attention"
+            ]
+            ple_global = sorted(
+                int(i) - 1 for i in (getattr(text_config, "ple_layer_ids", None) or ())
+            )
+            host_map = assign_gdn_host_layer_ids(
+                ple_global, gdn_global, prefer_same=True
+            )
+        else:
+            host_map = assign_gdn_host_layer_ids(
+                [int(p.layer_idx) for p in ple_layers],
+                gdn_by_idx.keys(),
+                prefer_same=True,
+            )
+        for ple_layer in ple_layers:
+            ple_idx = int(ple_layer.layer_idx)
+            host_idx = host_map[ple_idx]
+            host = gdn_by_idx.get(host_idx)
+            if host is None:
+                raise ValueError(
+                    f"Qwen4Exp PLE layer {ple_idx} requires canonical GDN host "
+                    f"layer {host_idx} on the same PP rank "
+                    f"(local GDN layers: {sorted(gdn_by_idx)}). "
+                    "Adjust VLLM_PP_LAYER_PARTITION."
+                )
+            ple_layer.state_host = host
+            host.hosts_ple_window = True
 
 
 def _remap_qsa_cache_scale_name(
@@ -243,19 +331,147 @@ _HC_WEIGHTS_MAPPER = WeightsMapper(
 )
 
 
-class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
-    """Qwen3Next MoE with Qwen4Exp HC validation."""
+class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock, IluFusedMoEEP):
+    """Qwen3Next MoE with TP-replicated HC activations and Iluvatar DP/EP."""
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
-        parallel_config = vllm_config.parallel_config
-        if parallel_config.use_sequence_parallel_moe:
-            raise NotImplementedError(
-                "Qwen4Exp HC does not support sequence-parallel MoE"
-            )
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self.gate.use_fp32_router_gate = bool(ilu_envs.VLLM_ILU_FP32_ROUTER_GATE)
+        nn.Module.__init__(self)
         config = vllm_config.model_config.hf_text_config
+        parallel_config = vllm_config.parallel_config
+        quant_config = vllm_config.quant_config
+
+        self.tp_size = get_tensor_model_parallel_world_size()
+        self.ep_group = get_ep_group().device_group
+        self.ep_size = self.ep_group.size()
+        self.n_routed_experts = config.num_experts
+
+        # HyperConnection keeps sublayer inputs and outputs TP-replicated even
+        # when TP > 1 is combined with DP + EP; construct shared/routed experts
+        # with is_sequence_parallel=False so AG-RS and DeepEP low-latency
+        # handle TP + DP/EP reduction internally without SP chunking.
+        self.is_sequence_parallel = False
+
+        self.is_fused_shared_expert_enabled = False
+        if (
+            config.shared_expert_intermediate_size > 0
+            and not parallel_config.enable_expert_parallel
+            and parallel_config.data_parallel_size == 1
+        ):
+            self.is_fused_shared_expert_enabled = resolve_layer_fused_shared_expert(
+                quant_config,
+                prefix,
+                shared_expert_name="shared_expert",
+            )
+
+        if self.is_fused_shared_expert_enabled:
+            self.replicate_shared_expert = False
+        else:
+            shared_expert_group_size = get_quark_ocp_mx_group_size(
+                quant_config,
+                f"{prefix}.shared_expert.down_proj",
+            )
+            self.replicate_shared_expert = _should_replicate_misaligned_shared_expert(
+                config.shared_expert_intermediate_size,
+                self.tp_size,
+                shared_expert_group_size,
+                parallel_config.enable_expert_parallel,
+                self.is_sequence_parallel,
+            )
+
+        if self.tp_size > config.num_experts:
+            raise ValueError(
+                f"Tensor parallel size {self.tp_size} is greater than "
+                f"the number of experts {config.num_experts}."
+            )
+
+        eplb_config = parallel_config.eplb_config
+        self.enable_eplb = parallel_config.enable_eplb
+        self.n_logical_experts = self.n_routed_experts
+        self.n_redundant_experts = eplb_config.num_redundant_experts
+        self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
+        self.n_local_physical_experts = self.n_physical_experts // self.ep_size
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+
+        self.gate = GateLinear(
+            config.hidden_size,
+            config.num_experts,
+            prefix=f"{prefix}.gate",
+        )
+        self.gate.use_fp32_router_gate = bool(ilu_envs.VLLM_ILU_FP32_ROUTER_GATE)
+        self.shared_expert_gate = (
+            ReplicatedLinear(
+                config.hidden_size,
+                1,
+                bias=False,
+                quant_config=None,
+                prefix=f"{prefix}.shared_expert_gate",
+            )
+            if config.shared_expert_intermediate_size > 0
+            else None
+        )
+
+        if (
+            self.is_fused_shared_expert_enabled
+            or config.shared_expert_intermediate_size <= 0
+        ):
+            self.shared_expert = None
+        else:
+            self.shared_expert = Qwen3NextMLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.shared_expert_intermediate_size,
+                hidden_act=config.hidden_act,
+                quant_config=quant_config,
+                reduce_results=False,
+                expert_gate=self.shared_expert_gate,
+                is_sequence_parallel=False,
+                disable_tp=self.replicate_shared_expert,
+                prefix=f"{prefix}.shared_expert",
+            )
+
+        self.experts = FusedMoEFactory(
+            shared_experts=(
+                None if self.replicate_shared_expert else self.shared_expert
+            ),
+            gate=self.gate,
+            num_experts=self.n_routed_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            renormalize=getattr(config, "norm_topk_prob", True),
+            quant_config=quant_config,
+            prefix=f"{prefix}.experts",
+            enable_eplb=self.enable_eplb,
+            num_redundant_experts=self.n_redundant_experts,
+            is_sequence_parallel=False,
+            n_shared_experts=1 if self.is_fused_shared_expert_enabled else None,
+            fuse_shared_experts=self.is_fused_shared_expert_enabled,
+            shared_expert_gate=(
+                self.shared_expert_gate if self.is_fused_shared_expert_enabled else None
+            ),
+        )
+        self.init_ep()
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        already_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        if self._should_use_forward_dp_ep():
+            orig_shape = hidden_states.shape
+            hidden_2d = hidden_states.view(-1, orig_shape[-1])
+            replicated_shared_output = (
+                self.shared_expert(hidden_2d)
+                if self.replicate_shared_expert and self.shared_expert is not None
+                else None
+            )
+            final_hidden_states = self.forward_dp_ep(hidden_2d)
+            if replicated_shared_output is not None:
+                final_hidden_states = final_hidden_states + replicated_shared_output
+            return final_hidden_states.view(orig_shape)
+        return super().forward(
+            hidden_states,
+            already_sequence_parallel=already_sequence_parallel,
+        )
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
@@ -274,10 +490,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.config = config
         self.layer_type = layer_type
         self.layer_idx = extract_layer_index(prefix)
-        if vllm_config.parallel_config.use_sequence_parallel_moe:
-            raise NotImplementedError(
-                "Qwen4Exp HC does not support sequence-parallel MoE"
-            )
         self.ple: Qwen4ExpPLELayer | None = None
         ple_layer_ids = config.ple_layer_ids
         if (self.layer_idx + 1) in ple_layer_ids:
@@ -553,6 +765,7 @@ def _deterministic_ar_ctx(enabled: bool):
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,
+        "raw_input_ids": 0,
         "positions": -1,
         "intermediate_tensors": 0,
         "inputs_embeds": 0,
@@ -590,7 +803,12 @@ class Qwen4ExpModel(nn.Module):
         # Bound by Qwen4ExpModelState once the model is built; stays None when
         # the checkpoint has no QSA layers.
         self.qsa_pool_carry: QSAPoolCarry | None = None
-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, config.hidden_size)
+        if get_pp_group().is_first_rank:
+            self.embed_tokens = VocabParallelEmbedding(
+                self.vocab_size, config.hidden_size
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
 
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
             layer_idx = extract_layer_index(prefix)
@@ -609,7 +827,7 @@ class Qwen4ExpModel(nn.Module):
             ["hidden_states"], intermediate_size
         )
 
-        self.hyper_connection_mixer: GatedResidual | None
+        self.hyper_connection_mixer: GatedResidual | PPMissingLayer
         if get_pp_group().is_last_rank:
             hc_config = HyperConnectionConfig(
                 hc_count=config.hc_count,
@@ -625,7 +843,7 @@ class Qwen4ExpModel(nn.Module):
                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
             )
         else:
-            self.hyper_connection_mixer = None
+            self.hyper_connection_mixer = PPMissingLayer()
 
         spec_config = vllm_config.speculative_config
         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
@@ -664,6 +882,7 @@ class Qwen4ExpModel(nn.Module):
         ple_starts: torch.Tensor | None = None,
         ple_has_initial_state: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        raw_input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         if self.qsa_pool_carry is not None:
             # The QSA indexers sit behind an opaque attention op, so they read
@@ -673,6 +892,7 @@ class Qwen4ExpModel(nn.Module):
             # stays the object the draft graph captured, so a shorter view
             # cannot shrink B out from under that graph.
             buf = self.qsa_pool_carry.state_indices_buf
+            self.qsa_pool_carry.persist_enabled = True
             if state_indices is not None and buf is not None:
                 n = state_indices.shape[0]
                 buf[:n].copy_(state_indices)
@@ -698,6 +918,7 @@ class Qwen4ExpModel(nn.Module):
         block_output = None
         injection = None
         last_layer = None
+        ple_input_ids = input_ids if input_ids is not None else raw_input_ids
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
@@ -707,7 +928,7 @@ class Qwen4ExpModel(nn.Module):
                 prev_block_output=block_output,
                 prev_injection=injection,
                 positions=positions,
-                input_ids=input_ids,
+                input_ids=ple_input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
                 ple_conv_state=ple_conv_state,
@@ -752,7 +973,7 @@ class Qwen4ExpModel(nn.Module):
         # The final mixer consumes the last pending combine and returns both
         # the sampled single stream and the materialized multi-stream state.
         final_mixer = self.hyper_connection_mixer
-        assert final_mixer is not None
+        assert isinstance(final_mixer, GatedResidual)
         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
             hidden_states, block_output, injection
         )
@@ -840,13 +1061,23 @@ def _verify_supported_config(vllm_config: VllmConfig) -> None:
         )
 
     parallel_config = vllm_config.parallel_config
-    if parallel_config.pipeline_parallel_size > 1:
-        raise NotImplementedError("Qwen4Exp does not support pipeline parallelism")
     if getattr(parallel_config, "enable_eplb", False):
         raise NotImplementedError("Qwen4Exp does not support EPLB")
     if not _mtp_spec_allowed(vllm_config):
         raise NotImplementedError(
             "Qwen4Exp does not support MTP or speculative decoding"
+        )
+    if (
+        parallel_config.pipeline_parallel_size > 1
+        and getattr(vllm_config.cache_config, "mamba_cache_mode", None) == "align"
+        and resolve_num_speculative_tokens(vllm_config) > 0
+        and not is_kv_producer_only(vllm_config)
+        and not ixformer_supports_req_indexed_block_table()
+    ):
+        raise NotImplementedError(
+            "Qwen4Exp PP > 1 with mamba_cache_mode='align' and speculative "
+            "decoding requires ixformer build_mamba_align_layout("
+            "req_indexed_block_table=True)"
         )
     if getattr(parallel_config, "enable_dbo", False) or (
         getattr(parallel_config, "ubatch_size", 1) > 1
@@ -859,6 +1090,43 @@ def _verify_supported_config(vllm_config: VllmConfig) -> None:
     if getattr(vllm_config.cache_config, "cpu_offload_gb", 0):
         raise NotImplementedError("Qwen4Exp does not support CPU offload")
     _verify_prefix_caching_support(vllm_config)
+    _verify_kv_transfer_support(vllm_config)
+
+
+_PULL_KV_CONNECTORS = frozenset({"IluNixlConnector", "IluNixlPullConnector"})
+_PUSH_KV_CONNECTORS = frozenset({"IluNixlPushConnector", "IluMooncakeStoreConnector"})
+_SUPPORTED_KV_CONNECTORS = _PULL_KV_CONNECTORS | _PUSH_KV_CONNECTORS
+
+
+def _verify_kv_transfer_support(vllm_config: VllmConfig) -> None:
+    """Reject KV connectors that cannot carry Qwen4Exp PLE / QSA PD states."""
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_cfg is None:
+        return
+    name = getattr(kv_cfg, "kv_connector", None)
+    if name is None:
+        return
+    if name == "MultiConnector":
+        extra = getattr(kv_cfg, "kv_connector_extra_config", None) or {}
+        sub_names = [
+            entry.get("kv_connector")
+            for entry in (extra.get("connectors") or ())
+            if isinstance(entry, dict)
+        ]
+        if sub_names and all(sub in _SUPPORTED_KV_CONNECTORS for sub in sub_names):
+            has_pull = any(sub in _PULL_KV_CONNECTORS for sub in sub_names)
+            has_push = any(sub in _PUSH_KV_CONNECTORS for sub in sub_names)
+            if not (has_pull and has_push):
+                return
+        raise NotImplementedError(
+            "Qwen4Exp MultiConnector only supports homogeneous subsets of "
+            f"{sorted(_SUPPORTED_KV_CONNECTORS)}, got {sub_names}."
+        )
+    if name not in _SUPPORTED_KV_CONNECTORS:
+        raise NotImplementedError(
+            f"Qwen4Exp KV transfer only supports "
+            f"{sorted(_SUPPORTED_KV_CONNECTORS)}, got {name!r}."
+        )
 
 
 def _mtp_spec_allowed(vllm_config: VllmConfig) -> bool:
@@ -889,8 +1157,8 @@ def _verify_prefix_caching_support(vllm_config: VllmConfig) -> None:
     cache_config = vllm_config.cache_config
     kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
     if not getattr(cache_config, "enable_prefix_caching", False):
-        # PD decode resumes with prefix caching off. Only pull connectors that
-        # copy the packed GDN PLE window may open that path.
+        # PD decode resumes with prefix caching off. Only connectors declared
+        # able to carry the packed GDN PLE window may open that path.
         if kv_cfg is not None:
             from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.pd_handoff import (
                 pd_endpoint_satisfies_requirements,
@@ -898,17 +1166,18 @@ def _verify_prefix_caching_support(vllm_config: VllmConfig) -> None:
 
             if not pd_endpoint_satisfies_requirements(vllm_config):
                 raise NotImplementedError(
-                    "Qwen4Exp PD requires IluNixlConnector or "
-                    "IluNixlPullConnector so the packed PLE window is transferred"
+                    "Qwen4Exp PD requires IluNixlConnector, IluNixlPullConnector, "
+                    "IluNixlPushConnector, or IluMooncakeStoreConnector so the "
+                    "packed PLE window is transferred"
                 )
         return
 
-    if kv_cfg is not None:
-        # QSA declares supports_kv_connector() == False: the compressed-K side
-        # cache is not part of what a connector transfers.
+    if kv_cfg is not None and not uses_qsa_carry_pd_connector(vllm_config):
         raise NotImplementedError(
-            "Qwen4Exp does not support prefix caching together with a KV connector"
+            "Qwen4Exp Pull PD does not support prefix caching together with "
+            "a Pull or non-Push/Mooncake KV connector"
         )
+
     if getattr(cache_config, "prefix_match_unit", None) is not None:
         # Sub-block matches can resume without a matching PLE window snapshot
         # and can also drop a partial group sum from the QSA accumulator.
@@ -960,11 +1229,14 @@ class Qwen4ExpForCausalLM(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         _install_ple_window_states(self.model, vllm_config)
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+        else:
+            self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
@@ -1026,11 +1298,7 @@ class Qwen4ExpForCausalLM(
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
         tp_size = parallel_config.tensor_parallel_size
-        num_spec = (
-            vllm_config.speculative_config.num_speculative_tokens
-            if vllm_config.speculative_config
-            else 0
-        )
+        num_spec = resolve_num_speculative_tokens(vllm_config)
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
             hf_config.linear_num_key_heads,
@@ -1046,26 +1314,35 @@ class Qwen4ExpForCausalLM(
         cls,
         vllm_config: VllmConfig,
     ) -> tuple[torch.dtype, ...]:
-        dtypes = cls.get_gdn_mamba_state_dtype_from_config(vllm_config)
-        if ple_conv_window_state_shape(vllm_config) is None:
-            return dtypes
-        return (*dtypes, vllm_config.model_config.dtype)
+        dtypes = list(cls.get_gdn_mamba_state_dtype_from_config(vllm_config))
+        if ple_conv_window_state_shape(vllm_config) is not None:
+            dtypes.append(vllm_config.model_config.dtype)
+        if qsa_carry_window_state_shape(vllm_config) is not None:
+            dtypes.append(torch.bfloat16)
+        return tuple(dtypes)
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[tuple[int, ...], ...]:
-        shapes = cls.get_gdn_mamba_state_shape_from_config(vllm_config)
-        window = ple_conv_window_state_shape(vllm_config)
-        return shapes if window is None else (*shapes, window)
+        shapes: list[tuple[int, ...]] = list(
+            cls.get_gdn_mamba_state_shape_from_config(vllm_config)
+        )
+        if (ple_window := ple_conv_window_state_shape(vllm_config)) is not None:
+            shapes.append(ple_window)
+        if (qsa_carry := qsa_carry_window_state_shape(vllm_config)) is not None:
+            shapes.append(qsa_carry)
+        return tuple(shapes)
 
     def get_mamba_state_copy_func(
         self,
     ) -> tuple[MambaStateCopyFunc, ...]:
-        funcs = MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
-        if ple_conv_window_state_shape(self.vllm_config) is None:
-            return funcs
-        return (*funcs, get_temporal_copy_spec)
+        funcs = list(MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func())
+        if ple_conv_window_state_shape(self.vllm_config) is not None:
+            funcs.append(get_temporal_copy_spec)
+        if qsa_carry_window_state_shape(self.vllm_config) is not None:
+            funcs.append(get_temporal_copy_spec)
+        return tuple(funcs)
 
     def get_mamba_state_copy_funcs(self, mamba_types):
         """Serve prefix-cache copies from this instance.
@@ -1079,6 +1356,8 @@ class Qwen4ExpForCausalLM(
         return {mamba_type: copy_funcs for mamba_type in mamba_types}
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if not get_pp_group().is_last_rank:
+            return None
         return self.logits_processor(self.lm_head, hidden_states)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
@@ -1298,6 +1577,7 @@ class Qwen4ExpForConditionalGeneration(
                 ple_has_initial_state=kwargs.get("ple_has_initial_state"),
                 state_indices=kwargs.get("state_indices"),
                 deepstack_input_embeds=deepstack_input_embeds,
+                raw_input_ids=kwargs.get("raw_input_ids"),
             )
         if inputs_embeds is not None and get_pp_group().is_first_rank:
             self._clear_deepstack_input_embeds(inputs_embeds.size(0))
@@ -1324,14 +1604,14 @@ class Qwen4ExpForConditionalGeneration(
     def get_mamba_state_dtype_from_config(
         cls,
         vllm_config: VllmConfig,
-    ) -> tuple[torch.dtype, torch.dtype]:
+    ) -> tuple[torch.dtype, ...]:
         return Qwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls,
         vllm_config: VllmConfig,
-    ) -> tuple[tuple[int, int], tuple[int, int]]:
+    ) -> tuple[tuple[int, ...], ...]:
         return Qwen4ExpForCausalLM.get_mamba_state_shape_from_config(vllm_config)
 
     def get_mamba_state_copy_func(

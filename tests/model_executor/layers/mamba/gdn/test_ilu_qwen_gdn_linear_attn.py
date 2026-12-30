@@ -95,7 +95,19 @@ def _load_plugin_module(monkeypatch, *, gdn_backend: bool = False):
     module_name = (
         "vllm_iluvatar.model_executor.layers.mamba.gdn.ilu_qwen_gdn_linear_attn"
     )
-    sys.modules.pop(module_name, None)
+    parent_name, attr_name = module_name.rsplit(".", 1)
+    parent_pkg = sys.modules.get(parent_name)
+    if parent_pkg is not None:
+        if hasattr(parent_pkg, attr_name):
+            monkeypatch.delattr(parent_pkg, attr_name)
+        else:
+            monkeypatch.setattr(parent_pkg, attr_name, None, raising=False)
+            delattr(parent_pkg, attr_name)
+    if module_name in sys.modules:
+        monkeypatch.delitem(sys.modules, module_name)
+    else:
+        monkeypatch.setitem(sys.modules, module_name, None)
+        sys.modules.pop(module_name, None)
     return importlib.import_module(module_name), chunk_registered, attention_registered
 
 
@@ -238,7 +250,7 @@ def test_mixed_spec_prefill_routes_to_ixformer(monkeypatch):
 def test_non_ivcore30_forward_cuda_and_output_projection_delegate_to_parent(
     monkeypatch,
 ):
-    """Non-ivcore30 arches must route forward_cuda and _output_projection to super()."""
+    """Non-ivcore30 arches route forward_cuda and non-BF16/CPU _output_projection to super()."""
     module, _, _ = _load_plugin_module(monkeypatch, gdn_backend=True)
     monkeypatch.setattr(module, "is_ivcore30", lambda: False)
 
@@ -737,3 +749,251 @@ def test_stale_ixformer_activation_abi_has_clear_error(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="rebuild and reinstall ixformer"):
         module._run_ixformer_rmsnorm_gated(None, None, None, None, 1e-6, 1)
+
+
+@test_forward_core
+def test_ivcore11_gating_and_rmsnorm_dispatch_and_fallback(monkeypatch):
+    """Verify ivcore11 BF16 fast-path hit and safe fallback on unsupported inputs."""
+    module, _, _ = _load_plugin_module(monkeypatch, gdn_backend=True)
+    monkeypatch.setattr(module, "is_ivcore30", lambda: False)
+    monkeypatch.setattr(module, "is_ivcore11", lambda: True)
+
+    gating_calls: list[tuple[object, ...]] = []
+    triton_calls: list[tuple[object, ...]] = []
+    rmsnorm_calls: list[tuple[object, ...]] = []
+
+    def fake_qwen_gdn_gating(A_log, a, b, dt_bias, g, beta, sb, thresh):
+        gating_calls.append((A_log, a, b, dt_bias, sb, thresh))
+        g.fill_(1.0)
+        beta.fill_(0.5)
+
+    def fake_qwen_gdn_rmsnorm_gated(x, z, w, out, eps, act):
+        rmsnorm_calls.append((x.shape, z.shape, w.dtype, eps, act))
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                triton_calls.append((grid, kwargs.get("USE_OUTPUT_INDEX")))
+
+            return _launch
+
+    monkeypatch.setattr(
+        module.ixf_c_ops,
+        "infer",
+        SimpleNamespace(
+            qwen_gdn_gating=fake_qwen_gdn_gating,
+            qwen_gdn_rmsnorm_gated=fake_qwen_gdn_rmsnorm_gated,
+        ),
+    )
+    monkeypatch.setattr(module, "fused_gdn_gating_kernel", FakeKernel())
+
+    class _FakeCudaTensor:
+        def __init__(
+            self,
+            shape,
+            strides,
+            dtype,
+            numel=None,
+            *,
+            is_cuda: bool = True,
+            contiguous: bool = True,
+        ):
+            self._shape = shape
+            self._strides = strides
+            self.dtype = dtype
+            self.device = torch.device("cpu")
+            self.is_cuda = is_cuda
+            self._contiguous = contiguous
+            self._numel = numel if numel is not None else int(torch.Size(shape).numel())
+
+        @property
+        def shape(self):
+            return self._shape
+
+        def dim(self):
+            return len(self._shape)
+
+        def size(self, i):
+            return self._shape[i]
+
+        def stride(self, i):
+            return self._strides[i]
+
+        def numel(self):
+            return self._numel
+
+        def is_contiguous(self):
+            return self._contiguous
+
+        def contiguous(self):
+            return self
+
+        def flatten(self, start_dim=0):
+            return self
+
+    # 1. fused_gdn_gating hits ixformer on ivcore11 CUDA BF16 with output_index=None.
+    a_log = _FakeCudaTensor((16,), (1,), torch.float32)
+    dt_bias = _FakeCudaTensor((16,), (1,), torch.bfloat16)
+    a_bf16 = _FakeCudaTensor((4, 16), (32, 1), torch.bfloat16)
+    b_bf16 = _FakeCudaTensor((4, 16), (32, 1), torch.bfloat16)
+    module.fused_gdn_gating(a_log, a_bf16, b_bf16, dt_bias)
+    assert len(gating_calls) == 1 and len(triton_calls) == 0
+
+    # 2. fused_gdn_gating falls back to Triton on fp16, output_index != None,
+    #    non-contiguous A_log/dt_bias, CPU A_log, torch.compile tracing, or ivcore30.
+    a_fp16 = _FakeCudaTensor((4, 16), (32, 1), torch.float16)
+    b_fp16 = _FakeCudaTensor((4, 16), (32, 1), torch.float16)
+    module.fused_gdn_gating(a_log, a_fp16, b_fp16, dt_bias)
+    module.fused_gdn_gating(
+        a_log, a_bf16, b_bf16, dt_bias, output_index=torch.arange(4)
+    )
+    a_log_noncontig = _FakeCudaTensor((16,), (2,), torch.float32, contiguous=False)
+    module.fused_gdn_gating(a_log_noncontig, a_bf16, b_bf16, dt_bias)
+    module.fused_gdn_gating(
+        torch.zeros(16, dtype=torch.float32), a_bf16, b_bf16, dt_bias
+    )
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    module.fused_gdn_gating(a_log, a_bf16, b_bf16, dt_bias)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(module, "is_ivcore11", lambda: False)
+    monkeypatch.setattr(module, "is_ivcore30", lambda: True)
+    module.fused_gdn_gating(a_log, a_bf16, b_bf16, dt_bias)
+    monkeypatch.setattr(module, "is_ivcore30", lambda: False)
+    monkeypatch.setattr(module, "is_ivcore11", lambda: True)
+    assert len(gating_calls) == 1 and len(triton_calls) == 6
+
+    # 3. _output_projection hits ixformer on ivcore11 CUDA BF16 head_v_dim=128
+    #    and falls back on torch.compile, bad strides, bad weight, or legacy ABI.
+    parent_cls = module.IluQwenGatedDeltaNetAttention.__mro__[1]
+    parent_calls: list[str] = []
+    monkeypatch.setattr(
+        parent_cls,
+        "_output_projection",
+        lambda self, x, z: (parent_calls.append("super"), x)[1],
+        raising=False,
+    )
+    op = object.__new__(module.IluQwenGatedDeltaNetAttention)
+    op.head_v_dim = 128
+    op._gate_act_code = 1
+    op.norm = SimpleNamespace(
+        weight=_FakeCudaTensor((128,), (1,), torch.bfloat16),
+        eps=1e-6,
+        norm_before_gate=True,
+        group_size=None,
+    )
+    op.out_proj = lambda t: (t, None)
+    x_ok = _FakeCudaTensor((4, 8, 128), (1024, 128, 1), torch.bfloat16)
+    z_ok = _FakeCudaTensor((4, 8, 128), (4096, 128, 1), torch.bfloat16)
+    op._output_projection(x_ok, z_ok)
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 0
+
+    # Dynamo tracing must bypass raw C++ PyCapsule and route through parent.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    op._output_projection(x_ok, z_ok)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 1
+
+    # Non-packed head stride falls back to parent.
+    z_bad_stride = _FakeCudaTensor((4, 8, 128), (4096, 256, 1), torch.bfloat16)
+    op._output_projection(x_ok, z_bad_stride)
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 2
+
+    # Non-contiguous or wrong-shape weight falls back to parent.
+    op.norm.weight = _FakeCudaTensor((128,), (2,), torch.bfloat16, contiguous=False)
+    op._output_projection(x_ok, z_ok)
+    op.norm.weight = _FakeCudaTensor((64,), (1,), torch.bfloat16)
+    op._output_projection(x_ok, z_ok)
+    op.norm.weight = _FakeCudaTensor((128,), (1,), torch.bfloat16)
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 4
+
+    # 2D input with non-divisible trailing dim falls back before .view().
+    x_2d_bad = _FakeCudaTensor((4, 200), (200, 1), torch.bfloat16)
+    z_2d_bad = _FakeCudaTensor((4, 200), (200, 1), torch.bfloat16)
+    op._output_projection(x_2d_bad, z_2d_bad)
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 5
+
+    # head_v_dim != 128 falls back to parent.
+    op.head_v_dim = 64
+    op._output_projection(x_ok, z_ok)
+    op.head_v_dim = 128
+    assert len(rmsnorm_calls) == 1 and len(parent_calls) == 6
+
+    # Legacy 5-arg ixformer ABI falls back gracefully on ivcore11 instead of raising.
+    monkeypatch.setattr(module, "_ixformer_gdn_activation_abi_ready", False)
+    monkeypatch.setattr(module, "_ixformer_gdn_activation_abi_incompatible", False)
+
+    def legacy_5arg_rmsnorm(x, z, w, out, eps):
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(
+        module.ixf_c_ops,
+        "infer",
+        SimpleNamespace(
+            qwen_gdn_gating=fake_qwen_gdn_gating,
+            qwen_gdn_rmsnorm_gated=legacy_5arg_rmsnorm,
+        ),
+    )
+    op._output_projection(x_ok, z_ok)
+    assert module._ixformer_gdn_activation_abi_incompatible is True
+    assert len(parent_calls) == 7
+    # Subsequent calls skip the C++ call immediately via cached flag.
+    assert op._can_use_ixformer_rmsnorm_gated(x_ok, z_ok) is False
+
+
+@test_forward_core
+@requires_cuda
+@pytest.mark.parametrize(("act_name", "act_code"), [("sigmoid", 0), ("silu", 1)])
+def test_ivcore11_output_projection_and_gating_match_reference(
+    cuda_device, act_name: str, act_code: int
+):
+    from vllm.model_executor.layers.layernorm import RMSNormGated
+
+    module = importlib.import_module(
+        "vllm_iluvatar.model_executor.layers.mamba.gdn.ilu_qwen_gdn_linear_attn"
+    )
+
+    device = torch.device(cuda_device)
+    torch.manual_seed(11)
+    T, hv, d = 17, 16, 128
+    qkv_size = (2 * 8 + hv) * d
+    qkvz = torch.randn(T, qkv_size + hv * d, dtype=torch.bfloat16, device=device) * 0.3
+    _, z_strided = qkvz.split([qkv_size, hv * d], dim=-1)
+    z = z_strided.reshape(T, hv, d)
+    x = torch.randn(T, hv, d, dtype=torch.bfloat16, device=device) * 0.3
+    weight = torch.randn(d, dtype=torch.bfloat16, device=device)
+
+    op = object.__new__(module.IluQwenGatedDeltaNetAttention)
+    op.head_v_dim = d
+    op._gate_act_code = act_code
+    op.norm = SimpleNamespace(
+        weight=weight, eps=1e-6, norm_before_gate=True, group_size=None
+    )
+    op.out_proj = lambda t: (t, None)
+    assert op._can_use_ixformer_rmsnorm_gated(x, z) is True
+
+    ref = RMSNormGated.forward_static(
+        x.reshape(T * hv, d),
+        z.contiguous().reshape(T * hv, d),
+        weight,
+        1e-6,
+        torch.bfloat16,
+        group_size=None,
+        norm_before_gate=True,
+        activation=act_name,
+    ).reshape(T, hv * d)
+    got = op._output_projection(x.clone(), z)
+    torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+    # Strided BF16 gating via ixformer matches PyTorch reference.
+    ba = torch.randn(T, 2 * hv, dtype=torch.bfloat16, device=device) * 0.3
+    b_t, a_t = ba.split([hv, hv], dim=-1)
+    a_log = torch.randn(hv, dtype=torch.float32, device=device) * 0.5
+    dt_bias = torch.randn(hv, dtype=torch.bfloat16, device=device) * 0.1
+    got_g, got_beta = module.fused_gdn_gating(a_log, a_t, b_t, dt_bias)
+    ref_x = a_t.float() + dt_bias.float()
+    ref_g = -a_log.exp() * torch.where(
+        ref_x <= 20.0, torch.log1p(torch.exp(ref_x)), ref_x
+    )
+    ref_beta = torch.sigmoid(b_t.float()).to(torch.bfloat16)
+    torch.testing.assert_close(got_g, ref_g, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(got_beta.float(), ref_beta.float(), atol=1e-2, rtol=1e-2)

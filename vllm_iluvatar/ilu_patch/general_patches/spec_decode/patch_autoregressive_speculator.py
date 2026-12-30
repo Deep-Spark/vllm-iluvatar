@@ -45,6 +45,7 @@ def _apply() -> None:
     from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
         AutoRegressiveSpeculator,
     )
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
     from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive.speculator import (
         _generate_draft_graph_part,
@@ -55,6 +56,9 @@ def _apply() -> None:
         make_init,
         make_init_cudagraph_manager,
         make_multi_step_decode,
+        make_on_multi_step_decode_begin,
+        make_on_multi_step_decode_end,
+        make_on_prefill_begin,
         make_propose,
     )
 
@@ -62,6 +66,12 @@ def _apply() -> None:
     orig_capture = AutoRegressiveSpeculator.capture
     orig_msd = AutoRegressiveSpeculator._multi_step_decode
     orig_init_cg = AutoRegressiveSpeculator.init_cudagraph_manager
+    orig_prefill_begin = AutoRegressiveSpeculator.on_prefill_begin
+    orig_msd_begin = AutoRegressiveSpeculator.on_multi_step_decode_begin
+    orig_msd_end = AutoRegressiveSpeculator.on_multi_step_decode_end
+    orig_mtp_prefill_begin = MTPSpeculator.on_prefill_begin
+    orig_mtp_msd_begin = MTPSpeculator.on_multi_step_decode_begin
+    orig_mtp_msd_end = MTPSpeculator.on_multi_step_decode_end
 
     wrapped_init = make_init(orig_init)
     # Option B capture first, then the eager-draft skip on the outside so the
@@ -70,6 +80,12 @@ def _apply() -> None:
     wrapped_propose = make_propose(AutoRegressiveSpeculator.propose)
     wrapped_msd = make_multi_step_decode(orig_msd)
     wrapped_init_cg = make_init_cudagraph_manager(orig_init_cg)
+    wrapped_prefill_begin = make_on_prefill_begin(orig_prefill_begin)
+    wrapped_msd_begin = make_on_multi_step_decode_begin(orig_msd_begin)
+    wrapped_msd_end = make_on_multi_step_decode_end(orig_msd_end)
+    wrapped_mtp_prefill_begin = make_on_prefill_begin(orig_mtp_prefill_begin)
+    wrapped_mtp_msd_begin = make_on_multi_step_decode_begin(orig_mtp_msd_begin)
+    wrapped_mtp_msd_end = make_on_multi_step_decode_end(orig_mtp_msd_end)
 
     p.check_signatures(
         AutoRegressiveSpeculator,
@@ -79,6 +95,9 @@ def _apply() -> None:
             propose=wrapped_propose,
             _multi_step_decode=wrapped_msd,
             init_cudagraph_manager=wrapped_init_cg,
+            on_prefill_begin=wrapped_prefill_begin,
+            on_multi_step_decode_begin=wrapped_msd_begin,
+            on_multi_step_decode_end=wrapped_msd_end,
         ),
         [
             "__init__",
@@ -86,6 +105,23 @@ def _apply() -> None:
             "propose",
             "_multi_step_decode",
             "init_cudagraph_manager",
+            "on_prefill_begin",
+            "on_multi_step_decode_begin",
+            "on_multi_step_decode_end",
+        ],
+        strict=True,
+    )
+    p.check_signatures(
+        MTPSpeculator,
+        SimpleNamespace(
+            on_prefill_begin=wrapped_mtp_prefill_begin,
+            on_multi_step_decode_begin=wrapped_mtp_msd_begin,
+            on_multi_step_decode_end=wrapped_mtp_msd_end,
+        ),
+        [
+            "on_prefill_begin",
+            "on_multi_step_decode_begin",
+            "on_multi_step_decode_end",
         ],
         strict=True,
     )
@@ -105,5 +141,16 @@ def _apply() -> None:
     # [ILU override] init_cudagraph_manager - delta: honor
     # speculative_config.enforce_eager by forcing CUDAGraphMode.NONE.
     AutoRegressiveSpeculator.init_cudagraph_manager = wrapped_init_cg
+    # [ILU override] on_prefill_begin / on_multi_step_decode_{begin,end} -
+    # delta: notify draft models implementing set_draft_multi_step_active(bool)
+    # when entering/leaving unverified multi-step decode (Steps 1..K-1).
+    # MTPSpeculator overrides these three hooks without calling super(), so
+    # wrap both classes (set_draft_multi_step_active is idempotent).
+    AutoRegressiveSpeculator.on_prefill_begin = wrapped_prefill_begin
+    AutoRegressiveSpeculator.on_multi_step_decode_begin = wrapped_msd_begin
+    AutoRegressiveSpeculator.on_multi_step_decode_end = wrapped_msd_end
+    MTPSpeculator.on_prefill_begin = wrapped_mtp_prefill_begin
+    MTPSpeculator.on_multi_step_decode_begin = wrapped_mtp_msd_begin
+    MTPSpeculator.on_multi_step_decode_end = wrapped_mtp_msd_end
     AutoRegressiveSpeculator._generate_draft_graph_part = _generate_draft_graph_part
     AutoRegressiveSpeculator._generate_draft_tail = _generate_draft_tail

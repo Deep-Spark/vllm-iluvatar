@@ -3,13 +3,18 @@
 
 Corresponds to: vllm/v1/core/kv_cache_utils.py
 
-Target   : _pool_bytes_per_block, get_kv_cache_config_from_groups,
-           get_kv_cache_configs, generate_scheduler_kv_cache_config
+Target   : _pool_bytes_per_block, _annotate_eagle_groups,
+           get_kv_cache_config_from_groups, get_kv_cache_configs,
+           generate_scheduler_kv_cache_config
 Baseline : v0.31.0 (341bf7d4d1)
-How      : wrap upstream planning for wire staging and PP ownership.
+How      : wrap upstream planning for wire staging, PP ownership, and
+           multi-group trailing-MTP EAGLE annotation.
 Remove   : retire each adapter when upstream supports its layout.
-Why      : preserve the v0.31 Ilu INT8 shared-buffer planner while reserving
-           and describing a producer-only packed FP8 transfer cache.
+Why      : preserve the v0.31 Ilu INT8 shared-buffer planner, reserve and
+           describe a producer-only packed FP8 transfer cache, flag every KV
+           group touched by a trailing multi-cache drafter (e.g. Qwen4Exp MTP
+           QSA compressed-K + full-attention groups), and preserve PP-projected
+           is_eagle_group flags on the scheduler config.
 Scope    : quantized planning is gated by the attention quantization
            environment; FP8 wire planning is gated to enabled IluNixl
            producer connectors.
@@ -35,6 +40,12 @@ _EXPECTED_PARAMETERS = {
         "available_memory",
     ),
     "generate_scheduler_kv_cache_config": ("kv_cache_configs",),
+    "_annotate_eagle_groups": (
+        "vllm_config",
+        "kv_cache_spec",
+        "kv_cache_groups",
+        "use_trailing_layer_fallback",
+    ),
 }
 
 
@@ -104,8 +115,8 @@ def _check_parameters(name: str, function: Callable[..., object]) -> None:
     if actual != expected:
         raise RuntimeError(
             f"ILU patch: vllm.v1.core.kv_cache_utils.{name} signature "
-            f"changed from {expected} to {actual}; re-sync the FP8 planning "
-            "wrapper before using this vLLM version"
+            f"changed from {expected} to {actual}; re-sync the KV cache "
+            "planning wrapper before using this vLLM version"
         )
 
 
@@ -146,6 +157,9 @@ def _apply() -> None:
             impl.make_generate_scheduler_kv_cache_config(
                 originals["generate_scheduler_kv_cache_config"]
             )
+        ),
+        "_annotate_eagle_groups": (
+            impl.make_annotate_eagle_groups(originals["_annotate_eagle_groups"])
         ),
     }
     for name, replacement in replacements.items():

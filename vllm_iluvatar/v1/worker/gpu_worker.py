@@ -893,6 +893,14 @@ class IluWorker(Worker):
                     if warmup is not None:
                         warmup()
                         break
+                model_state = getattr(self.model_runner, "model_state", None)
+                bind_persistent_bt = getattr(
+                    model_state,
+                    "bind_persistent_block_tables",
+                    None,
+                )
+                if callable(bind_persistent_bt):
+                    bind_persistent_bt(self.model_runner.block_tables)
             self._initialize_prefix_cache()
         except BaseException:
             if index_state is not None:

@@ -106,6 +106,7 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
             vllm_config,
             connector_name=str(connector_name),
             supports_keep_alignment=False,
+            supports_aux_mamba_states=True,
         )
         self.dsv41_layout = resolve_dsv41_layout(vllm_config)
         validate_decode_pp_split(vllm_config, self.dsv41_layout)

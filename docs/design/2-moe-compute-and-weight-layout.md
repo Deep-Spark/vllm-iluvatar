@@ -314,7 +314,7 @@ logits 校正的 `gate_up_proj` 同样跟随 Native 策略，默认使用 W8A8 I
 --additional-config '{"ilu_compute":{"linear":{"native_backend":"original"},"moe":{"mode":"original"}}}'
 ```
 
-原生 BF16/FP16 checkpoint 上，`moe.mode` 默认使用 `ixinfer_w4a8_nn_v2`，也可显式选 `ixinfer_w4a8_tn_v2` 或 `original`。W4A8 路径按 expert shard 生成打包权重及通道 scale。Down projection 的 scale 在 TP 切片前按完整 K 计算。选择 `original` 时使用 W16A16，具体精度由 vLLM 的 `--dtype` 决定。
+原生 BF16/FP16 checkpoint 上，`moe.mode` 默认使用 `ixinfer_w4a8_nn_v2`，也可显式选 `ixinfer_w4a8_tn_v2` 或 `original`。W4A8 路径按 expert shard 生成打包权重及通道 scale，并支持通过 `moe.quant_method` 选择 `legacy`（默认）、`humming` 或 `mse`（详见下文「在线 W4A8 量化方法」）。Down projection 的 scale 在 TP 切片前按完整 K 计算。选择 `original` 时使用 W16A16，具体精度由 vLLM 的 `--dtype` 决定，此时不接受非 `legacy` 的 `quant_method`。
 
 MoE 和 Linear 可独立选择，例如将 MoE 切到 TN，同时保留 Linear 的原生精度：
 
@@ -434,8 +434,9 @@ export VLLM_ILU_FP32_ROUTER_GATE=0
 | --- | --- | --- | --- |
 | `MXFP4` | `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`ixmm_w4a8_nn` | `legacy`、`humming`、`mse`、`mse_rescaled`（MSE scale 乘 `1.0047` 后重新取整） | `mxfp4_to_w4a8` |
 | `block-FP8`、`MXFP8` | `ixmm_w4a8_nn`（ivcore30/ivcore11）、`ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`ixinfer_w4a8_nn_v1` | `legacy`、`humming`、`mse` | `fp8_block_to_w4a8` |
+| `native BF16/FP16`（ivcore11） | `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2` | `legacy`、`humming`、`mse` | `backends/native/moe.py`（加载期流式打包；`mse` 在目标 CUDA 设备存在时于设备侧搜索） |
 
-例如在 ivcore30 上以在线 L2-MSE 将原始 block-FP8 专家权重加载为 `ixmm_w4a8_nn`，或在 ivcore11 上对 MXFP4 启用 `mse_rescaled`：
+例如在 ivcore30 上以在线 L2-MSE 将原始 block-FP8 专家权重加载为 `ixmm_w4a8_nn`，在 ivcore11 上对 MXFP4 启用 `mse_rescaled`，或对原生 BF16/FP16 checkpoint 启用 `mse`：
 
 ```bash
 # ivcore30: block-FP8 / MXFP8 -> ixmm_w4a8_nn (在线 MSE)
@@ -443,11 +444,14 @@ export VLLM_ILU_FP32_ROUTER_GATE=0
 
 # ivcore11: MXFP4 -> ixinfer_w4a8_nn_v2 (在线 MSE + rescale)
 --additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixinfer_w4a8_nn_v2","quant_method":"mse_rescaled"}}}'
+
+# ivcore11: 原生 BF16/FP16 -> ixinfer_w4a8_nn_v2 (在线 L2-MSE)
+--additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixinfer_w4a8_nn_v2","quant_method":"mse"}}}'
 ```
 
-通用 FP8、MXFP8 与 DeepSeek V4/V4.1 Config 均通过统一能力矩阵校验 `(源格式, 目标格式, quant_method)`：委托社区实现、原生 FP8（`VLLM_ILU_FP8_MOE_NATIVE`）或 FP4FP8 目标都会在分配权重前明确拒绝非 `legacy` 方法；checkpoint 明确排除的层保留原有分发。非 `legacy` 方法要求对应 ixformer 算子支持 `quant_method` 参数；Loader 在分配权重前通过签名检查接口，不支持时明确报错。
+通用 FP8、MXFP8、Native 与 DeepSeek V4/V4.1 Config 均通过统一能力矩阵校验 `(源格式, 目标格式, quant_method)`：委托社区实现、原生 FP8（`VLLM_ILU_FP8_MOE_NATIVE`）、原生 BF16/FP16 的 `mode="original"` 或 FP4FP8 目标都会在分配权重前明确拒绝非 `legacy` 方法；checkpoint 明确排除的层保留原有分发。对于 `MXFP4` / `block-FP8` / `MXFP8`，非 `legacy` 方法要求对应 ixformer 算子支持 `quant_method` 参数；Loader 在分配权重前通过签名检查接口，不支持时明确报错。原生 BF16/FP16 路径采用与 `fp8_block_to_w4a8` 一致的带符号峰值（`humming`）与对数网格 + 交替最小二乘 L2-MSE（`mse`）契约（主尾映射至 `-8`，通过带符号通道 `scale` 由 IxInfer v2 / IxMM 核消费），无需新增 `ixformer` 依赖。
 
-TP 切片发生在转换之前：`w1`/`w3`（gate/up）沿 N 切分，每个 rank 保有完整 K；`w2`（down）沿 K 切分，`humming`、`mse`、`mse_rescaled` 的逐通道 scale 只在本 rank 的局部 K 分片上统计。因此 TP>1 时 down 权重的 scale 和量化码可能与 TP1 或离线 full-K 量化不同。
+`MXFP4`、`block-FP8` 与 `MXFP8` 路径中 TP 切片发生在转换之前：`w1`/`w3`（gate/up）沿 N 切分，每个 rank 保有完整 K；`w2`（down）沿 K 切分，`humming`、`mse`、`mse_rescaled` 的逐通道 scale 只在本 rank 的局部 K 分片上统计，因此 TP>1 时 down 权重的 scale 和量化码可能与 TP1 或离线 full-K 量化不同。原生 BF16/FP16 路径的 `w2` 加载回调收到完整 K 维分片后先在全 K 上计算 `legacy`/`humming`/`mse` 通道 scale，再切出本 rank 的局部 K 量化打包，因此 `w2` 通道 scale 在 TP>1 下与 TP1 保持一致。
 
 量化方法不改变公共加载会话：同一设备的所有专家层仍共用一个上传槽，转换后同步再复用。转换仅在加载期执行，不进入 forward / Graph replay。
 

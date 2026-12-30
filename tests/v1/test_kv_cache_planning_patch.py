@@ -356,3 +356,269 @@ def test_pp_projected_groups_allocate_local_layers_and_keep_global_specs(owned):
     assert seen == [owned]
     assert result.kv_cache_groups is groups
     assert list(groups[0].kv_cache_spec.kv_cache_specs) == ["left", "right"]
+
+
+def _make_qwen4_like_specs_and_groups():
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+
+    mamba = MambaSpec(
+        shapes=((4, 1024), (16, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+        block_size=1280,
+        mamba_type="gdn",
+        mamba_cache_mode="align",
+    )
+    mla = MLAAttentionSpec(
+        block_size=1280,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+        cache_dtype_str="bfloat16",
+        page_size_padded=1310720,
+    )
+    full = FullAttentionSpec(
+        block_size=1280,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.bfloat16,
+        page_size_padded=1310720,
+    )
+    kv_cache_spec = {
+        "model.layers.0.linear_attn": mamba,
+        "model.layers.3.self_attn.indexer.compressed_key_cache": mla,
+        "model.layers.3.self_attn.attn": full,
+        "mtp.layers.40.self_attn.indexer.compressed_key_cache": mla,
+        "mtp.layers.40.self_attn.attn": full,
+    }
+    groups = [
+        KVCacheGroupSpec(["model.layers.0.linear_attn"], mamba),
+        KVCacheGroupSpec(
+            [
+                "model.layers.3.self_attn.indexer.compressed_key_cache",
+                "mtp.layers.40.self_attn.indexer.compressed_key_cache",
+            ],
+            mla,
+        ),
+        KVCacheGroupSpec(
+            ["model.layers.3.self_attn.attn", "mtp.layers.40.self_attn.attn"],
+            full,
+        ),
+    ]
+    return kv_cache_spec, groups
+
+
+def _eagle_vllm_config(*, drop: bool = True):
+    cfg = MagicMock()
+    cfg.speculative_config = MagicMock()
+    cfg.speculative_config.use_eagle_block_drop.return_value = drop
+    return cfg
+
+
+def test_annotate_eagle_groups_flags_all_trailing_mtp_groups_and_unblocks_apc():
+    from types import SimpleNamespace
+
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import Request
+
+    init_none_hash(sha256)
+    kv_cache_spec, baseline_groups = _make_qwen4_like_specs_and_groups()
+    cfg = _eagle_vllm_config(drop=True)
+
+    # Confirm upstream alone misses the QSA compressed-K MLA group (group 1).
+    community._annotate_eagle_groups(
+        cfg, kv_cache_spec, baseline_groups, use_trailing_layer_fallback=True
+    )
+    assert [g.is_eagle_group for g in baseline_groups] == [False, False, True]
+
+    # Wrapped annotator flags BOTH trailing MTP groups (MLA + Full) and leaves
+    # Mamba untouched.
+    kv_cache_spec2, patched_groups = _make_qwen4_like_specs_and_groups()
+    wrapped = ilu_planning.make_annotate_eagle_groups(community._annotate_eagle_groups)
+    wrapped(cfg, kv_cache_spec2, patched_groups, use_trailing_layer_fallback=True)
+    assert [g.is_eagle_group for g in patched_groups] == [False, True, True]
+
+    # Behavioral regression: drive real KVCacheManager + Scheduler._mamba_block_aligned_split
+    # with mamba_cache_mode="align" and retention_interval=0.
+    # req1 and req2 share 22 blocks (28,160 tokens) of a 26-block prompt.
+    # - Baseline: unflagged MLA reports junction=22*1280, so req2 checkpoints Mamba
+    #   at block 21 (22*1280), past Full's eagle-dropped lookup cap (21*1280) -> req3 hits 0.
+    # - Patched: MLA & Full both drop 1 eagle block -> junction=21*1280, req2 checkpoints
+    #   Mamba at block 20 (21*1280) -> req3 hits 21 blocks (26,880 tokens).
+    block_size = 1280
+    hasher = get_request_block_hasher(block_size, sha256)
+    shared_prefix = list(range(1, 22 * block_size + 1))
+
+    def _make_req(req_id: str, suffix_start: int) -> Request:
+        tokens = shared_prefix + list(
+            range(suffix_start, suffix_start + 4 * block_size)
+        )
+        sp = SamplingParams(max_tokens=16)
+        return Request(
+            request_id=req_id,
+            prompt_token_ids=tokens,
+            sampling_params=sp,
+            pooling_params=None,
+            block_hasher=hasher,
+        )
+
+    def _prefill_and_free(mgr: KVCacheManager, stub: SimpleNamespace, req: Request):
+        blocks, local_hit, junction = mgr.get_computed_blocks(req)
+        req.shared_prefix_boundary = junction
+        first = True
+        while req.num_computed_tokens < req.num_tokens:
+            new_local = local_hit if first else 0
+            start = req.num_computed_tokens + new_local
+            if start >= req.num_tokens:
+                break
+            num_new = Scheduler._mamba_block_aligned_split(
+                stub, req, req.num_tokens - start, new_local, 0
+            )
+            assert num_new > 0
+            assert (
+                mgr.allocate_slots(
+                    req,
+                    num_new,
+                    num_new_computed_tokens=new_local,
+                    new_computed_blocks=blocks if first else None,
+                    has_scheduled_reqs=False,
+                )
+                is not None
+            )
+            req.num_computed_tokens = start + num_new
+            _, retained = mgr.take_kv_cache_block_copies()
+            if retained:
+                mgr.block_pool.free_blocks(retained)
+            mgr.new_step_starts()
+            first = False
+        mgr.free(req)
+        return local_hit, junction
+
+    def _shared_prefix_hit_tokens(groups):
+        kv_cfg = KVCacheConfig(
+            num_blocks=200,
+            kv_cache_tensors=[],
+            kv_cache_groups=groups,
+            prefix_cache_retention_interval=0,
+        )
+        mgr = KVCacheManager(
+            kv_cache_config=kv_cfg,
+            max_model_len=131072,
+            scheduler_block_size=block_size,
+            hash_block_size=block_size,
+            max_in_flight_tokens=16384,
+            enable_caching=True,
+            use_eagle=True,
+        )
+        stub = SimpleNamespace(
+            cache_config=SimpleNamespace(block_size=block_size),
+            scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+            max_num_scheduled_tokens=1 << 20,
+            use_eagle=True,
+            use_eagle_block_drop=True,
+            hash_block_size=block_size,
+            mamba_has_prefill_checkpoint_blocks=False,
+            mamba_partial_cache_hit=False,
+            mamba_shared_prefix_checkpoint=False,
+        )
+
+        _prefill_and_free(mgr, stub, _make_req("req1", 100_000))
+        hit2, junction2 = _prefill_and_free(mgr, stub, _make_req("req2", 200_000))
+        _, hit3, _ = mgr.get_computed_blocks(_make_req("req3", 300_000))
+        return hit2, junction2, hit3
+
+    _, baseline_junction2, baseline_hit3 = _shared_prefix_hit_tokens(baseline_groups)
+    _, patched_junction2, patched_hit3 = _shared_prefix_hit_tokens(patched_groups)
+    assert baseline_junction2 == 22 * block_size
+    assert baseline_hit3 == 0
+    assert patched_junction2 == 21 * block_size
+    assert patched_hit3 == 21 * block_size
+
+
+def test_annotate_eagle_groups_unprefixed_and_looped_and_guards():
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    full = FullAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    mla = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    wrapped = ilu_planning.make_annotate_eagle_groups(community._annotate_eagle_groups)
+    cfg = _eagle_vllm_config(drop=True)
+
+    # 1. Unprefixed trailing drafter layer sharing index 61 across two caches.
+    unprefixed_spec = {
+        "model.layers.60.self_attn.attn": full,
+        "model.layers.61.self_attn.indexer": mla,
+        "model.layers.61.self_attn.attn": full,
+    }
+    unprefixed_groups = [
+        KVCacheGroupSpec(["model.layers.60.self_attn.attn"], full),
+        KVCacheGroupSpec(["model.layers.61.self_attn.indexer"], mla),
+        KVCacheGroupSpec(["model.layers.61.self_attn.attn"], full),
+    ]
+    wrapped(cfg, unprefixed_spec, unprefixed_groups, use_trailing_layer_fallback=True)
+    assert [g.is_eagle_group for g in unprefixed_groups] == [False, True, True]
+
+    # 2. Looped model where target layer 78 collides with MTP physical index 78:
+    # explicit .mtp_block. marker prevents flagging the target group.
+    looped_spec = {
+        "model.layers.78.self_attn.indexer": mla,
+        "model.layers.78.self_attn.attn": full,
+        "model.mtp_block.78.self_attn.attn": full,
+    }
+    looped_groups = [
+        KVCacheGroupSpec(["model.layers.78.self_attn.indexer"], mla),
+        KVCacheGroupSpec(["model.layers.78.self_attn.attn"], full),
+        KVCacheGroupSpec(["model.mtp_block.78.self_attn.attn"], full),
+    ]
+    wrapped(cfg, looped_spec, looped_groups, use_trailing_layer_fallback=True)
+    assert [g.is_eagle_group for g in looped_groups] == [False, False, True]
+
+    # 3. Guards: fallback=False or use_eagle_block_drop=False must leave groups untouched.
+    _, g_no_fb = _make_qwen4_like_specs_and_groups()
+    spec_no_fb, _ = _make_qwen4_like_specs_and_groups()
+    wrapped(cfg, spec_no_fb, g_no_fb, use_trailing_layer_fallback=False)
+    assert [g.is_eagle_group for g in g_no_fb] == [False, False, False]
+
+    spec_no_drop, g_no_drop = _make_qwen4_like_specs_and_groups()
+    wrapped(
+        _eagle_vllm_config(drop=False),
+        spec_no_drop,
+        g_no_drop,
+        use_trailing_layer_fallback=True,
+    )
+    assert [g.is_eagle_group for g in g_no_drop] == [False, False, False]
+
+
+def test_generate_scheduler_kv_cache_config_merges_pp_eagle_flags():
+    spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    # PP rank 0 owns no layers in group 1 so projection cleared is_eagle_group.
+    rank0 = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["model.layers.0.attn"], spec, is_eagle_group=False),
+            KVCacheGroupSpec([], spec, is_eagle_group=False),
+        ],
+    )
+    rank1 = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["model.layers.1.attn"], spec, is_eagle_group=False),
+            KVCacheGroupSpec(["mtp.layers.2.attn"], spec, is_eagle_group=True),
+        ],
+    )
+    scheduler_fn = ilu_planning.make_generate_scheduler_kv_cache_config(
+        community.generate_scheduler_kv_cache_config
+    )
+    sched_cfg = scheduler_fn([rank0, rank1])
+    assert [g.is_eagle_group for g in sched_cfg.kv_cache_groups] == [False, True]

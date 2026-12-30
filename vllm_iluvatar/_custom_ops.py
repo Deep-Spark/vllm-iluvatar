@@ -404,6 +404,29 @@ def router_gemm_bf16_fp32(input: torch.Tensor, weight: torch.Tensor) -> torch.Te
     return ixf_ops.gemm_bf16_bf16_fp32(input, weight, format="TN")
 
 
+def _prepare_topk_outputs(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if topk_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"topk_ids must have dtype int32 or int64, got {topk_ids.dtype}"
+        )
+    out_weights = (
+        topk_weights
+        if topk_weights.is_contiguous()
+        else torch.empty(
+            topk_weights.shape, dtype=topk_weights.dtype, device=topk_weights.device
+        )
+    )
+    out_ids = (
+        topk_ids
+        if topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+        else torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
+    )
+    return out_weights, out_ids
+
+
 def topk_softmax(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -413,6 +436,9 @@ def topk_softmax(
     e_score_correction_bias: torch.Tensor | None = None,
     is_padding: torch.Tensor | None = None,
 ) -> None:
+    orig_topk_weights = topk_weights
+    orig_topk_ids = topk_ids
+    topk_weights, topk_ids = _prepare_topk_outputs(orig_topk_weights, orig_topk_ids)
     ixf_ops.moe_fused_topk_bias(
         gating_output=gating_output,
         topk=topk_weights.shape[-1],
@@ -424,6 +450,10 @@ def topk_softmax(
         topk_ids=topk_ids,
     )
     _mask_topk_padding(topk_weights, topk_ids, is_padding)
+    if topk_weights is not orig_topk_weights:
+        orig_topk_weights.copy_(topk_weights)
+    if topk_ids is not orig_topk_ids:
+        orig_topk_ids.copy_(topk_ids)
 
 
 def topk_sigmoid(
@@ -436,6 +466,9 @@ def topk_sigmoid(
     routed_scaling_factor: float = 1.0,
     is_padding: torch.Tensor | None = None,
 ) -> None:
+    orig_topk_weights = topk_weights
+    orig_topk_ids = topk_ids
+    topk_weights, topk_ids = _prepare_topk_outputs(orig_topk_weights, orig_topk_ids)
     ixf_ops.moe_fused_topk_bias(
         gating_output=gating_output,
         topk=topk_weights.shape[-1],
@@ -447,6 +480,10 @@ def topk_sigmoid(
         topk_ids=topk_ids,
     )
     _mask_topk_padding(topk_weights, topk_ids, is_padding)
+    if topk_weights is not orig_topk_weights:
+        orig_topk_weights.copy_(topk_weights)
+    if topk_ids is not orig_topk_ids:
+        orig_topk_ids.copy_(topk_ids)
 
 
 def _take_v41_image_token_flag(ctx) -> bool:

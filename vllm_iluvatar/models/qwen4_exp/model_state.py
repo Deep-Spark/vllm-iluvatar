@@ -29,6 +29,7 @@ from ixformer.inference.functions.models.qwen3_next import (
 )
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import (
     get_conv_copy_spec,
@@ -39,7 +40,11 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
 )
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    MambaSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
@@ -51,6 +56,13 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.pd_ha
 )
 
 from .indexer import QSAPoolCarry
+from .ple_utils import (
+    assign_gdn_host_layer_ids,
+    is_kv_producer_only,
+    ixformer_supports_req_indexed_block_table,
+    qsa_carry_window_state_shape,
+    resolve_num_speculative_tokens,
+)
 
 logger = init_logger(__name__)
 
@@ -65,14 +77,32 @@ class Qwen4ExpModelState(MambaHybridModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
 
+        # A custom PP stage with zero local Mamba/GDN layers has no Mamba KV
+        # groups; disable align mode so neither prepare_attn nor preprocess
+        # calls upstream get_mamba_groups() (which asserts > 0 groups).
+        if self._align_mode and not any(
+            hasattr(m, "get_state_shape") and hasattr(m, "get_state_dtype")
+            for m in model.modules()
+        ):
+            self._align_mode = False
+
         self._logged_kv_cache_layout = False
         self._align_layout = None
+        self._align_layout_checked = False
         self._align_block_size = 0
+        self._persistent_block_tables: tuple[torch.Tensor, ...] | None = None
+        self._raw_input_ids_buf: torch.Tensor | None = None
         self._apc = bool(vllm_config.cache_config.enable_prefix_caching)
-        # PD decode admits a request whose prompt KV was pulled from the
-        # prefiller, so num_computed_tokens is already nonzero while the kit
-        # keeps prefix caching off. That resume is not a cache hit.
+        # PD decode admits a request whose prompt KV was transferred from the
+        # prefiller, so num_computed_tokens is already nonzero while prefix
+        # caching may be off. Only Push/Mooncake consumers carry sub-group QSA
+        # tail state in GDN aux pages; Pull PD relies on group-aligned handoff.
         self._pd_kv = pd_endpoint_satisfies_requirements(vllm_config)
+        kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+        self._pd_qsa_carry_consumer = bool(
+            qsa_carry_window_state_shape(vllm_config) is not None
+            and getattr(kv_cfg, "is_kv_consumer", False)
+        )
         self._compress_ratio = int(
             vllm_config.model_config.hf_text_config.indexer_compress_ratio
         )
@@ -85,6 +115,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
             f"got block_size={self.cache_config.block_size} "
             f"compress_ratio={self._compress_ratio}"
         )
+        self._qsa_indexers: tuple[Any, ...] = ()
+        self._qsa_host_group_ids: tuple[int, ...] | None = None
+        self._pending_qsa_restore_num_computed: dict[int, int] = {}
         self.qsa_carry = self._init_qsa_carry(model)
         # FULL graph replay does not call model(); capture-time tensor addresses
         # are replayed directly. Stage every per-step model input in storage
@@ -110,6 +143,26 @@ class Qwen4ExpModelState(MambaHybridModelState):
         self._query_start_loc_buf = torch.zeros(
             self.max_num_reqs + 1, dtype=torch.int32, device=device
         )
+        pp_size = int(
+            getattr(
+                getattr(vllm_config, "parallel_config", None),
+                "pipeline_parallel_size",
+                1,
+            )
+            or 1
+        )
+        if pp_size > 1 and not get_pp_group().is_first_rank:
+            # Non-first PP ranks have model_inputs["input_ids"] blanked by the
+            # runner. Own a persistent GPU buffer so FULL CUDA Graph capture and
+            # replay read live tokens from the exact captured address.
+            max_tokens = max(
+                int(getattr(self, "max_num_tokens", 0) or 0),
+                int(vllm_config.scheduler_config.max_num_batched_tokens),
+                int(vllm_config.compilation_config.max_cudagraph_capture_size or 0),
+            )
+            self._raw_input_ids_buf = torch.zeros(
+                max_tokens, dtype=torch.int32, device=device
+            )
         self._ngram_ctx_buf = torch.full(
             (self.max_num_reqs, self.ngram_ctx_len),
             self.ngram_eos_token_id,
@@ -122,8 +175,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
         # Rows are dense PLE-host rows, not all Mamba groups. This makes the
         # buffer size knowable before KV groups are initialized for capture.
         shape = (len(self.ple_layers), self.max_num_reqs)
-        if self._align_mode and vllm_config.num_speculative_tokens:
-            shape += (1 + vllm_config.num_speculative_tokens,)
+        num_spec = resolve_num_speculative_tokens(vllm_config)
+        if self._align_mode and num_spec:
+            shape += (1 + num_spec,)
         self._ple_idx_buf = torch.full(
             shape,
             NULL_BLOCK_ID,
@@ -162,12 +216,71 @@ class Qwen4ExpModelState(MambaHybridModelState):
                 seen.add(id(indexer))
         if not indexers:
             return None
+        indexers.sort(
+            key=lambda idx: (int(idx.layer_id), str(getattr(idx, "prefix", "")))
+        )
         head_dims = {int(indexer.index_head_dim) for indexer in indexers}
         assert len(head_dims) == 1, (
             f"Qwen4Exp QSA layers must share one indexer head dim, got {head_dims}"
         )
-        depth = self.vllm_config.num_speculative_tokens
+        depth = resolve_num_speculative_tokens(self.vllm_config)
         head_dim = head_dims.pop()
+        has_qsa_window = qsa_carry_window_state_shape(self.vllm_config) is not None
+        kv_transfer_cfg = getattr(self.vllm_config, "kv_transfer_config", None)
+        is_producer = bool(
+            has_qsa_window and getattr(kv_transfer_cfg, "is_kv_producer", False)
+        )
+        if has_qsa_window:
+            gdn_hosts = sorted(
+                (
+                    module
+                    for module in model.modules()
+                    if getattr(module, "qsa_carry_shape", None) is not None
+                ),
+                key=lambda module: int(module.layer_idx),
+            )
+            gdn_by_idx = {int(module.layer_idx): module for module in gdn_hosts}
+            text_config = self.vllm_config.model_config.hf_text_config
+            layer_types = getattr(text_config, "layer_types", None)
+            if layer_types:
+                gdn_global = [
+                    i for i, t in enumerate(layer_types) if t == "linear_attention"
+                ]
+                qsa_global = [
+                    i
+                    for i, t in enumerate(layer_types)
+                    if t == "full_attention"
+                    and getattr(text_config, "indexer_n_heads", None) is not None
+                ]
+                local_extra = [
+                    int(idx.layer_id)
+                    for idx in indexers
+                    if int(idx.layer_id) not in qsa_global
+                ]
+                host_map = assign_gdn_host_layer_ids(
+                    qsa_global + local_extra, gdn_global, prefer_same=False
+                )
+            else:
+                host_map = assign_gdn_host_layer_ids(
+                    [int(idx.layer_id) for idx in indexers],
+                    gdn_by_idx.keys(),
+                    prefer_same=False,
+                )
+            for indexer in indexers:
+                layer_id = int(indexer.layer_id)
+                host_id = host_map[layer_id]
+                host = gdn_by_idx.get(host_id)
+                if host is None:
+                    raise ValueError(
+                        f"Qwen4Exp QSA layer {layer_id} requires canonical GDN "
+                        f"host layer {host_id} on the same PP rank "
+                        f"(local GDN layers: {sorted(gdn_by_idx)}). "
+                        "Adjust VLLM_PP_LAYER_PARTITION."
+                    )
+                indexer.state_host = host
+                host.hosts_qsa_carry = True
+        self._qsa_indexers = tuple(indexers)
+
         carry = QSAPoolCarry(
             acc=torch.zeros(
                 (len(indexers), self.max_num_reqs, head_dim),
@@ -192,6 +305,14 @@ class Qwen4ExpModelState(MambaHybridModelState):
                 dtype=torch.int32,
                 device=self.device,
             ),
+            host_block_ids=torch.full(
+                (len(indexers), self.max_num_reqs),
+                NULL_BLOCK_ID,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            if is_producer
+            else None,
         )
         for row, indexer in enumerate(indexers):
             indexer.pool_carry = carry
@@ -207,32 +328,31 @@ class Qwen4ExpModelState(MambaHybridModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
-        num_computed = new_req_data.num_computed_tokens
-        if num_computed:
-            # A prefix hit or preemption resume lands on a scheduler-block
-            # boundary, and block_size % compress_ratio == 0, so the request
-            # resumes with no partially accumulated compression group: zeroing
-            # the QSA carry below is the restore. The PLE window resumes from
-            # its GDN-page snapshot and needs no per-request reset here.
-            # PD remote prefill is the other nonzero resume: the kit disables
-            # prefix caching. The Ilu NIXL scheduler rounds the prefiller keep
-            # count down to a QSA group boundary, so zeroing the carry is the
-            # restore. The boundary check below rejects any other resume.
-            if not self._apc and not self._pd_kv:
-                raise RuntimeError(
-                    "Qwen4Exp nonzero resume requires prefix caching or a "
-                    "PD KV connector"
-                )
-            if num_computed % self._compress_ratio:
-                raise RuntimeError(
-                    f"Qwen4Exp QSA resume needs a compression-group boundary, "
-                    f"got num_computed_tokens={num_computed} with "
-                    f"compress_ratio={self._compress_ratio}"
-                )
+        pending = getattr(self, "_pending_qsa_restore_num_computed", None)
+        if pending is not None:
+            pending.pop(req_index, None)
         if self.qsa_carry is not None:
             self.qsa_carry.acc[:, req_index].zero_()
             if self.qsa_carry.raw_history is not None:
                 self.qsa_carry.raw_history[:, req_index].zero_()
+        num_computed = new_req_data.num_computed_tokens
+        if num_computed:
+            if not self._apc and not getattr(self, "_pd_kv", False):
+                raise RuntimeError(
+                    "Qwen4Exp nonzero resume requires prefix caching or a "
+                    "PD KV connector"
+                )
+            if num_computed % self._compress_ratio != 0:
+                if not getattr(self, "_pd_qsa_carry_consumer", False):
+                    raise RuntimeError(
+                        "Qwen4Exp QSA resume needs a compression-group boundary, "
+                        f"got num_computed_tokens={num_computed} with "
+                        f"compress_ratio={self._compress_ratio}"
+                    )
+                if pending is None:
+                    pending = {}
+                    self._pending_qsa_restore_num_computed = pending
+                pending[req_index] = int(num_computed)
 
     def preprocess_state(
         self,
@@ -248,13 +368,25 @@ class Qwen4ExpModelState(MambaHybridModelState):
         """
         self._log_kv_cache_layout_once(kv_cache_config)
         num_reqs = input_batch.num_reqs
+        if num_reqs > 0:
+            pending = getattr(self, "_pending_qsa_restore_num_computed", None)
+            if pending:
+                self._restore_pending_qsa_carry(
+                    input_batch, block_tables, kv_cache_config
+                )
+            carry = getattr(self, "qsa_carry", None)
+            if carry is not None and carry.host_block_ids is not None:
+                self._gather_qsa_host_block_ids(
+                    input_batch, block_tables, kv_cache_config
+                )
         if self.ple is not None:
             self._gather_ple_state_indices(input_batch, block_tables, kv_cache_config)
             self._ple_state_indices_ready = True
         if not self._align_mode or num_reqs == 0:
             return
-        _, mamba_spec = self._get_mamba_group_info(kv_cache_config)
         layout = self._ensure_align_layout(kv_cache_config, block_tables)
+        if layout is None:
+            return
 
         # Both ops run every step: they fast-exit per request when the row did
         # not cross a block boundary, which is cheaper than the async-D2H of the
@@ -268,7 +400,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
             self._mamba_src_col_gpu,
             self._mamba_src_off_gpu,
             num_reqs,
-            mamba_spec.block_size,
+            self._align_block_size,
             backend="ixformer_native",
         )
         qwen_mamba_align_precopy(
@@ -280,6 +412,13 @@ class Qwen4ExpModelState(MambaHybridModelState):
             num_reqs,
             backend="ixformer_native",
         )
+
+    def bind_persistent_block_tables(self, block_tables_mgr: Any) -> None:
+        """Attach persistent req-indexed GPU block tables for PP > 1 align."""
+        raw_tables = getattr(block_tables_mgr, "block_tables", None)
+        if raw_tables is None:
+            return
+        self._persistent_block_tables = tuple(bt.gpu for bt in raw_tables)
 
     def postprocess_state(
         self,
@@ -302,6 +441,25 @@ class Qwen4ExpModelState(MambaHybridModelState):
         num_reqs = idx_mapping.shape[0]
         if num_reqs == 0:
             return
+        pp_size = getattr(
+            getattr(self.vllm_config, "parallel_config", None),
+            "pipeline_parallel_size",
+            1,
+        )
+        if pp_size > 1 and not getattr(layout, "req_indexed_block_table", False):
+            # Legacy ixformer (no req_indexed_block_table): _verify_supported_config
+            # blocks non-producer-only PP>1 + align + spec; guard here too so
+            # stale batch-indexed input_block_tables are never read when
+            # num_accepted > 1 (including kv_role='kv_both').
+            if resolve_num_speculative_tokens(
+                self.vllm_config
+            ) > 0 and not is_kv_producer_only(self.vllm_config):
+                raise RuntimeError(
+                    "Qwen4Exp PP > 1 align postcopy with speculative decoding "
+                    "requires req_indexed_block_table=True and bound persistent "
+                    "block tables"
+                )
+            return
         qwen_mamba_align_postcopy(
             layout,
             self.num_accepted_tokens_gpu,
@@ -323,10 +481,19 @@ class Qwen4ExpModelState(MambaHybridModelState):
         Mirrors ``MambaSpecDecodeGPUContext.initialize_from_forward_context``:
         the state tensors and the persistent block tables have stable
         ``data_ptr()`` for the engine's lifetime, so the tables are captured on
-        the first real batch and reused every step.
+        the first real batch and reused every step. Under ``PP > 1``, when the
+        installed ixformer supports ``req_indexed_block_table=True``, the
+        layout binds the persistent request-indexed ``block_tables[gid].gpu``
+        so deferred postcopy across intervening microbatches remains exact.
         """
         if self._align_layout is not None:
             return self._align_layout
+        if self._align_layout_checked:
+            return None
+        if not _has_mamba_groups(kv_cache_config):
+            self._align_layout_checked = True
+            self._align_mode = False
+            return None
         mamba_group_ids, mamba_spec = self._get_mamba_group_info(kv_cache_config)
         states, groups, is_conv = collect_mamba_states(
             kv_cache_config,
@@ -334,22 +501,181 @@ class Qwen4ExpModelState(MambaHybridModelState):
             self.model.get_mamba_state_copy_func(),
             self.vllm_config.compilation_config.static_forward_context,
         )
-        self._align_layout = build_mamba_align_layout(
-            states,
-            groups,
-            is_conv,
-            [block_tables[group_id] for group_id in mamba_group_ids],
-            is_conv_state_dim_first(),
+        if not states:
+            self._align_layout_checked = True
+            return None
+        pp_size = getattr(
+            getattr(self.vllm_config, "parallel_config", None),
+            "pipeline_parallel_size",
+            1,
         )
+        needs_req_indexed = (
+            pp_size > 1
+            and resolve_num_speculative_tokens(self.vllm_config) > 0
+            and not is_kv_producer_only(self.vllm_config)
+        )
+        if needs_req_indexed and (
+            self._persistent_block_tables is None
+            or not ixformer_supports_req_indexed_block_table()
+        ):
+            raise RuntimeError(
+                "Qwen4Exp PP > 1 with mamba_cache_mode='align' and speculative "
+                "decoding requires req_indexed_block_table=True and bound "
+                "persistent block tables"
+            )
+        use_req_indexed = (
+            pp_size > 1
+            and self._persistent_block_tables is not None
+            and ixformer_supports_req_indexed_block_table()
+        )
+        if use_req_indexed:
+            assert self._persistent_block_tables is not None
+            align_tables = [
+                self._persistent_block_tables[group_id] for group_id in mamba_group_ids
+            ]
+            self._align_layout = build_mamba_align_layout(
+                states,
+                groups,
+                is_conv,
+                align_tables,
+                is_conv_state_dim_first(),
+                req_indexed_block_table=True,
+            )
+        else:
+            self._align_layout = build_mamba_align_layout(
+                states,
+                groups,
+                is_conv,
+                [block_tables[group_id] for group_id in mamba_group_ids],
+                is_conv_state_dim_first(),
+            )
         self._align_block_size = mamba_spec.block_size
         logger.info_once(
             "Qwen4Exp mamba align via ixformer: %d states over %d groups, "
-            "conv_state_dim_first=%s.",
+            "conv_state_dim_first=%s, req_indexed_block_table=%s.",
             len(states),
             len(mamba_group_ids),
             is_conv_state_dim_first(),
+            use_req_indexed,
         )
         return self._align_layout
+
+    def _ensure_qsa_host_group_ids(
+        self, kv_cache_config: KVCacheConfig
+    ) -> tuple[int, ...]:
+        """Bind each QSA indexer's GDN state host to its Mamba KV-cache group id."""
+        if self._qsa_host_group_ids is not None:
+            return self._qsa_host_group_ids
+        layer_to_group_id = {
+            layer_name: group_id
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            for layer_name in group.layer_names
+        }
+        group_ids: list[int] = []
+        for indexer in self._qsa_indexers:
+            host = getattr(indexer, "state_host", None)
+            if host is None or host.prefix not in layer_to_group_id:
+                raise RuntimeError(
+                    f"QSA carry host {getattr(host, 'prefix', None)!r} is absent "
+                    "from KV cache groups"
+                )
+            group_ids.append(layer_to_group_id[host.prefix])
+        self._qsa_host_group_ids = tuple(group_ids)
+        return self._qsa_host_group_ids
+
+    def _gather_qsa_host_block_ids(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        """Record each active request slot's current Mamba block id on KV producers."""
+        carry = self.qsa_carry
+        assert carry is not None and carry.host_block_ids is not None
+        num_reqs = input_batch.num_reqs
+        group_ids = self._ensure_qsa_host_group_ids(kv_cache_config)
+        slots = input_batch.idx_mapping[:num_reqs].to(torch.long)
+        pages_by_group: dict[int, torch.Tensor] = {}
+        for row, group_id in enumerate(group_ids):
+            pages = pages_by_group.get(group_id)
+            if pages is None:
+                spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
+                table = mamba_get_block_table_tensor(
+                    block_tables[group_id][:num_reqs],
+                    input_batch.seq_lens[:num_reqs],
+                    spec,
+                    self.cache_config.mamba_cache_mode,
+                )
+                pages = table[:, 0]
+                pages_by_group[group_id] = pages
+            carry.host_block_ids[row, slots] = pages
+
+    def _restore_pending_qsa_carry(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        """Unpack transferred GDN-page QSA tail carry into QSAPoolCarry on Decode."""
+        carry = self.qsa_carry
+        pending = self._pending_qsa_restore_num_computed
+        if carry is None or not pending:
+            return
+        num_reqs = input_batch.num_reqs
+        idx_np = getattr(input_batch, "idx_mapping_np", None)
+        if idx_np is not None:
+            slots_cpu = [int(x) for x in idx_np[:num_reqs]]
+        else:
+            slots_cpu = [int(x) for x in input_batch.idx_mapping[:num_reqs].tolist()]
+        matched: list[tuple[int, int, int]] = []
+        for batch_row, slot in enumerate(slots_cpu):
+            saved_ncomp = pending.pop(slot, None)
+            if saved_ncomp is not None:
+                matched.append((batch_row, slot, saved_ncomp))
+        if not matched:
+            return
+
+        group_ids = self._ensure_qsa_host_group_ids(kv_cache_config)
+        batch_rows_t = torch.tensor(
+            [m[0] for m in matched], dtype=torch.long, device=self.device
+        )
+        slots_t = torch.tensor(
+            [m[1] for m in matched], dtype=torch.long, device=self.device
+        )
+        ncomp_t = torch.tensor(
+            [m[2] for m in matched], dtype=torch.int32, device=self.device
+        )
+
+        blocks_by_group: dict[int, torch.Tensor] = {}
+        for row, (indexer, group_id) in enumerate(zip(self._qsa_indexers, group_ids)):
+            blocks = blocks_by_group.get(group_id)
+            if blocks is None:
+                spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
+                table = mamba_get_block_table_tensor(
+                    block_tables[group_id][batch_rows_t],
+                    ncomp_t,
+                    spec,
+                    self.cache_config.mamba_cache_mode,
+                )
+                blocks = table[:, 0].to(torch.long)
+                blocks_by_group[group_id] = blocks
+            host = getattr(indexer, "state_host", None)
+            qsa_window = getattr(host, "qsa_carry_window", None)
+            if host is None or qsa_window is None:
+                raise RuntimeError(
+                    "QSA carry restore requires a bound GDN state_host with "
+                    f"qsa_carry_window for indexer {getattr(indexer, 'prefix', row)!r}"
+                )
+            packed = qsa_window[blocks]
+            acc_fp32 = (
+                packed[:, :2, :]
+                .reshape(len(matched), -1)
+                .contiguous()
+                .view(torch.float32)
+            )
+            carry.acc[row, slots_t] = acc_fp32
+            if carry.raw_history is not None and packed.shape[1] > 2:
+                carry.raw_history[row, slots_t] = packed[:, 2:, :]
 
     def _ensure_ple_group_ids(self, kv_cache_config: KVCacheConfig) -> tuple[int, ...]:
         """Bind each PLE host to a dense row in the persistent index buffer."""
@@ -412,6 +738,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
         # host rows here, still before the captured model forward executes.
         if self.ple is not None:
             self._ensure_ple_group_ids(kv_cache_config)
+        if self._align_mode and not _has_mamba_groups(kv_cache_config):
+            self._align_mode = False
         return super().prepare_attn(
             input_batch,
             cudagraph_mode,
@@ -462,7 +790,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         compilation_config = self.vllm_config.compilation_config
         max_capture = compilation_config.max_cudagraph_capture_size
         decode_max_bs = self.max_num_reqs * (
-            int(self.vllm_config.num_speculative_tokens) + 1
+            resolve_num_speculative_tokens(self.vllm_config) + 1
         )
         if max_capture is not None:
             decode_max_bs = min(decode_max_bs, max_capture)
@@ -493,6 +821,27 @@ class Qwen4ExpModelState(MambaHybridModelState):
         if self.ple is None:
             model_inputs["state_indices"] = state_indices
             return model_inputs
+
+        # Non-first PP ranks have model_inputs["input_ids"] blanked by the
+        # runner after merging prepare_inputs(); stage into the persistent
+        # buffer so both eager and FULL CUDA Graph replay read live tokens.
+        raw_buf = getattr(self, "_raw_input_ids_buf", None)
+        if raw_buf is not None:
+            n_tokens = input_batch.input_ids.shape[0]
+            padded_tokens = max(
+                n_tokens,
+                int(getattr(input_batch, "num_tokens_after_padding", n_tokens)),
+            )
+            if padded_tokens > raw_buf.shape[0]:
+                raise RuntimeError(
+                    f"Qwen4Exp raw_input_ids staging overflow: padded_tokens="
+                    f"{padded_tokens} exceeds buffer capacity {raw_buf.shape[0]}"
+                )
+            raw_ids = raw_buf[:padded_tokens]
+            raw_ids[:n_tokens].copy_(input_batch.input_ids, non_blocking=True)
+            if padded_tokens > n_tokens:
+                raw_ids[n_tokens:].zero_()
+            model_inputs["raw_input_ids"] = raw_ids
 
         query_start_loc = self._query_start_loc_buf[: padded_num_reqs + 1]
         query_start_loc.copy_(
@@ -534,7 +883,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         model_inputs["ngram_context"] = ngram_context
         model_inputs["ple_state_indices"] = self._ple_idx_buf[:, :padded_num_reqs]
         model_inputs["ple_conv_state"] = None
-        if self.vllm_config.num_speculative_tokens:
+        if resolve_num_speculative_tokens(self.vllm_config):
             if num_reqs < padded_num_reqs:
                 starts[num_reqs:].zero_()
             model_inputs["ple_starts"] = starts
@@ -555,6 +904,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
         model_inputs["state_indices"] = self._state_indices_buf[:num_reqs].fill_(-1)
         if self.ple is None:
             return model_inputs
+        raw_buf = getattr(self, "_raw_input_ids_buf", None)
+        if raw_buf is not None:
+            model_inputs["raw_input_ids"] = raw_buf[:num_tokens].zero_()
         base = num_tokens // num_reqs
         extra = num_tokens % num_reqs
         lens = [base + 1 if i >= num_reqs - extra else base for i in range(num_reqs)]
@@ -573,7 +925,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
             NULL_BLOCK_ID
         )
         model_inputs["ple_conv_state"] = None
-        if self.vllm_config.num_speculative_tokens:
+        if resolve_num_speculative_tokens(self.vllm_config):
             model_inputs["ple_starts"] = self._ple_start_buf[:num_reqs].zero_()
             model_inputs["ple_has_initial_state"] = None
         else:
@@ -635,17 +987,33 @@ def collect_mamba_states(
                 f"{layer_name}: {len(kv_caches)} state tensors for "
                 f"{len(copy_funcs)} state types"
             )
+            base_count = getattr(layer, "_base_state_count", 2)
+            has_ple = getattr(layer, "ple_window_shape", None) is not None
+            has_qsa = getattr(layer, "qsa_carry_shape", None) is not None
+            ple_idx = base_count if has_ple else -1
+            qsa_idx = (base_count + int(has_ple)) if has_qsa else -1
             for state_type_idx, state in enumerate(kv_caches):
-                is_ple_window = (
-                    state_type_idx == len(kv_caches) - 1
-                    and getattr(layer, "ple_window_shape", None) is not None
-                )
-                if is_ple_window and not getattr(layer, "hosts_ple_window", False):
+                if state_type_idx == qsa_idx:
+                    continue
+                if state_type_idx == ple_idx and not getattr(
+                    layer, "hosts_ple_window", False
+                ):
                     continue
                 states.append(state)
                 groups.append(group_slot)
                 is_conv.append(is_conv_by_type[state_type_idx])
     return states, groups, is_conv
+
+
+def _has_mamba_groups(kv_cache_config: KVCacheConfig) -> bool:
+    """Return True when kv_cache_config contains at least one Mamba group."""
+    for group in kv_cache_config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            spec = spec.first_spec
+        if isinstance(spec, MambaSpec) and group.layer_names:
+            return True
+    return False
 
 
 def _find_ple_layers(model: nn.Module) -> tuple[nn.Module, ...]:

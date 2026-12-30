@@ -125,9 +125,9 @@ done
 
 ### DP8/EP8 Offload Prefill 复现
 
-TG300 DP8/EP8 Offload Prefill 的启动脚本、冻结负载和双窗口客户端在
-llm-modelzoo PR #409
-的 `ivcore30/DeepSeek-V4.1-Flash/dp8-offload-prefill/`。
+TG300 DP8/EP8 Offload Prefill 的启动脚本、冻结负载和双窗口客户端位于 llm-modelzoo 的
+`ivcore30/DeepSeek-V4.1-Flash/dp8-offload-prefill/` 目录中。
+本轮 replay 使用的脚本版本为 `74f94ff9`。
 该目录与同模型的 C160、Push-PD 脚本分开维护。复现需要同时设置
 `VLLM_ILU_DSV41_PERF=1`、`VLLM_ILU_ASYNC_DETOKENIZER=1`、`VLLM_ILU_API_REUSEPORT=1` 和 `DP8_FAST_OPS=1`，
 其余 `DP8_*`、`P1_*`、`VLLM_ILU_V41_*` 选项以该目录 `run_serve.sh` 为准。

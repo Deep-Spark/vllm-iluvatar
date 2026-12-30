@@ -14,7 +14,7 @@ from vllm.utils.deep_gemm import (
     get_paged_mqa_logits_metadata,
     has_deep_gemm,
 )
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -748,6 +748,44 @@ def get_max_decode_context_len(vllm_config: VllmConfig, compress_ratio: int) -> 
     return cdiv(vllm_config.model_config.max_model_len, compress_ratio)
 
 
+def prefill_logits_elem_bytes_for_dtype(idx_kv_dtype: str) -> int:
+    """Bytes per prefill logits element budgeted by the indexer chunker."""
+    return 2 if idx_kv_dtype == "int8" else 4
+
+
+def indexer_logits_workspace_elements(
+    vllm_config: VllmConfig,
+    *,
+    compress_ratio: int = 1,
+) -> int:
+    """Return shared BF16 scratch elements covering prefill chunks and decode."""
+    tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    # V2 bounds padded decode graphs by requests * verification width,
+    # including the sampled token. The batch token budget also caps rows.
+    decode_rows = min(
+        tokens,
+        vllm_config.scheduler_config.max_num_seqs
+        * vllm_config.uniform_decode_query_len,
+    )
+    # Match the metadata builder's chunk budget. INT8 chunks can fit
+    # twice as many logits. Both paths pad BF16 rows to a multiple of 32.
+    elem_bytes = prefill_logits_elem_bytes_for_dtype(
+        indexer_kv_dtype_for_config(vllm_config)
+    )
+    max_pool_len = get_max_decode_context_len(vllm_config, compress_ratio)
+    aligned_pool_len = round_up(max_pool_len, 32)
+    prefill_elements = min(
+        envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // elem_bytes
+        + tokens * 31,
+        tokens * aligned_pool_len,
+    )
+    return max(
+        prefill_elements,
+        decode_rows * aligned_pool_len,
+        aligned_pool_len,
+    )
+
+
 class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     reorder_batch_threshold: int = 1
     natively_supported_next_n: list[int] = [1, 2]
@@ -837,7 +875,9 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # INT8 paged MQA logits writes BF16 (2 bytes/elem) instead of FP32.
         # On ivcore11 (16 SMs, 32 CTAs/wave, 8 queries/CTA -> 256 queries/wave),
         # aligning subchunk M down to 256 avoids under-filled wave tails.
-        self._prefill_logits_elem_bytes = 2 if _idx_kv_dtype == "int8" else 4
+        self._prefill_logits_elem_bytes = prefill_logits_elem_bytes_for_dtype(
+            _idx_kv_dtype
+        )
         self._prefill_subchunk_q_align = (
             256 if (_idx_kv_dtype == "int8" and _corex_arch == "ivcore11") else 1
         )

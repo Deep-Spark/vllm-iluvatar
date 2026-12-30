@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import Enum
 
 import ixformer.inference.functions as ixfops
@@ -21,6 +22,7 @@ from vllm.models.glm5next.common.sparse_indexer import (
     _scatter_decode_tokens_by_request,
 )
 from vllm.models.glm5next.sparse_indexer import SparseAttnIndexerKpool
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
     _resolve_layer_name,
@@ -59,6 +61,26 @@ class IndexerType(Enum):
     FP4 = "fp4"
 
 
+def _logits_view(
+    scratch: torch.Tensor | None,
+    rows: int,
+    columns: int,
+    dtype: torch.dtype,
+) -> torch.Tensor | None:
+    if scratch is None or dtype.itemsize != scratch.element_size():
+        return None
+    stride = round_up(columns, 32)
+    needed = rows * stride
+    if needed > scratch.numel():
+        raise RuntimeError(
+            "GLM5Next sparse indexer logits exceed reserved workspace: "
+            f"rows={rows}, columns={columns}, stride={stride}, "
+            f"needed={needed}, capacity={scratch.numel()}"
+        )
+    buf = scratch if scratch.dtype == dtype else scratch.view(dtype)
+    return buf[:needed].view(rows, stride)[:, :columns]
+
+
 def _kpool_mqa_logits(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -75,7 +97,9 @@ def _kpool_mqa_logits(
     max_context_len: int,
     indexer_type: IndexerType,
     packed_queries: bool = False,
+    logits: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    logits_kwargs = {"logits": logits} if logits is not None else {}
     if indexer_type == IndexerType.FP8:
         return ixfops.dsa_indexer_mqa_logits_with_kvcache_fp8(
             q,
@@ -88,6 +112,7 @@ def _kpool_mqa_logits(
             max_kv_len=max_kv_len,
             max_context_len=max_context_len,
             valid_lens=valid_lens,
+            **logits_kwargs,
         )
     elif indexer_type in (IndexerType.BF16, IndexerType.INT8):
         return ixfops.dsa_indexer_mqa_logits_with_kvcache(
@@ -105,6 +130,7 @@ def _kpool_mqa_logits(
             packed_queries=packed_queries,
             # Top-k reads only ke - ks == valid_lens; padded rows have length 0.
             mask_invalid=indexer_type != IndexerType.BF16,
+            **logits_kwargs,
         )
     else:
         raise NotImplementedError(f"Unsupported indexer type: {indexer_type}")
@@ -170,6 +196,7 @@ def ilu_sparse_attn_indexer_kpool(
     tail_prefix: str | None = None,
     topk_backend: str = "auto",
     compact_pool_indices: bool = False,
+    logits_workspace: torch.Tensor | Callable[[], torch.Tensor | None] | None = None,
 ) -> torch.Tensor:
     attn_metadata = get_forward_context().attn_metadata
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
@@ -252,6 +279,20 @@ def ilu_sparse_attn_indexer_kpool(
     elif num_tokens < hidden_states.shape[0]:
         topk_indices_buffer[num_tokens : hidden_states.shape[0]] = -1
 
+    resolved_workspace: torch.Tensor | None = None
+    workspace_resolved = False
+
+    def _get_logits_workspace() -> torch.Tensor | None:
+        nonlocal resolved_workspace, workspace_resolved
+        if not workspace_resolved:
+            resolved_workspace = (
+                logits_workspace() if callable(logits_workspace) else logits_workspace
+            )
+            workspace_resolved = True
+        return resolved_workspace
+
+    logits_dtype = q_quant.dtype if indexer_type == IndexerType.BF16 else torch.bfloat16
+
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
@@ -277,6 +318,12 @@ def ilu_sparse_attn_indexer_kpool(
                 max_context_len=chunk.max_context_len,
                 indexer_type=indexer_type,
                 packed_queries=True,
+                logits=_logits_view(
+                    _get_logits_workspace(),
+                    q_slice.shape[0],
+                    chunk.max_context_len,
+                    logits_dtype,
+                ),
             )
             _select_pools_and_expand(
                 logits,
@@ -338,6 +385,12 @@ def ilu_sparse_attn_indexer_kpool(
         ):
             return topk_indices_buffer
 
+        if decode_metadata.max_context_len == 0:
+            # No pooled KV entries exist yet (e.g. compact_pool_indices did not
+            # pre-clear topk_indices_buffer), and logits kernels reject 0 cols.
+            topk_indices_buffer[:num_decode_tokens].fill_(-1)
+            return topk_indices_buffer
+
         q_dec = q_quant[:num_decode_tokens]
         w_dec = weights[:num_decode_tokens]
         score_q, packed_queries = decode_metadata.cu_seqlens_q, False
@@ -358,6 +411,12 @@ def ilu_sparse_attn_indexer_kpool(
             max_context_len=decode_metadata.max_context_len,
             indexer_type=indexer_type,
             packed_queries=packed_queries,
+            logits=_logits_view(
+                _get_logits_workspace(),
+                num_decode_tokens,
+                decode_metadata.max_context_len,
+                logits_dtype,
+            ),
         )
         _select_pools_and_expand(
             logits,
@@ -542,6 +601,10 @@ class IluSparseAttnIndexerKpool(SparseAttnIndexerKpool):
             self.tail_cache.prefix if self.tail_cache is not None else None,
             "auto",
             getattr(self, "compact_pool_indices", False),
+            # Pass the resolver callable rather than a materialized tensor so
+            # @eager_break_during_capture never pins a capture-time weak_ref to
+            # a WorkspaceManager buffer that could resize or vary by ubatch.
+            getattr(self.k_cache, "logits_workspace", None),
         )
 
     forward_native = forward_cuda

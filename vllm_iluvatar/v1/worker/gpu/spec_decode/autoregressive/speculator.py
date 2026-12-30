@@ -1262,6 +1262,50 @@ def make_propose(orig_propose):
     return propose
 
 
+def _can_skip_subsequent_draft_attn_metadata(self) -> bool:
+    """True when FULL draft decode steps >= 2 only need updated slot_mappings.
+
+    For GLM DSA MTP (``index_share_for_mtp_iteration``), draft steps 1+ set
+    ``skip_topk=True`` so ``DEEPSEEK_V32_INDEXER`` never executes, and
+    ``FLASHMLA_SPARSE`` (non-V4, ``compress_ratio == 1``) only consumes
+    ``slot_mapping`` (refreshed by ``compute_slot_mappings``), ``seq_lens``
+    (updated in-place by ``update_draft_inputs``), and constant
+    ``req_id_per_token`` / ``query_start_loc`` / ``block_table`` written on
+    step 1.
+    """
+    inner = getattr(getattr(self, "model", None), "model", None)
+    layers = getattr(inner, "layers", None)
+    if not isinstance(layers, torch.nn.ModuleDict) or not layers:
+        return False
+    if (
+        getattr(self, "dcp_size", 1) > 1
+        or getattr(self, "num_speculative_steps", 0) <= 1
+    ):
+        return False
+    for layer in layers.values():
+        mtp_block = getattr(layer, "mtp_block", None)
+        self_attn = getattr(mtp_block, "self_attn", None)
+        if self_attn is None or not getattr(self_attn, "skip_topk", False):
+            return False
+    attn_groups = getattr(self, "attn_groups", None)
+    if not attn_groups:
+        return False
+    for groups in attn_groups:
+        for group in groups:
+            backend_name = group.backend.get_name()
+            if backend_name == "DEEPSEEK_V32_INDEXER":
+                continue
+            if backend_name == "FLASHMLA_SPARSE":
+                builder = getattr(group, "metadata_builder", None)
+                if getattr(builder, "is_deepseek_v4", False) or (
+                    getattr(builder, "compress_ratio", 1) != 1
+                ):
+                    return False
+                continue
+            return False
+    return True
+
+
 def make_multi_step_decode(
     orig_msd: Callable[..., None],
 ) -> Callable[..., None]:
@@ -1269,9 +1313,9 @@ def make_multi_step_decode(
     eager tail (``_generate_draft_tail``), which runs the non-graph-safe
     all_gather + argmax + update.
 
-    Done by temporarily wrapping ``run_fullgraph`` on this speculator's decode
-    cudagraph manager for the duration of the community method, so the tail
-    interleaves per step without re-implementing the loop.
+    For GLM DSA MTP FULL graphs with ``skip_topk=True``, also avoids rebuilding
+    unused per-step attention metadata and ``slot_mappings_by_layer`` dicts on
+    draft steps 2..N-1.
     """
 
     @functools.wraps(orig_msd)
@@ -1283,7 +1327,45 @@ def make_multi_step_decode(
         num_tokens_across_dp,
         seq_lens_cpu_upper_bound,
     ):
-        if _use_tp1_full_draft_graph(self):
+        use_tp1_full = _use_tp1_full_draft_graph(self)
+        mgr = self.decode_cudagraph_manager
+        if (
+            mgr is not None
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and not skip_attn
+            and _can_skip_subsequent_draft_attn_metadata(self)
+        ):
+            logger.info_once(
+                "Using fast FULL draft decode loop (skipping redundant "
+                "steps 2..%d attention metadata rebuilds, tp1_full=%s)",
+                self.num_speculative_steps - 1,
+                use_tp1_full,
+            )
+            positions = self.input_buffers.positions[:num_reqs]
+            query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+            idx_mapping = self.idx_mapping[:num_reqs]
+            for step in range(1, self.num_speculative_steps):
+                if self.advance_draft_positions or step == 1:
+                    self.block_tables.compute_slot_mappings(
+                        idx_mapping,
+                        query_start_loc,
+                        positions,
+                        batch_desc.num_tokens,
+                    )
+                    if step == 1:
+                        self._build_uniform_attn_metadata(
+                            num_reqs=num_reqs,
+                            batch_desc=batch_desc,
+                            num_query_per_req=1,
+                            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                            step=step,
+                        )
+                self.current_draft_step.fill_(step)
+                mgr.run_fullgraph(batch_desc)
+                if not use_tp1_full:
+                    self._generate_draft_tail(num_reqs)
+            return
+        if use_tp1_full:
             return orig_msd(
                 self,
                 num_reqs,
@@ -1292,7 +1374,7 @@ def make_multi_step_decode(
                 num_tokens_across_dp,
                 seq_lens_cpu_upper_bound,
             )
-        mgr = self.decode_cudagraph_manager
+
         orig_rfg = None if mgr is None else mgr.run_fullgraph
 
         def run_fullgraph_with_tail(desc):
@@ -1349,8 +1431,11 @@ def _generate_draft_graph_part(
     # copy is captured, so on replay it writes the replayed _run_model outputs
     # here; the eager tail reads these. No graph-pool tensor is kept past
     # capture (holding those corrupts the shared graph pool's address reuse).
-    self._cg_out_last_hidden[:num_reqs].copy_(last_hidden_states[:num_reqs])
     self._cg_out_hidden[:num_reqs].copy_(hidden_states[:num_reqs])
+    same_hidden = last_hidden_states is hidden_states
+    self._cg_out_same_hidden = same_hidden
+    if not same_hidden:
+        self._cg_out_last_hidden[:num_reqs].copy_(last_hidden_states[:num_reqs])
 
 
 def _generate_draft_tail(self, num_reqs: int) -> None:
@@ -1360,7 +1445,12 @@ def _generate_draft_tail(self, num_reqs: int) -> None:
     are not captured because the all_gather is not graph-safe on ixfd.
     """
     idx_mapping = self.idx_mapping[:num_reqs]
-    sample_hidden_states = self._cg_out_last_hidden[:num_reqs]
+    src_last = (
+        self._cg_out_hidden
+        if getattr(self, "_cg_out_same_hidden", False)
+        else self._cg_out_last_hidden
+    )
+    sample_hidden_states = src_last[:num_reqs]
     sample_src_positions = self.sample_src_positions[:num_reqs]
     draft_tokens = self.sample_draft(
         sample_hidden_states,

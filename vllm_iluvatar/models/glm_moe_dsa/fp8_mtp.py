@@ -106,9 +106,159 @@ class _Fp8DraftLMHeadProxy:
         self.weight_scale.copy_(scale.reshape(-1))
 
 
+_W4A8_LM_HEAD_VALID_GROUP_SIZES = (0, 128, 256, 320, 512)
+_W4A8_LM_HEAD_MSE_CLIP_RATIOS = (0.76, 0.80, 0.84, 0.88, 0.92, 0.96, 1.00)
+_W4A8_LM_HEAD_MAX_CACHED_M = 4096
+
+
+def _quantize_draft_lm_head_w4a8(
+    weight: torch.Tensor,
+    group_size: int,
+    chunk_rows: int = 4096,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize BF16/FP16 ``[N, K]`` head weight to ixmm W4A8 NN layout.
+
+    Quantizes and preswizzles in ``chunk_rows``-wide N slices (multiple of 512)
+    on GPU so peak temporary VRAM stays under ~250 MiB instead of expanding the
+    entire ``[1, K, N]`` matrix to ``int64`` at once.
+    """
+    from ixmm.gemm.i4_i8_fp16 import preswizzle_w4a8_weight
+
+    n, k = weight.shape
+    device = weight.device
+    packed_weight = torch.empty((1, k, n // 2), dtype=torch.int8, device=device)
+    effective_gs = group_size if group_size > 0 else k
+    num_groups = k // effective_gs
+    if group_size > 0:
+        scales = torch.empty((n, num_groups), dtype=torch.float32, device=device)
+    else:
+        scales = torch.empty((n,), dtype=torch.float32, device=device)
+
+    for start in range(0, n, chunk_rows):
+        end = min(start + chunk_rows, n)
+        c = end - start
+        chunk = weight[start:end].float()
+        chunk_g = chunk.view(c, num_groups, effective_gs)
+        amax = chunk_g.abs().amax(dim=2, keepdim=True)
+        best_err = torch.full((c, num_groups), float("inf"), device=device)
+        best_scale = (amax / 7.0).clamp(min=1e-8).squeeze(-1)
+        for ratio in _W4A8_LM_HEAD_MSE_CLIP_RATIOS:
+            s = (amax * ratio / 7.0).clamp(min=1e-8)
+            q = torch.round(chunk_g / s).clamp(-8, 7)
+            err = ((q * s - chunk_g) ** 2).mean(dim=2)
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_scale = torch.where(better, s.squeeze(-1), best_scale)
+        scales[start:end] = best_scale if group_size > 0 else best_scale.squeeze(-1)
+        q_chunk = (
+            torch.round(chunk_g / best_scale.unsqueeze(-1))
+            .clamp(-8, 7)
+            .to(torch.int8)
+            .view(c, k)
+        )
+
+        q_kn = q_chunk.transpose(0, 1).unsqueeze(0).contiguous()
+        del chunk, q_chunk
+        packed_weight[:, :, start // 2 : end // 2] = preswizzle_w4a8_weight(
+            q_kn, panel_n=0
+        )
+        del q_kn
+
+    if group_size > 0:
+        weight_scale = scales.transpose(0, 1).unsqueeze(0).contiguous()
+    else:
+        weight_scale = scales.unsqueeze(0).contiguous()
+    return packed_weight, weight_scale
+
+
+class _W4A8DraftLMHeadLinearMethod:
+    """CUDA-graph-safe W4A8 INT4xINT8 linear method for draft-only LM head."""
+
+    def __init__(self) -> None:
+        from ixmm.gemm.i4_i8_fp16 import gemm_i4_i8_fp16_graph_group_v3
+
+        self._gemm = gemm_i4_i8_fp16_graph_group_v3
+
+    def apply(
+        self,
+        layer: _W4A8DraftLMHeadProxy,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        orig_shape = x.shape[:-1]
+        k = x.shape[-1]
+        n = layer.output_size_per_partition
+        x_2d = x.reshape(-1, k).contiguous()
+        m = x_2d.shape[0]
+        if m == 0:
+            return torch.empty((*orig_shape, n), dtype=x.dtype, device=x.device)
+
+        x_q, x_s = ixf_ops.scaled_int8_quant(x_2d)
+        x_s = x_s.reshape(-1)
+        if m < layer._group_layout_table.shape[0]:
+            group_layout = layer._group_layout_table[m : m + 1]
+        else:
+            group_layout = torch.tensor([[0, m]], dtype=torch.int32, device=x.device)
+
+        out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+        bias_2d = bias.unsqueeze(0) if (bias is not None and bias.ndim == 1) else bias
+        self._gemm(
+            x_q,
+            layer.weight,
+            x_s,
+            layer.weight_scale,
+            group_layout,
+            out,
+            bias=bias_2d,
+            group_size=layer.group_size,
+        )
+        return out.reshape(*orig_shape, n)
+
+
+class _W4A8DraftLMHeadProxy:
+    """Draft-only W4A8 LM head proxy; the original tied head is never mutated."""
+
+    def __init__(self, head: torch.nn.Module, group_size: int) -> None:
+        self.tp_size = head.tp_size
+        self.shard_indices = head.shard_indices
+        self.output_size_per_partition, self.input_size_per_partition = (
+            head.weight.shape
+        )
+        self.group_size = group_size
+        self.weight, self.weight_scale = _quantize_draft_lm_head_w4a8(
+            head.weight.data, group_size=group_size
+        )
+        device = head.weight.device
+        starts = torch.zeros(
+            _W4A8_LM_HEAD_MAX_CACHED_M + 1, dtype=torch.int32, device=device
+        )
+        ends = torch.arange(
+            _W4A8_LM_HEAD_MAX_CACHED_M + 1, dtype=torch.int32, device=device
+        )
+        self._group_layout_table = torch.stack((starts, ends), dim=1).contiguous()
+        self.quant_method = _W4A8DraftLMHeadLinearMethod()
+
+    @torch.inference_mode()
+    def refresh(self, head: torch.nn.Module) -> None:
+        """Keep the controller's head identity and captured tensor addresses."""
+        if (
+            head.weight.shape
+            != (self.output_size_per_partition, self.input_size_per_partition)
+            or head.weight.device != self.weight.device
+            or head.tp_size != self.tp_size
+            or head.shard_indices != self.shard_indices
+        ):
+            raise ValueError("W4A8 MTP head layout changed during weight reload")
+        weight, weight_scale = _quantize_draft_lm_head_w4a8(
+            head.weight.detach(), group_size=self.group_size
+        )
+        self.weight.copy_(weight)
+        self.weight_scale.copy_(weight_scale)
+
+
 class IluGlmMoeDsaFp8MultiTokenPredictorLayer(IluGlmMoeDsaMultiTokenPredictorLayer):
     decoder_layer_cls = IluGlmMoeDsaFp8DecoderLayer
-    _fp8_head_proxy: _Fp8DraftLMHeadProxy | None = None
+    _fp8_head_proxy: _Fp8DraftLMHeadProxy | _W4A8DraftLMHeadProxy | None = None
     _fp8_eh_weight: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def _refresh_eh_weight(
@@ -138,7 +288,10 @@ class IluGlmMoeDsaFp8MultiTokenPredictor(IluGlmMoeDsaMultiTokenPredictor):
 
     def get_head_inputs(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
-    ) -> tuple[torch.nn.Module | _Fp8DraftLMHeadProxy, torch.Tensor]:
+    ) -> tuple[
+        torch.nn.Module | _Fp8DraftLMHeadProxy | _W4A8DraftLMHeadProxy,
+        torch.Tensor,
+    ]:
         """Use the same head and final normalization for logits and greedy drafts."""
         layer_idx = self.mtp_start_layer_idx + spec_step_idx % self.num_mtp_layers
         layer = self.layers[str(layer_idx)]
@@ -179,7 +332,8 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
         ):
             return None
         layer = self.model.layers[str(self.model.mtp_start_layer_idx)]
-        return layer._fp8_head_proxy
+        proxy = layer._fp8_head_proxy
+        return proxy if isinstance(proxy, _Fp8DraftLMHeadProxy) else None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # The draft loader is handed the whole checkpoint and filters by spec
@@ -218,7 +372,14 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
     @torch.inference_mode()
     def refresh_fp8_draft_heads(self, *, allow_meta: bool = False) -> None:
         """Requantize after a checkpoint load or a finalized weight transfer."""
-        enabled = envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD and is_ivcore30()
+        use_w4a8 = envs.VLLM_ILU_GLM_MTP_W4A8_LM_HEAD and is_ivcore30()
+        use_fp8 = (
+            envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD
+            and is_ivcore30()
+            and self.quant_config is not None
+        )
+        enabled = use_w4a8 or use_fp8
+        w4a8_gs = envs.VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE
         for layer in self.model.layers.values():
             if not enabled and layer._fp8_head_proxy is None:
                 continue
@@ -240,12 +401,54 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
                 and weight.shape[1] % 64 == 0
             )
             if layer._fp8_head_proxy is not None:
-                if not supported:
+                proxy_enabled = (
+                    use_w4a8
+                    if isinstance(layer._fp8_head_proxy, _W4A8DraftLMHeadProxy)
+                    else use_fp8
+                )
+                if not supported or not proxy_enabled:
                     raise ValueError("Cannot disable the active FP8 MTP head on reload")
                 layer._fp8_head_proxy.refresh(head)
             elif supported:
-                layer._fp8_head_proxy = _Fp8DraftLMHeadProxy(head, self.quant_config)
-                logger.info_once(
-                    "GLM FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
-                    tuple(weight.shape),
-                )
+                if use_w4a8:
+                    if w4a8_gs in _W4A8_LM_HEAD_VALID_GROUP_SIZES and (
+                        w4a8_gs == 0 or weight.shape[1] % w4a8_gs == 0
+                    ):
+                        try:
+                            layer._fp8_head_proxy = _W4A8DraftLMHeadProxy(
+                                head, group_size=w4a8_gs
+                            )
+                            logger.info_once(
+                                "GLM FP8 MTP: built draft-only W4A8 lm_head %s "
+                                "(group_size=%d) using ixmm W4A8 v3",
+                                tuple(weight.shape),
+                                w4a8_gs,
+                            )
+                            continue
+                        except (
+                            ImportError,
+                            AttributeError,
+                            OSError,
+                            RuntimeError,
+                            ValueError,
+                        ) as exc:
+                            logger.warning_once(
+                                "GLM FP8 MTP: failed to build W4A8 draft lm_head "
+                                "(%s); falling back",
+                                exc,
+                            )
+                    else:
+                        logger.warning_once(
+                            "GLM FP8 MTP: unsupported W4A8 draft lm_head "
+                            "group_size=%d for shape=%s; falling back",
+                            w4a8_gs,
+                            tuple(weight.shape),
+                        )
+                if use_fp8:
+                    layer._fp8_head_proxy = _Fp8DraftLMHeadProxy(
+                        head, self.quant_config
+                    )
+                    logger.info_once(
+                        "GLM FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
+                        tuple(weight.shape),
+                    )

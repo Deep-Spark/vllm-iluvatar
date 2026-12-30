@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.glm_kv_b_proj import (
     IluGlmKVBProjW8A16Method,
@@ -13,6 +14,8 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.glm_k
 from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.registry import (
     IluvatarQuantRegistry,
 )
+
+logger = init_logger(__name__)
 
 
 @IluvatarQuantRegistry.register_method
@@ -112,12 +115,95 @@ class IluFp8ToGlmKVBProjW8A16Method(IluGlmKVBProjW8A16Method):
         layer.logical_widths = output_partition_sizes
         self.context.record_shape_result(transformed=True)
 
+    def _process_hy4_fp8_weights(self, layer: torch.nn.Module) -> None:
+        import ixformer.inference.functions as ixf_ops
+
+        geom = getattr(layer, "bmm_geom", None)
+        assert geom is not None, (
+            "IluFp8ToGlmKVBProjW8A16Method requires layer.bmm_geom before "
+            "process_weights_after_loading."
+        )
+        heads: int = geom.num_heads
+        nope: int = geom.qk_nope_head_dim
+        v: int = geom.v_head_dim
+        lora: int = geom.kv_lora_rank
+
+        weight = layer.weight.data
+        scale = getattr(layer, "weight_scale_inv", None)
+        if scale is None:
+            raise RuntimeError("block-FP8 kv_b_proj scale is missing")
+        block_scale = scale.data.float()
+        n, k = weight.shape
+        bn, bk = self.block_shape
+        assert (n, k) == (heads * (nope + v), lora), (
+            f"kv_b_proj weight shape {(n, k)} != ({heads * (nope + v)}, {lora})"
+        )
+        full_scale = block_scale.repeat_interleave(bn, dim=0)[:n].repeat_interleave(
+            bk, dim=1
+        )[:, :k]
+        w_f32 = (weight.float() * full_scale).view(heads, nope + v, lora)
+        del full_scale
+
+        fp8_dtype = torch.float8_e4m3fn
+        fp8_max = float(torch.finfo(fp8_dtype).max)
+
+        # v-up: [H, v, lora] (G=H, D=v, R=lora)
+        wv = w_f32[:, nope:, :]
+        vs = (wv.abs().amax(dim=-1) / fp8_max).clamp_min(1e-12)
+        layer.W_UV_FP8 = (
+            (wv / vs.unsqueeze(-1)).clamp_(-fp8_max, fp8_max).to(fp8_dtype)
+        ).contiguous()
+        layer.W_UV_FP8_S = ixf_ops.alloc_readsafe_scale(heads, v, device=weight.device)
+        layer.W_UV_FP8_S.copy_(vs)
+
+        # k-up: transpose to [H, lora, nope] (G=H, D=lora, R=nope)
+        wk = w_f32[:, :nope, :].transpose(1, 2).contiguous()
+        ks = (wk.abs().amax(dim=-1) / fp8_max).clamp_min(1e-12)
+        layer.W_UK_FP8 = (
+            (wk / ks.unsqueeze(-1)).clamp_(-fp8_max, fp8_max).to(fp8_dtype)
+        ).contiguous()
+        layer.W_UK_FP8_S = ixf_ops.alloc_readsafe_scale(
+            heads, lora, device=weight.device
+        )
+        layer.W_UK_FP8_S.copy_(ks)
+
+        delattr(layer, "weight")
+        del layer._parameters["weight_scale_inv"]
+        logger.info_once(
+            "GLM DSA kv_b_proj: built FP8 W_UK_FP8 %s / W_UV_FP8 %s for "
+            "hy4_kv_up_gate (T<=48) + fp8_per_channel_einsum fallback",
+            tuple(layer.W_UK_FP8.shape),
+            tuple(layer.W_UV_FP8.shape),
+        )
+
+    @staticmethod
+    def _has_hy4_fp8_ops(ixf_ops: Any) -> bool:
+        return (
+            hasattr(ixf_ops, "alloc_readsafe_scale")
+            and hasattr(ixf_ops, "fp8_grouped_per_token_quant")
+            and hasattr(ixf_ops, "fp8_per_channel_einsum")
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.quantization.utils import replace_parameter
 
+        import vllm_iluvatar.envs as ilu_envs
+        from vllm_iluvatar.ilu_util.arch import is_ivcore30
         from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_w8a8 import (  # noqa: E501
             quantize_fp8_block_to_w8a8_int8,
         )
+
+        if ilu_envs.VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8 and is_ivcore30():
+            import ixformer.inference.functions as ixf_ops
+
+            if self._has_hy4_fp8_ops(ixf_ops):
+                self._process_hy4_fp8_weights(layer)
+                return
+            logger.warning_once(
+                "VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8=1 requested, but required "
+                "ixformer FP8 kv_b_proj ops are unavailable; falling back to "
+                "W8A16 Marlin."
+            )
 
         scale = getattr(layer, "weight_scale_inv", None)
         if scale is None:

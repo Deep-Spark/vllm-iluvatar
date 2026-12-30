@@ -570,6 +570,7 @@ def _run_pcp_dcp_prefill_indexer(
                     valid_lens=sub_valid,
                     kv_scales=kv_scales,
                     packed_queries=True,
+                    is_prefill=True,
                 )
                 sub_ks = torch.zeros((sub_m,), dtype=torch.int32, device=device)
                 sub_topk = torch.empty(
@@ -652,6 +653,7 @@ def _mqa_logits(*args, **kwargs):
     previous_extent = kwargs.pop("previous_extent", None)
     kv_scales = kwargs.pop("kv_scales", None)
     packed_queries = kwargs.pop("packed_queries", False)
+    is_prefill = kwargs.pop("is_prefill", False)
     if kwargs.get("valid_lens") is None and ks is not None and ke is not None:
         kwargs["valid_lens"] = ke - ks
     # INT8 stores K in the same uint8 pages as FP8. Check the query first:
@@ -698,7 +700,7 @@ def _mqa_logits(*args, **kwargs):
             kwargs["previous_extent"] = previous_extent
         return ixfops.dsa_indexer_mqa_logits_with_kvcache_fp8(*args, **kwargs)
     kwargs["packed_queries"] = packed_queries
-    if envs.VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS:
+    if envs.VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS and not is_prefill:
         kwargs.setdefault("backend", "ixformer_native")
     return ixfops.dsa_indexer_mqa_logits_with_kvcache(*args, **kwargs)
 
@@ -1024,10 +1026,15 @@ def _indexer_logits_and_topk(
             mqa_extra_kwargs["mask_invalid"] = False
         if (
             candidate_blocks is None
-            and dcp_world_size == 1
             and kv_cache.dtype in (torch.bfloat16, torch.float16)
             and cuda_arch == "ivcore30"
-            and ilu_envs.VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL
+            and (
+                (
+                    dcp_world_size == 1
+                    and ilu_envs.VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL
+                )
+                or (dcp_world_size > 1 and envs.VLLM_ILU_GLM_DCP_PACKED_TOPK)
+            )
         ):
             mqa_extra_kwargs["mask_invalid"] = False
         # The packed prefill consumer scans only the visible prefix of each
@@ -1065,6 +1072,7 @@ def _indexer_logits_and_topk(
             previous_extent=eff_previous_extent,
             kv_scales=kv_scales,
             packed_queries=is_prefill or packed_queries,
+            is_prefill=is_prefill,
             **mqa_extra_kwargs,
         )
         _two_level_filter(
@@ -1086,6 +1094,46 @@ def _indexer_logits_and_topk(
         topk_indices_buffer,
     )
     if dcp_world_size > 1:
+        assert logits is not None, "DCP requires explicit indexer scores"
+        _merge_dcp_topk(
+            logits,
+            topk_indices_buffer,
+            topk_tokens,
+            dcp_rank,
+            dcp_world_size,
+            cp_interleave,
+            valid_lens=cu_seqlen_ke,
+        )
+
+
+def _merge_dcp_topk(
+    logits: torch.Tensor | None,
+    topk_indices_buffer: torch.Tensor,
+    topk_tokens: int,
+    dcp_rank: int,
+    dcp_world_size: int,
+    cp_interleave: int,
+    *,
+    valid_lens: torch.Tensor | None = None,
+    score_dtype: torch.dtype | None = None,
+) -> None:
+    """Dispatch DCP global top-k merge consistently for empty and non-empty shards."""
+    if dcp_world_size <= 1:
+        return
+    if envs.VLLM_ILU_GLM_DCP_PACKED_TOPK:
+        from vllm.distributed import get_dcp_group
+
+        from .dcp_sparse_utils import merge_topk
+
+        merge_topk(
+            logits,
+            topk_indices_buffer,
+            valid_lens,
+            get_dcp_group(),
+            cp_interleave,
+            score_dtype=score_dtype,
+        )
+    else:
         _merge_dcp_topk_global_ilu(
             logits,
             topk_indices_buffer,
@@ -1093,6 +1141,7 @@ def _indexer_logits_and_topk(
             dcp_rank,
             dcp_world_size,
             cp_interleave,
+            score_dtype=score_dtype,
         )
 
 
@@ -1238,7 +1287,7 @@ def ilu_sparse_attn_indexer(
             if chunk.max_context_len == 0:
                 rows = topk_indices_buffer[chunk.token_start : chunk.token_end]
                 if dcp_world_size > 1:
-                    _merge_dcp_topk_global_ilu(
+                    _merge_dcp_topk(
                         None,
                         rows,
                         topk_tokens,
@@ -1319,7 +1368,7 @@ def ilu_sparse_attn_indexer(
             # with zero columns. Under DCP, ranks with empty local shards must
             # still join the collective merge so non-empty ranks never stall.
             if dcp_world_size > 1:
-                _merge_dcp_topk_global_ilu(
+                _merge_dcp_topk(
                     None,
                     topk_indices_buffer[:num_decode_tokens],
                     topk_tokens,

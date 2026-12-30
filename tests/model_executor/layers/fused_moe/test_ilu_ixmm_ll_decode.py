@@ -2828,6 +2828,96 @@ def test_get_or_create_tp_team_uses_group_stage_without_barrier_deadlock(monkeyp
     assert calls == [0, 2]
 
 
+def test_get_or_create_tp_team_prefers_managed_ixmm_split_and_destroy(monkeypatch):
+    split_calls: list[tuple[int, int, int, int]] = []
+    destroyed: list[int] = []
+
+    def _managed_split(parent, start, stride, size):
+        split_calls.append((parent, start, stride, size))
+        return 6 if start == 0 else -1
+
+    lib = SimpleNamespace(
+        nvshmem_team_split_strided=Mock(return_value=0),
+        nvshmem_team_destroy=Mock(),
+        nvshmemx_init_status=lambda: 2,
+    )
+    ops = SimpleNamespace(
+        nvshmem_host=lambda: lib,
+        team_split_strided=_managed_split,
+        team_destroy=destroyed.append,
+    )
+    cache = decode._IxmmLLGroupCache(ops=ops)
+    group = SimpleNamespace(rank_in_group=1, world_size=4, cpu_group=object())
+    monkeypatch.setattr(decode.dist, "is_initialized", lambda: True)
+    votes = iter(
+        [
+            ["managed", "managed", "managed", "managed"],
+            [None, None, None, None],
+            [None, None, None, None],
+        ]
+    )
+    monkeypatch.setattr(
+        decode.dist,
+        "all_gather_object",
+        lambda out, val, **_kw: out.__setitem__(slice(None), next(votes)),
+    )
+    team = cache.get_or_create_tp_team(group, tp_size=2, is_cuda=True)
+    assert team == 6
+    assert split_calls == [(0, 0, 1, 2), (0, 2, 1, 2)]
+    lib.nvshmem_team_split_strided.assert_not_called()
+
+    cache._destroy_tp_teams()
+    assert destroyed == [6]
+    lib.nvshmem_team_destroy.assert_not_called()
+
+
+def test_get_or_create_tp_team_native_fallback_registers_and_resets_team(monkeypatch):
+    init_calls: list[int] = []
+    reset_calls: list[int] = []
+    destroyed: list[int] = []
+
+    def _native_split(_world, start_pe, _stride, _size, _cfg, _mask, out_team):
+        out_team._obj.value = 9 if start_pe == 2 else -1
+        return 0
+
+    def _native_destroy(team_id: int) -> None:
+        destroyed.append(team_id)
+
+    lib = SimpleNamespace(
+        nvshmem_team_split_strided=_native_split,
+        nvshmem_team_destroy=_native_destroy,
+        nvshmemx_init_status=lambda: 2,
+    )
+    ops = SimpleNamespace(
+        nvshmem_host=lambda: lib,
+        init_team=init_calls.append,
+        reset_team=reset_calls.append,
+    )
+    cache = decode._IxmmLLGroupCache(ops=ops)
+    group = SimpleNamespace(rank_in_group=3, world_size=4, cpu_group=object())
+    monkeypatch.setattr(decode.dist, "is_initialized", lambda: True)
+    votes = iter(
+        [
+            [True, True, True, True],
+            [None, None, None, None],
+            [None, None, None, None],
+            [None, None, None, None],
+        ]
+    )
+    monkeypatch.setattr(
+        decode.dist,
+        "all_gather_object",
+        lambda out, val, **_kw: out.__setitem__(slice(None), next(votes)),
+    )
+    team = cache.get_or_create_tp_team(group, tp_size=2, is_cuda=True)
+    assert team == 9
+    assert init_calls == [9]
+
+    cache._destroy_tp_teams()
+    assert reset_calls == [9]
+    assert destroyed == [9]
+
+
 def test_initialize_symmetric_warms_up_tp_join_before_capture(monkeypatch):
     spec = decode.IxmmLLShapeSpec(
         local_experts=2, ep_size=4, hidden_size=512, intermediate_size=256, top_k=2

@@ -533,10 +533,14 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_DSA_INT8_KV: bool = False
     VLLM_ILU_GLM_DSA_INT8_PREFILL_SCRATCH_MB: int = 320
     VLLM_ILU_GLM_MTP_FP8_LM_HEAD: bool = True
+    VLLM_ILU_GLM_MTP_W4A8_LM_HEAD: bool = False
+    VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE: int = 128
     VLLM_ILU_GLM_DSA_FP8_ABSORB_UP: bool = True
     VLLM_ILU_MOE_DECODE_PREQUANT_FP8: bool = True
     VLLM_ILU_GLM_DSA_TOPK_CONVERT_CACHE: bool = True
     VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS: bool = False
+    VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8: bool = False
+    VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD: bool = False
     VLLM_ILU_INDEXER_KV_DTYPE: str = "bf16"
     VLLM_ILU_GLM5NEXT_MLA_POOL4_DECODE: bool = True
     VLLM_ILU_GLM5NEXT_MHC_DECODE_SPLITK: bool = False
@@ -553,8 +557,15 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM5_FP8_ATTN: bool = False
     VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_MOE_AG_SHARED_OVERLAP: bool = False
+    VLLM_ILU_MOE_RS_SHARED_OVERLAP: bool = False
     VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP: bool = False
     VLLM_ILU_V41_IXMM_LL_DECODE: bool = False
+    # Opt-in: when IXMM LL decode is enabled, also select it for eager
+    # decode-only steps (MTP step0/tail) so fuse_norm INT8 can feed
+    # dispatch_send instead of falling back to NVSM BF16 re-quant.
+    VLLM_ILU_IXMM_LL_EAGER: bool = False
+    VLLM_ILU_IXMM_COMBINE_V2: bool = False
+    VLLM_ILU_FUSED_TP_AR_NORM: bool = False
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
     VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS: bool = False
@@ -673,6 +684,10 @@ if TYPE_CHECKING:
     # per-layer tables; empty -> online amax/448 on first eager insert.
     VLLM_ILU_GLM_DSA_FP8_KV_SCALE: str = ""
     VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH: str = ""
+    VLLM_ILU_GLM_DCP_PACKED_TOPK: bool = False
+    VLLM_ILU_GLM_DCP_PACKED_Q: bool = False
+    VLLM_ILU_GLM_DCP_FUSED_TOPK: bool = False
+    VLLM_ILU_GLM_DCP_FUSED_LSE: bool = True
     # Cap num_cpus passed to ray.init() for fresh local cluster starts, so the
     # raylet does not pre-start host-count workers and thrash the driver connect
     # in containers without a cgroup CPU quota. See
@@ -1288,11 +1303,21 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_MOE_DECODE_PREQUANT_FP8", "1"
     ),
     "VLLM_ILU_GLM_MTP_FP8_LM_HEAD": _bool_reader("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1"),
+    "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD": _bool_reader("VLLM_ILU_GLM_MTP_W4A8_LM_HEAD", "0"),
+    "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE": _int_reader(
+        "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE", 128, minimum=0
+    ),
     "VLLM_ILU_GLM_DSA_FP8_ABSORB_UP": _bool_reader(
         "VLLM_ILU_GLM_DSA_FP8_ABSORB_UP", "1"
     ),
     "VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS": _bool_reader(
         "VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS", "0"
+    ),
+    "VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8": _bool_reader(
+        "VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8", "0"
+    ),
+    "VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD": _bool_reader(
+        "VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD", "0"
     ),
     "VLLM_ILU_GLM_DSA_TOPK_CONVERT_CACHE": _bool_reader(
         "VLLM_ILU_GLM_DSA_TOPK_CONVERT_CACHE", "1"
@@ -1305,6 +1330,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # Launches using only CLI --all2all-backend deepep_low_latency must set this
     # explicitly because env defaults are resolved before CLI config parsing.
     "VLLM_ILU_V41_IXMM_LL_DECODE": _v41_ixmm_ll_decode_enabled,
+    "VLLM_ILU_IXMM_LL_EAGER": _bool_reader("VLLM_ILU_IXMM_LL_EAGER", "0"),
+    "VLLM_ILU_IXMM_COMBINE_V2": _bool_reader("VLLM_ILU_IXMM_COMBINE_V2", "0"),
+    "VLLM_ILU_FUSED_TP_AR_NORM": _bool_reader("VLLM_ILU_FUSED_TP_AR_NORM", "0"),
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),
@@ -1335,6 +1363,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_MOE_AG_SHARED_OVERLAP": _bool_reader(
         "VLLM_ILU_MOE_AG_SHARED_OVERLAP", "0"
+    ),
+    "VLLM_ILU_MOE_RS_SHARED_OVERLAP": _bool_reader(
+        "VLLM_ILU_MOE_RS_SHARED_OVERLAP", "0"
     ),
     "VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP": _bool_reader(
         "VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP", "0"
@@ -1431,6 +1462,10 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": _str_reader(
         "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH"
     ),
+    "VLLM_ILU_GLM_DCP_PACKED_TOPK": _bool_reader("VLLM_ILU_GLM_DCP_PACKED_TOPK", "0"),
+    "VLLM_ILU_GLM_DCP_PACKED_Q": _bool_reader("VLLM_ILU_GLM_DCP_PACKED_Q", "0"),
+    "VLLM_ILU_GLM_DCP_FUSED_TOPK": _bool_reader("VLLM_ILU_GLM_DCP_FUSED_TOPK", "0"),
+    "VLLM_ILU_GLM_DCP_FUSED_LSE": _bool_reader("VLLM_ILU_GLM_DCP_FUSED_LSE", "1"),
     # Unset/blank → None (auto-scale in patch_message_queue). Explicit 0 keeps
     # the community default of 10 and disables ILU auto-scale.
     "VLLM_ILU_MQ_MAX_CHUNKS": _int_reader(

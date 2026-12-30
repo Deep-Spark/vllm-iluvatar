@@ -38,6 +38,7 @@ The ``q_a_proj`` + ``kv_a_proj_with_mqa`` fusion is done at *load time* via a
 """
 
 import ctypes
+import inspect
 import json
 import math
 from contextlib import nullcontext
@@ -1472,6 +1473,24 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             self._vllm_config.parallel_config, "decode_context_parallel_size", 1
         )
         use_pcp = pcp_size > 1
+        self.dcp_world_size = dcp_size
+        self.dcp_interleave = getattr(
+            self._vllm_config.parallel_config, "cp_kv_cache_interleave_size", 1
+        )
+        if self.dcp_world_size > 1:
+            from vllm.distributed import get_dcp_group
+
+            self.dcp_group = get_dcp_group()
+            self.dcp_rank = self.dcp_group.rank_in_group
+            if not hasattr(ixf_ops, "dsa_sparse_attention_with_lse"):
+                raise RuntimeError(
+                    "GLM DCP requires ixformer sparse attention with LSE"
+                )
+            logger.info_once(
+                "GLM DSA DCP enabled: size=%d, interleave=%d",
+                self.dcp_world_size,
+                self.dcp_interleave,
+            )
         if self.use_int8_kv:
             if is_ivcore30():
                 raise ValueError(
@@ -1660,26 +1679,71 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             is_index_group_leader=leader,
         )
 
+    @staticmethod
+    def _can_use_hy4_kv_up(x: torch.Tensor, w: torch.Tensor) -> bool:
+        return (
+            x.is_cuda
+            and x.ndim == 3
+            and x.dtype == torch.bfloat16
+            and 1 <= x.shape[0] <= 48
+            and x.stride(2) == 1
+            and (x.stride(0) & 7) == 0
+            and (x.stride(1) & 7) == 0
+            and (x.data_ptr() & 15) == 0
+            and (x.shape[2] & 63) == 0
+            and x.shape[2] <= 512
+            and (w.shape[1] & 15) == 0
+        )
+
     def _k_up_proj(self, q_nope: torch.Tensor) -> torch.Tensor:
+        proj = self.kv_b_proj
+        if hasattr(proj, "W_UK_FP8"):
+            if self._can_use_hy4_kv_up(q_nope, proj.W_UK_FP8) and hasattr(
+                ixf_ops, "hy4_kv_up_gate"
+            ):
+                return ixf_ops.hy4_kv_up_gate(q_nope, proj.W_UK_FP8, proj.W_UK_FP8_S)
+            a, a_s = ixf_ops.fp8_grouped_per_token_quant(q_nope, q_nope.shape[1])
+            return ixf_ops.fp8_per_channel_einsum(
+                a, proj.W_UK_FP8, a_s, proj.W_UK_FP8_S
+            )
         # Absorbed k-up as a grouped W8A16 marlin GEMM (R1 _k_up_proj_w8a8).
         # q_nope: (B, N, P); kv_b_proj.W_UK: per-head (K=P, N=kv_lora) marlin.
         # k-up's scale sits on the contraction axis -> k16n16_grouped_n.
         return ixf_ops.marlin_w8a16(
             q_nope,
-            self.kv_b_proj.W_UK,
-            self.kv_b_proj.W_UK_S,
+            proj.W_UK,
+            proj.W_UK_S,
             group_size=-1,
             format="k16n16_grouped_n",
             batch_first=False,
         )  # (B, N, L)
 
     def _v_up_proj(self, x: torch.Tensor, outputs=None) -> torch.Tensor:
+        proj = self.kv_b_proj
+        if hasattr(proj, "W_UV_FP8"):
+            out = (
+                outputs.view(*x.shape[:2], proj.W_UV_FP8.shape[1])
+                if outputs is not None
+                else None
+            )
+            if (
+                self._can_use_hy4_kv_up(x, proj.W_UV_FP8)
+                and (out is None or out.is_contiguous())
+                and hasattr(ixf_ops, "hy4_kv_up_gate")
+            ):
+                res = ixf_ops.hy4_kv_up_gate(x, proj.W_UV_FP8, proj.W_UV_FP8_S, out=out)
+                return outputs if outputs is not None else res
+            a, a_s = ixf_ops.fp8_grouped_per_token_quant(x, x.shape[1])
+            res = ixf_ops.fp8_per_channel_einsum(
+                a, proj.W_UV_FP8, a_s, proj.W_UV_FP8_S, out=out
+            )
+            return outputs if outputs is not None else res
         # Absorbed v-up as a grouped W8A16 marlin GEMM (R1 _v_up_proj_w8a8).
         # x: (B, N, L); kv_b_proj.W_UV: per-head (K=kv_lora, N=v) marlin.
         return ixf_ops.marlin_w8a16(
             x,
-            self.kv_b_proj.W_UV,
-            self.kv_b_proj.W_UV_S,
+            proj.W_UV,
+            proj.W_UV_S,
             group_size=-1,
             format="k16n16",
             batch_first=False,
@@ -1713,7 +1777,14 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         abs_kv = kv_c.detach().float().abs()
         if slot_mapping is not None:
             abs_kv = abs_kv.masked_fill(slot_mapping.reshape(-1, 1) < 0, 0.0)
-        amax = float(abs_kv.amax())
+        amax_tensor = abs_kv.amax()
+        if getattr(self, "dcp_world_size", 1) > 1:
+            amax_tensor = self.dcp_group.all_gather(
+                amax_tensor.reshape(1), dim=0
+            ).amax()
+        amax = float(amax_tensor)
+        if not math.isfinite(amax) or amax <= 0.0:
+            return
         scale = amax / _GLM_DSA_FP8_E4M3_MAX
         # A near-zero warmup batch must not freeze a different divisor
         # from the one the native insert uses.
@@ -1746,20 +1817,38 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                 return hit
 
         topk_indices = self.topk_indices_buffer[:num_tokens]
-        extra_kwargs = (
-            {"BLOCK_STRIDE_ROWS": block_stride_rows}
-            if block_stride_rows is not None
-            else {}
-        )
-        topk_indices, topk_length = triton_convert_req_index_to_global_index(
-            attn_metadata.req_id_per_token,
-            attn_metadata.block_table,
-            topk_indices,
-            BLOCK_SIZE=attn_metadata.block_size,
-            NUM_TOPK_TOKENS=topk_indices.shape[1],
-            return_valid_counts=True,
-            **extra_kwargs,
-        )
+        if getattr(self, "dcp_world_size", 1) > 1:
+            from vllm.v1.attention.backends.mla.sparse_utils import (
+                triton_filter_and_convert_dcp_index,
+            )
+
+            topk_indices, topk_length = triton_filter_and_convert_dcp_index(
+                attn_metadata.req_id_per_token,
+                attn_metadata.block_table,
+                topk_indices,
+                self.dcp_world_size,
+                self.dcp_rank,
+                self.dcp_interleave,
+                BLOCK_SIZE=attn_metadata.block_size,
+                NUM_TOPK_TOKENS=topk_indices.shape[1],
+                return_valid_counts=True,
+                compact_valid_to_front=True,
+            )
+        else:
+            extra_kwargs = (
+                {"BLOCK_STRIDE_ROWS": block_stride_rows}
+                if block_stride_rows is not None
+                else {}
+            )
+            topk_indices, topk_length = triton_convert_req_index_to_global_index(
+                attn_metadata.req_id_per_token,
+                attn_metadata.block_table,
+                topk_indices,
+                BLOCK_SIZE=attn_metadata.block_size,
+                NUM_TOPK_TOKENS=topk_indices.shape[1],
+                return_valid_counts=True,
+                **extra_kwargs,
+            )
         result = (topk_indices.view(num_tokens, 1, -1), topk_length)
         if cache is not None:
             cache.put(num_tokens, result, block_stride_rows)
@@ -1784,6 +1873,119 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             num_tokens=num_tokens,
             hisparse=hisparse,
         )
+
+    def _dcp_sparse_attention(
+        self,
+        q_nope,
+        q_pe,
+        kv_cache,
+        metadata,
+        prepared_dcp_payload: torch.Tensor | None = None,
+    ):
+        from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs
+
+        group = self.dcp_group
+        num_tokens = q_nope.shape[0]
+        local_heads = q_nope.shape[1]
+        q_scale = None
+        packed_q = (
+            self.use_fp8_attn
+            and envs.VLLM_ILU_GLM_DCP_PACKED_Q
+            and is_ivcore30()
+            and num_tokens >= 4
+            and hasattr(ixf_ops, "dcp_pack_fp8_q")
+            and hasattr(ixf_ops, "dcp_unpack_fp8_q")
+        )
+        if packed_q:
+            payload = (
+                prepared_dcp_payload
+                if prepared_dcp_payload is not None
+                else ixf_ops.dcp_pack_fp8_q(q_nope, q_pe)
+            )
+            gathered = group.all_gather(payload, dim=0)
+            query, q_scale = ixf_ops.dcp_unpack_fp8_q(
+                gathered, num_tokens, local_heads, group.world_size
+            )
+            logger.info_once("GLM DCP local FP8 Q pack + combined payload AllGather")
+        else:
+            query = group.all_gather(
+                torch.cat((q_nope, q_pe), dim=-1).contiguous(), dim=1
+            )
+        heads = query.shape[1]
+        indices, lengths = self._global_topk(num_tokens, metadata)
+        if self.use_fp8_attn:
+            if not packed_q:
+                packed = torch.empty(
+                    (num_tokens, heads, _GLM_DSA_FP8_ROW_BYTES),
+                    dtype=torch.uint8,
+                    device=query.device,
+                )
+                q_scale = torch.empty(
+                    query.shape[:2], dtype=torch.float32, device=query.device
+                )
+                ixf_ops.glm_dsa_fp8_q_pack(
+                    query[..., :512], query[..., 512:], packed, q_scale
+                )
+                query = packed.view(torch.float8_e4m3fn)
+            cache = kv_cache.view(-1, 1, _GLM_DSA_FP8_ROW_BYTES).view(
+                torch.float8_e4m3fn
+            )
+        else:
+            cache = kv_cache.view(-1, 1, self.head_size)
+
+        def _has_kwarg(fn, kw: str) -> bool:
+            try:
+                params = inspect.signature(fn).parameters.values()
+            except (TypeError, ValueError):
+                return False
+            return any(
+                p.kind is inspect.Parameter.VAR_KEYWORD or p.name == kw for p in params
+            )
+
+        use_fused_lse = (
+            envs.VLLM_ILU_GLM_DCP_FUSED_LSE
+            and is_ivcore30()
+            and q_nope.dtype == torch.bfloat16
+            and self.kv_lora_rank == 512
+            and group.world_size <= 8
+            and hasattr(ixf_ops, "dcp_lse_scale_transpose_bf16")
+            and _has_kwarg(ixf_ops.dsa_sparse_attention_with_lse, "raw_lse_ht")
+        )
+        lse_kwargs = {
+            "q_scale": q_scale,
+            "kv_scale": self._k_scale if self.use_fp8_attn else None,
+        }
+        if use_fused_lse:
+            lse_kwargs["raw_lse_ht"] = True
+        out, lse = ixf_ops.dsa_sparse_attention_with_lse(
+            query,
+            cache,
+            indices,
+            self.softmax_scale,
+            lengths,
+            **lse_kwargs,
+        )
+        if use_fused_lse and out.dtype == torch.bfloat16:
+            gathered_lse = group.all_gather(lse.contiguous(), dim=0)
+            rs_in = ixf_ops.dcp_lse_scale_transpose_bf16(
+                out,
+                gathered_lse,
+                group.rank_in_group,
+                group.world_size,
+                lse_head_major=True,
+            )
+            logger.info_once(
+                "GLM DCP fused local log2-LSE scale+transpose (head-major) + ReduceScatter path"
+            )
+            return group.reduce_scatter(rs_in, dim=0).squeeze(0)
+        if use_fused_lse:
+            # raw_lse_ht=True returned head-major [H, T]; restore [T, H] for fallback.
+            lse = lse.transpose(0, 1).contiguous()
+        result = cp_lse_ag_out_rs(out, lse, group, is_lse_base_on_e=False)
+        globally_empty = (self.topk_indices_buffer[:num_tokens] < 0).all(dim=1)
+        result.masked_fill_(globally_empty[:, None, None], 0)
+        logger.info_once("GLM DCP local sparse attention + log2-LSE merge path")
+        return result
 
     def _sparse_mla_kernel(
         self,
@@ -2093,6 +2295,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         slots = self._prefill_q_pack_no_kv_slots
         if (
             slots is None
+            or getattr(self, "dcp_world_size", 1) > 1
             or not self._fp8_kv_scale_frozen
             or q.dtype != torch.bfloat16
             or self.kv_cache.numel() == 0
@@ -2214,9 +2417,20 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             and num_write_rows == num_actual_toks
             and (targets is None or len(targets) == 1)
         )
+        is_dcp = getattr(self, "dcp_world_size", 1) > 1
+        dcp_packed_q_eligible = (
+            is_dcp
+            and self.use_fp8_attn
+            and envs.VLLM_ILU_GLM_DCP_PACKED_Q
+            and is_ivcore30()
+            and num_actual_toks >= 4
+            and hasattr(ixf_ops, "dcp_pack_fp8_q")
+            and hasattr(ixf_ops, "dcp_unpack_fp8_q")
+        )
         use_decode_prepare = (
             self._decode_prepare_enabled
             and is_ivcore30()
+            and (not is_dcp or dcp_packed_q_eligible)
             and kv_rms_weight is not None
             and q.dtype == torch.bfloat16
             and 0 < num_actual_toks <= 65535
@@ -2226,6 +2440,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         )
         prepared_q = None
         prepared_q_bf16 = None
+        prepared_dcp_payload = None
         use_int8_kv = getattr(self, "use_int8_kv", False)
         use_int8_prepare = (
             getattr(self, "use_int8_prepare_fusion", False)
@@ -2339,25 +2554,65 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                         # BF16 absorbed einsum can return head-major storage.
                         if q_nope.stride(0) < self.num_heads * q_nope.stride(1):
                             q_nope = q_nope.contiguous()
-                        # Negative slots only rotate Q/K and pack Q. The regular
-                        # insert below writes the already-normalized prefill KV.
-                        prepared_q = ixf_ops.glm_dsa_prepare(
-                            q_nope,
-                            q_pe,
-                            cache_k_pe.squeeze(1),
-                            kv_c_normed,
-                            kv_rms_weight
-                            if use_decode_prepare
-                            else prefill_q_pack_weight,
-                            write_kv,
-                            write_slots
-                            if use_decode_prepare
-                            else self._prefill_q_pack_no_kv_slots[:num_actual_toks],
-                            positions,
-                            cos_sin,
-                            self._k_scale,
-                            **({"eps": kv_rms_eps} if use_decode_prepare else {}),
-                        )
+                        if use_decode_prepare and is_dcp:
+                            rows = num_write_rows * self.num_heads
+                            prepared_dcp_payload = torch.empty(
+                                rows * 161,
+                                device=q_nope.device,
+                                dtype=torch.int32,
+                            )
+                            q_packed_view = (
+                                prepared_dcp_payload[: rows * 160]
+                                .view(torch.uint8)
+                                .view(
+                                    num_write_rows,
+                                    self.num_heads,
+                                    _GLM_DSA_FP8_ROW_BYTES,
+                                )
+                            )
+                            q_scale_view = (
+                                prepared_dcp_payload[rows * 160 :]
+                                .view(torch.float32)
+                                .view(num_write_rows, self.num_heads)
+                            )
+                            logger.info_once(
+                                "GLM DCP decode glm_dsa_prepare fused Q-pack path"
+                            )
+                            ixf_ops.glm_dsa_prepare(
+                                q_nope[:num_write_rows],
+                                q_pe[:num_write_rows],
+                                cache_k_pe.squeeze(1),
+                                kv_c[:num_write_rows],
+                                kv_rms_weight,
+                                write_kv,
+                                write_slots,
+                                positions[:num_write_rows],
+                                cos_sin,
+                                self._k_scale,
+                                q_packed_view,
+                                q_scale_view,
+                                eps=kv_rms_eps,
+                            )
+                        else:
+                            # Negative slots only rotate Q/K and pack Q. The regular
+                            # insert below writes the already-normalized prefill KV.
+                            prepared_q = ixf_ops.glm_dsa_prepare(
+                                q_nope,
+                                q_pe,
+                                cache_k_pe.squeeze(1),
+                                kv_c_normed,
+                                kv_rms_weight
+                                if use_decode_prepare
+                                else prefill_q_pack_weight,
+                                write_kv,
+                                write_slots
+                                if use_decode_prepare
+                                else self._prefill_q_pack_no_kv_slots[:num_actual_toks],
+                                positions,
+                                cos_sin,
+                                self._k_scale,
+                                **({"eps": kv_rms_eps} if use_decode_prepare else {}),
+                            )
                     else:
                         ixf_ops.fused_glm_dsa_rmsnorm_rope_fp8_kv_insert(
                             q_pe,
@@ -2467,15 +2722,24 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         if num_actual_toks == 0:
             return q.new_zeros((num_tokens, self.num_heads * self.v_head_dim))
 
-        attn_out = self._sparse_attend(
-            q_nope,
-            q_pe,
-            attn_kv,
-            attn_metadata,
-            prepared_q,
-            hisparse=self.hisparse_read_enabled(),
-            prepared_q_bf16=prepared_q_bf16,
-        )
+        if is_dcp:
+            attn_out = self._dcp_sparse_attention(
+                q_nope,
+                q_pe,
+                attn_kv,
+                attn_metadata,
+                prepared_dcp_payload=prepared_dcp_payload,
+            )
+        else:
+            attn_out = self._sparse_attend(
+                q_nope,
+                q_pe,
+                attn_kv,
+                attn_metadata,
+                prepared_q,
+                hisparse=self.hisparse_read_enabled(),
+                prepared_q_bf16=prepared_q_bf16,
+            )
 
         if num_actual_toks == num_tokens:
             if return_fp8_output and hasattr(self, "_v_up_proj_fp8"):
@@ -2696,6 +2960,7 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        skip_o_proj_allreduce: bool = False,
     ) -> torch.Tensor:
         # Unpack fused norm-quant tuple: W8A8 gemm wants (q,s,dtype);
         # indexer wk is BF16 and needs the normed activation.
@@ -2793,4 +3058,11 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
                 positions,
                 **mla_kwargs,
             )
+        if skip_o_proj_allreduce:
+            bias_ = (
+                None
+                if (self.o_proj.tp_rank > 0 or self.o_proj.skip_bias_add)
+                else self.o_proj.bias
+            )
+            return self.o_proj.quant_method.apply(self.o_proj, attn_out, bias_)
         return self.o_proj(attn_out)[0]

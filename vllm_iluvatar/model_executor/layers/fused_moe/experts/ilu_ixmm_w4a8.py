@@ -4,6 +4,7 @@
 import inspect
 import weakref
 from dataclasses import replace
+from typing import Any
 
 import ixformer.inference.functions as ops
 import torch
@@ -31,6 +32,8 @@ _UINT32_MAX = (1 << 32) - 1
 _V4_WEIGHT_REGISTRY: dict[
     int, tuple[weakref.ref[torch.Tensor], torch.Tensor, int, tuple[int, int]]
 ] = {}
+_V5_WORKSPACE_CACHE: dict[int, torch.Tensor] = {}
+_V5_OPS_CACHE: dict[int, tuple[Any, Any] | None] = {}
 
 
 def _load_ixmm_graph_group_gemm():
@@ -48,6 +51,96 @@ def _load_ixmm_v4_ops():
     except (ImportError, AttributeError, OSError, RuntimeError):
         return None
     return gemm_i4_i8_fp16_graph_group_v4, pack_w4a8_tiled_weight
+
+
+def _load_ixmm_v5_ops(device: torch.device | None = None):
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    if not torch.cuda.is_available() or not is_ivcore30():
+        return None
+    dev_idx = (
+        int(device.index)
+        if device is not None and device.index is not None
+        else int(torch.cuda.current_device())
+    )
+    if dev_idx in _V5_OPS_CACHE:
+        return _V5_OPS_CACHE[dev_idx]
+    try:
+        from ixmm.gemm.i4_i8_fp16 import (
+            gemm_i4_i8_fp16_graph_group_v5,
+            gemm_i4_i8_fp16_graph_group_v5_workspace_size,
+        )
+
+        with torch.cuda.device(dev_idx):
+            ws_bytes = int(gemm_i4_i8_fp16_graph_group_v5_workspace_size())
+        result = (
+            (
+                gemm_i4_i8_fp16_graph_group_v5,
+                gemm_i4_i8_fp16_graph_group_v5_workspace_size,
+            )
+            if ws_bytes > 0
+            else None
+        )
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        result = None
+    _V5_OPS_CACHE[dev_idx] = result
+    return result
+
+
+def _get_v5_workspace(device: torch.device) -> torch.Tensor:
+    dev_idx = (
+        int(device.index)
+        if device is not None and device.index is not None
+        else int(torch.cuda.current_device())
+    )
+    ws = _V5_WORKSPACE_CACHE.get(dev_idx)
+    if ws is None:
+        v5_ops = _load_ixmm_v5_ops(device)
+        assert v5_ops is not None, "IXMM V5 FC1 op unavailable"
+        _, ws_size_fn = v5_ops
+        with torch.cuda.device(dev_idx):
+            ws_bytes = int(ws_size_fn())
+        ws = torch.zeros(ws_bytes, dtype=torch.uint8, device=device)
+        _V5_WORKSPACE_CACHE[dev_idx] = ws
+    return ws
+
+
+def can_use_v5_fc1(w: torch.Tensor | None, dtype: torch.dtype = torch.bfloat16) -> bool:
+    """Return True iff IXMM V5 FC1 (TG-300 ivcore30, canonical NN weight) is usable."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    if (
+        not is_ivcore30()
+        or dtype != torch.bfloat16
+        or w is None
+        or not w.is_cuda
+        or not w.is_contiguous()
+        or w.ndim != 3
+        or w.dtype != torch.int8
+        or is_v4_weight(w)
+    ):
+        return False
+    k = int(w.shape[1])
+    n = int(w.shape[2]) * 2
+    if k < 256 or k % 128 != 0 or n <= 0 or n % 256 != 0:
+        return False
+    return _load_ixmm_v5_ops(w.device) is not None
+
+
+def v5_fc1(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    scale_x: torch.Tensor,
+    scale_w: torch.Tensor,
+    group_layout: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    v5_ops = _load_ixmm_v5_ops(w.device)
+    assert v5_ops is not None, "IXMM V5 FC1 op unavailable"
+    v5_gemm, _ = v5_ops
+    ws = _get_v5_workspace(w.device)
+    v5_gemm(x, w, scale_x, scale_w, group_layout, out, ws)
+    return out
 
 
 def _load_ixmm_swiglu_quant():
@@ -325,6 +418,15 @@ def _run_ixmm_fc1_act_quant(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if is_v4_weight(weights.w13_weight):
         v4_fc1(
+            x,
+            weights.w13_weight,
+            scale_x,
+            weights.w13_weight_scale,
+            group_layout,
+            fc1_out,
+        )
+    elif can_use_v5_fc1(weights.w13_weight, fc1_out.dtype):
+        v5_fc1(
             x,
             weights.w13_weight,
             scale_x,

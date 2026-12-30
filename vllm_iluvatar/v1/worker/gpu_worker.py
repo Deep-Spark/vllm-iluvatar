@@ -414,7 +414,8 @@ class IluWorker(Worker):
                 install_draft_kv_hooks(self.model_runner)
         parallel = self.vllm_config.parallel_config
         _hf_cfg = getattr(self.vllm_config.model_config, "hf_config", None)
-        _is_glm_loop = getattr(_hf_cfg, "model_type", None) in (
+        _model_type = getattr(_hf_cfg, "model_type", None)
+        _is_glm_loop = _model_type in (
             "glm_loop",
             "glm_moe_dsa_loop",
         ) or any(
@@ -435,7 +436,21 @@ class IluWorker(Worker):
                     prepare_model_decode,
                 )
 
-                prepare_model_decode(model, get_ep_group(), get_tp_group())
+                speculator = getattr(self.model_runner, "speculator", None)
+                draft_model = (
+                    getattr(speculator, "model", None)
+                    if getattr(model, "prepare_draft_model_ixmm_ll_decode", False)
+                    else None
+                )
+                if draft_model is not None:
+                    prepare_model_decode(
+                        model,
+                        get_ep_group(),
+                        get_tp_group(),
+                        extra_models=(draft_model,),
+                    )
+                else:
+                    prepare_model_decode(model, get_ep_group(), get_tp_group())
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner
@@ -510,6 +525,10 @@ class IluWorker(Worker):
             refresh_heads = getattr(model, "refresh_fp8_draft_heads", None)
             if refresh_heads is not None:
                 refresh_heads()
+        elif model is not None:
+            refresh_target_head = getattr(model, "refresh_w8a8_target_head", None)
+            if refresh_target_head is not None:
+                refresh_target_head()
 
         if self._weight_update_is_draft and self._cq_worker_state is not None:
             from vllm.config import set_current_vllm_config
@@ -776,6 +795,18 @@ class IluWorker(Worker):
             return budget.payload_bytes
         orig_cls = self._try_replace_model_runner_class()
         try:
+            if getattr(self.parallel_config, "decode_context_parallel_size", 1) > 1:
+                # Clear any warmup/profiling graphs before memory determination
+                # so DCP graph pools do not retain stale KV/scratch references.
+                from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                for wrapper in list(CUDAGraphWrapper._all_instances):
+                    for entry in wrapper.concrete_cudagraph_entries.values():
+                        if entry.cudagraph is not None:
+                            entry.cudagraph.reset()
+                    wrapper.clear_graphs()
             from contextlib import nullcontext
 
             from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_kv_layout

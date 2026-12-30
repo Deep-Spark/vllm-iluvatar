@@ -117,6 +117,7 @@ class IluMoERunner(MoERunner):
     def __init__(self, *args, routed_scaling_factor: float = 1.0, **kwargs):
         super().__init__(*args, routed_scaling_factor=routed_scaling_factor, **kwargs)
         self._ag_shared_overlap_enabled = envs.VLLM_ILU_MOE_AG_SHARED_OVERLAP
+        self._rs_shared_overlap_enabled = envs.VLLM_ILU_MOE_RS_SHARED_OVERLAP
         self._shared_routed_overlap_enabled = envs.VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP
         logger.info_once("Use Iluvatar MoERunner.")
 
@@ -634,6 +635,18 @@ class IluMoERunner(MoERunner):
             and not has_collective_dispatch
         )
         precomputed_topk = None
+        # RS_SHARED_OVERLAP runs shared experts on aux_stream concurrently with
+        # PCP/EP reduce-scatter combine instead of during short all-gather
+        # dispatch, avoiding both pre-routed join stalls and CU contention with
+        # routed experts. Guarded to tp_size == 1 so shared experts issue no
+        # collective while reduce-scatter is active on the main stream.
+        rs_shared_overlap = (
+            schedule_shared
+            and getattr(self, "_rs_shared_overlap_enabled", False)
+            and has_collective_dispatch
+            and self.moe_config.tp_size == 1
+            and not packed_int8
+        )
         if gate_after_dispatch:
             router_logits = None
         elif self.gate is not None:
@@ -695,7 +708,7 @@ class IluMoERunner(MoERunner):
 
         with self._sequence_parallel_context():
             stream = None
-            if schedule_shared:
+            if schedule_shared and not rs_shared_overlap:
                 stream = self._shared_experts.begin_dispatch(
                     shared_experts_input,
                     overlap=(
@@ -718,10 +731,15 @@ class IluMoERunner(MoERunner):
                 )
             # Join before experts only when overlapping dispatch, or when
             # shared ran sync on the main stream. Local routed-overlap keeps
-            # the aux stream live through _apply_quant_method.
+            # the aux stream live through _apply_quant_method; RS overlap
+            # defers shared launch until reduce-scatter combine.
             shared_output = (
                 self._shared_experts.end_dispatch(stream)
-                if schedule_shared and not local_shared_routed_overlap
+                if (
+                    schedule_shared
+                    and not local_shared_routed_overlap
+                    and not rs_shared_overlap
+                )
                 else None
             )
             # All dispatch (including PCP) is complete before the deferred gate.
@@ -743,7 +761,9 @@ class IluMoERunner(MoERunner):
                     shared_experts_input=shared_experts_input,
                     input_ids=input_ids,
                     shared_output=shared_output,
-                    shared_experts_overlapping=local_shared_routed_overlap,
+                    shared_experts_overlapping=(
+                        local_shared_routed_overlap or rs_shared_overlap
+                    ),
                     precomputed_topk=precomputed_topk,
                     fuse_shared_output=(
                         shared_output is not None and not has_collective_dispatch
@@ -754,12 +774,29 @@ class IluMoERunner(MoERunner):
             if ag_rs:
                 logger.info_once(
                     "MoERunner phase=%s, gate_after_dispatch=%s, "
-                    "shared_overlap=%s, shared_routed_overlap=%s",
+                    "shared_overlap=%s, rs_shared_overlap=%s, "
+                    "shared_routed_overlap=%s",
                     "decode" if decode_only else "prefill/mixed",
                     gate_after_dispatch,
                     self._ag_shared_overlap_enabled,
+                    rs_shared_overlap,
                     local_shared_routed_overlap,
                 )
+            if rs_shared_overlap:
+                stream = self._shared_experts.begin_dispatch(
+                    shared_experts_input,
+                    overlap=True,
+                )
+                if stream is not None:
+                    if isinstance(shared_experts_input, tuple):
+                        for t in shared_experts_input:
+                            if isinstance(t, torch.Tensor):
+                                t.record_stream(stream)
+                    elif isinstance(shared_experts_input, torch.Tensor):
+                        shared_experts_input.record_stream(stream)
+                hidden_states = self._maybe_combine(None, hidden_states)
+                shared_output = self._shared_experts.end_dispatch(stream)
+                return shared_output, hidden_states
             return self._maybe_combine(shared_output, hidden_states)
 
     def _can_pack_fp8_dispatch(self, input_ids) -> bool:

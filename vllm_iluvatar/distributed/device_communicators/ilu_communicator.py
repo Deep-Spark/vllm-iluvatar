@@ -47,6 +47,13 @@ logger = init_logger(__name__)
 # across >1 CUDA graphs (or mixing eager after capture) deadlocks or raises
 # ixErrorStreamCaptureInvalidated. Remove once CoreX SDK fixes strongstream.cc.
 _MULTINODE_CAPTURE_COMMS: list[weakref.ref["IluCommunicator"]] = []
+# CoreX libnccl.so.2 on ivcore30 requires one default-stream PyNCCL
+# ncclCommInitRank + warmup all_reduce per worker before ixfd and side-stream
+# collectives (e.g., PPHandler pp_broadcast + MoE shared-overlap aux_stream)
+# run concurrently; skipping all PyNCCL init causes decode-step deadlocks on
+# PPxPCPxEP. Warm up once and destroy immediately so zero duplicate
+# PyNcclCommunicators are retained.
+_IVCORE30_PYNCCL_RUNTIME_WARMED_UP = False
 
 
 def _host_boot_id() -> str:
@@ -165,6 +172,8 @@ class IluCommunicator(CudaCommunicator):
         prefix = (unique_name or "").split(":")[0]
         if prefix == "eplb":
             self.ensure_pynccl_comm()
+        else:
+            self._warmup_ivcore30_pynccl_runtime()
 
         self._capture_ixfd_group = None
         self._graph_ixfd_groups: list[int] = []
@@ -231,6 +240,27 @@ class IluCommunicator(CudaCommunicator):
                 scope="global",
             )
 
+    def _warmup_ivcore30_pynccl_runtime(self) -> None:
+        global _IVCORE30_PYNCCL_RUNTIME_WARMED_UP
+        if (
+            _IVCORE30_PYNCCL_RUNTIME_WARMED_UP
+            or self.world_size <= 1
+            or self.is_stateless_group
+            or self.device.type != "cuda"
+        ):
+            return
+        from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+        if not is_ivcore30():
+            return
+        comm = self.ensure_pynccl_comm()
+        try:
+            if comm is not None:
+                comm.destroy()
+        finally:
+            self.pynccl_comm = None
+            _IVCORE30_PYNCCL_RUNTIME_WARMED_UP = True
+
     def ensure_pynccl_comm(self):
         """Collectively initialize ``self.pynccl_comm`` on demand.
 
@@ -238,6 +268,7 @@ class IluCommunicator(CudaCommunicator):
         graph capture. Normal IluCommunicator collectives use ixfd or
         torch.distributed and do not require a duplicate PyNCCL communicator.
         """
+        global _IVCORE30_PYNCCL_RUNTIME_WARMED_UP
         if self.pynccl_comm is not None or self.world_size <= 1:
             return self.pynccl_comm
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
@@ -248,6 +279,10 @@ class IluCommunicator(CudaCommunicator):
             ),
             device=self.device,
         )
+        if self.device.type == "cuda" and not getattr(
+            self.pynccl_comm, "disabled", False
+        ):
+            _IVCORE30_PYNCCL_RUNTIME_WARMED_UP = True
         return self.pynccl_comm
 
     @property

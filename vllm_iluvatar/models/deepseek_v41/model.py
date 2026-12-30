@@ -363,20 +363,22 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
-            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.policy import (
-                is_tg300_dp8_offload_producer,
-            )
-
-            # The certified DP8/EP8 offload prefill keeps the shared-expert
-            # SwiGLU that produced its reference logits. Mainline fusion stays
-            # enabled for the other KV-producer prefill shapes.
-            self.shared_experts.fuse_prefill_activation = (
+            fuse_prefill_activation = (
                 tp_size == 1
                 and vllm_config.lora_config is None
                 and vllm_config.kv_transfer_config is not None
                 and vllm_config.kv_transfer_config.kv_role == "kv_producer"
-                and not is_tg300_dp8_offload_producer(vllm_config)
             )
+            if fuse_prefill_activation and _dp8_perf_active():
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.policy import (
+                    is_tg300_dp8_offload_producer,
+                )
+
+                # The certified DP8/EP8 offload prefill keeps the shared-expert
+                # SwiGLU that produced its reference logits. Mainline fusion stays
+                # enabled for the other KV-producer prefill shapes.
+                fuse_prefill_activation = not is_tg300_dp8_offload_producer(vllm_config)
+            self.shared_experts.fuse_prefill_activation = fuse_prefill_activation
 
         from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
             IluW4A8NNMoEMethod,
@@ -706,21 +708,19 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                         ep_comm=ep_comm,
                         gate_pad=getattr(ctx, "_dp8_replay_gate_pad", None),
                     )
-            if raw_sizes is not None and sum(raw_sizes) >= 4096:
-                if not getattr(ctx, "_dp8_fallback_synced", False):
+            if (
+                raw_sizes is not None
+                and sum(raw_sizes) >= 4096
+                and not getattr(self, "_preserve_row_arena", False)
+                and any(k[0] == hidden_states.device for k in _CompactArena._cache)
+            ):
+                synced = getattr(ctx, "_dp8_fallback_synced", False)
+                if not synced:
                     torch.cuda.current_stream(hidden_states.device).synchronize()
-                    if (
-                        not getattr(self, "_preserve_row_arena", False)
-                        and _CompactArena._cache
-                    ):
-                        _CompactArena.clear_device(hidden_states.device)
+                _CompactArena.clear_device(hidden_states.device)
+                if not synced:
                     torch.cuda.empty_cache()
                     ctx._dp8_fallback_synced = True
-                elif (
-                    not getattr(self, "_preserve_row_arena", False)
-                    and _CompactArena._cache
-                ):
-                    _CompactArena.clear_device(hidden_states.device)
             return super().forward_dp_ep_naive(
                 hidden_states, input_ids, shared_gate_up_input
             )

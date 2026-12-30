@@ -131,7 +131,18 @@ def test_moe_selects_runner_from_quant_method(
     assert enabled == ([True] if converted else [])
 
 
-def test_dp8_offload_producer_keeps_unfused_shared_swiglu(monkeypatch):
+@pytest.mark.parametrize(
+    ("ivcore30", "perf", "expected_fusion"),
+    [
+        pytest.param(True, None, True, id="perf-unset"),
+        pytest.param(True, False, True, id="perf-0"),
+        pytest.param(True, True, False, id="perf-1"),
+        pytest.param(False, True, True, id="non-ivcore30-perf-1"),
+    ],
+)
+def test_dp8_offload_producer_keeps_unfused_shared_swiglu(
+    monkeypatch, ivcore30, perf, expected_fusion
+):
     from types import SimpleNamespace
 
     from vllm_iluvatar.models.deepseek_v41 import model as mod
@@ -162,6 +173,8 @@ def test_dp8_offload_producer_keeps_unfused_shared_swiglu(monkeypatch):
     monkeypatch.setattr(mod, "_DECODE_EP_BACKEND", None)
     monkeypatch.setattr(mod.envs, "VLLM_ILU_FUSE_NORM_QUANT", True)
     monkeypatch.setattr(policy, "is_tg300_dp8_offload_producer", lambda _config: True)
+    monkeypatch.setattr(mod, "is_ivcore30", lambda: ivcore30)
+    monkeypatch.setattr(mod.ilu_envs, "VLLM_ILU_DSV41_PERF", bool(perf))
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
@@ -183,4 +196,4 @@ def test_dp8_offload_producer_keeps_unfused_shared_swiglu(monkeypatch):
         ),
     )
     mod.IluDeepseekV41MoE(config)
-    assert shared.fuse_prefill_activation is False
+    assert shared.fuse_prefill_activation is expected_fusion

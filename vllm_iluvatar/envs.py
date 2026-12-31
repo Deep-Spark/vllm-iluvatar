@@ -1566,15 +1566,13 @@ _ILU_GUARD_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
 }
 
-# Scoped DeepSeek V4.1 ivcore11 env vars (feature sub-switches, P21 runtime
-# knobs, and opt-in diagnostic/attestation paths).  Kept out of global
-# vllm.envs.environment_variables so default compile_factors() is unchanged
-# when VLLM_ILU_DSV41_PERF=0 and runtime/diag knobs never bust torch.compile
-# caches; target roles opt compile-affecting sub-switches in via
-# register_compile_factor().  Listed here so IluPlatform.validate_environ
-# accepts them without warning or failing.
+# Scoped runtime knobs are accepted by IluPlatform.validate_environ without
+# changing the default compile_factors(). Target roles opt compile-affecting
+# sub-switches in via register_compile_factor().
 _ILU_SCOPED_ENV_VARS: frozenset[str] = frozenset(
     {
+        "VLLM_ILU_FIXED_EXPERT_IDS",
+        # DeepSeek V4.1 ivcore11 feature switches and diagnostics.
         "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
         "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
         "VLLM_ILU_DSV41_DECODE_ATTN_ATTEST_DIR",
@@ -1630,6 +1628,17 @@ def register_scoped_envs(names: Iterable[str]) -> None:
 def is_scoped_env(name: str) -> bool:
     """Return whether ``name`` is in the static or dynamic scoped env set."""
     return name in _ILU_SCOPED_ENV_VARS or name in _DYNAMIC_SCOPED_ENV_VARS
+
+
+def fixed_expert_ids() -> tuple[int, ...]:
+    """Read the ID list only when fixed-expert simulation is enabled."""
+    value = _env_get("VLLM_ILU_FIXED_EXPERT_IDS") or ""
+    try:
+        return tuple(int(expert_id) for expert_id in value.split(","))
+    except ValueError as exc:
+        raise ValueError(
+            "fixed_experts requires VLLM_ILU_FIXED_EXPERT_IDS as comma-separated integers"
+        ) from exc
 
 
 # After apply(), attribute access goes through vllm.envs so community

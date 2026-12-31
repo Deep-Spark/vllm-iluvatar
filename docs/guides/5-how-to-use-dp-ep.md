@@ -468,6 +468,68 @@ DSpark 只支持 TP=1，要求目标和草稿共享同一份未量化的词表�
 
 ### 3.3 DP + EP MoE 计算
 
+#### 固定专家压测
+
+仅用于构造可重复的 MoE 负载，**不能用生成结果评估精度**。默认关闭。
+`VLLM_MOE_ROUTING_SIMULATION_STRATEGY=fixed_experts` 忽略原始路由分数，
+按 `VLLM_ILU_FIXED_EXPERT_IDS` 的顺序为每个有效 token 选择相同的逻辑专家，
+每个权重为 `1 / Top-K`。单独设置 ID 不启用模拟，其他策略不解析它。
+
+所有 rank 启动前使用相同配置。ID 为逗号分隔、不重复的非负整数，数量必须等于
+Top-K，且在每层的逻辑专家范围内。同一进程所有模拟层共用一份列表。
+不支持主模型和 Draft 的 Top-K 不同（如 DeepSeek-V4.1-Flash Top-6 与
+DSpark Top-3），也不支持 ivcore30 DeepSeek-V4.1 CQ 的紧凑包 Decode 路径。
+只适用于经过 `RoutingSimulatorRouter.select_experts()` 的路径。
+
+示例：Qwen3-30B-A3B（128 个专家，Top-8），4 卡 TP4、DP1，
+不启用推测解码或 EPLB。已安装插件并备好权重时，可将模型名替换为本地目录。
+
+```bash
+export MODEL=Qwen/Qwen3-30B-A3B
+export VLLM_MOE_ROUTING_SIMULATION_STRATEGY=fixed_experts
+export VLLM_ILU_FIXED_EXPERT_IDS=0,1,2,3,4,5,6,7
+VLLM_USE_V2_MODEL_RUNNER=1 vllm bench throughput --model "$MODEL" --tensor-parallel-size 4 \
+  --dtype bfloat16 --enforce-eager --max-model-len 1024 \
+  --dataset-name random --random-input-len 128 --random-output-len 32 --num-prompts 64
+```
+
+首次路由应出现 `Simulating MoE routing using a fixed_experts strategy`。
+日志只确认策略。要核对实际 ID，在相同环境下另跑一次短请求，使用 V2 Runner
+回传每个 token 各层的逻辑专家，避免把采集开销计入吞吐。
+将以下代码保存为 `check_fixed_experts.py`。`spawn` 子进程需要重新加载脚本，
+因此不要用 `python -` 从标准输入运行，也不要在入口保护之外初始化模型。
+
+```python
+import os
+
+if __name__ == "__main__":
+    from vllm import LLM, SamplingParams
+
+    llm = LLM(
+        model=os.environ["MODEL"],
+        tensor_parallel_size=4,
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=1024,
+        enable_prefix_caching=True,
+        enable_return_routed_experts=True,
+    )
+    result = llm.generate(["Hello world"], SamplingParams(max_tokens=4, ignore_eos=True))
+    ids = result[0].outputs[0].routed_experts
+    expected = [int(i) for i in os.environ["VLLM_ILU_FIXED_EXPERT_IDS"].split(",")]
+    assert ids is not None and ids.size and (ids == expected).all()
+    print(ids.shape, ids[0, 0])
+```
+
+在上面设置了模型和路由变量的同一终端执行：
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 python check_fixed_experts.py
+```
+
+回退：在所有 rank 执行 `unset VLLM_MOE_ROUTING_SIMULATION_STRATEGY VLLM_ILU_FIXED_EXPERT_IDS`，
+重启服务或重新运行压测。确认不再出现模拟路由警告，恢复模型自身的选路。
+
 #### `VLLM_ILU_MOE_EP_LL_MOE_ALGO`
 
 - 默认值：`GEMV`。

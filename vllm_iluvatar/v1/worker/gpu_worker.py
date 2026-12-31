@@ -413,16 +413,22 @@ class IluWorker(Worker):
                 install_prompt_score_update(self.model_runner)
                 install_draft_kv_hooks(self.model_runner)
         parallel = self.vllm_config.parallel_config
-        if parallel.enable_expert_parallel and parallel.data_parallel_size > 1:
+        if (
+            parallel.enable_expert_parallel
+            and parallel.data_parallel_size > 1
+            and not joining
+        ):
             from vllm.distributed import get_ep_group, get_tp_group
 
             from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
                 prepare_model_decode,
             )
 
-            # Every EP rank enters the collective vote (including ranks whose
-            # local layer manifest is empty) so prepare_model_decode can decide
-            # group-wide whether to bind layers or fall back to NVSM.
+            # Every EP rank enters the collective vote on normal loads
+            # (including ranks whose local layer manifest is empty) so
+            # prepare_model_decode can decide group-wide whether to bind layers
+            # or fall back to NVSM. Joining workers have no matching DP
+            # collective and must not rebind the IXMM runtime.
             prepare_model_decode(
                 self.model_runner.get_model(), get_ep_group(), get_tp_group()
             )

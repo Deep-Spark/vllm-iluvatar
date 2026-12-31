@@ -38,33 +38,106 @@ def _stub_moe(cls):
     return moe
 
 
-def test_shared_vocab_layers_on_meta_builds_on_meta_and_restores(monkeypatch):
+def _build_minimax_dspark(monkeypatch):
+    import vllm.model_executor.layers.vocab_parallel_embedding as vpe
+
     from vllm_iluvatar.models.minimax_m3 import dspark
 
-    devices = []
+    class _FakeDecoderLayer(torch.nn.Module):
+        def __init__(self, *_args, **_kwargs):
+            super().__init__()
 
-    class _Embed:
-        def __init__(self):
-            devices.append(torch.empty(0).device.type)
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(
+        dspark.IluMiniMaxDSparkModel, "decoder_layer_cls", _FakeDecoderLayer
+    )
+    monkeypatch.setattr(
+        dspark, "get_current_vllm_config", lambda: SimpleNamespace(cache_config=None)
+    )
+    monkeypatch.setattr(dspark, "get_draft_quant_config", lambda _: None)
+    monkeypatch.setattr(
+        dspark,
+        "LogitsProcessor",
+        lambda *a, **kw: SimpleNamespace(scale=1.0, soft_cap=None, head_dtype=None),
+    )
+    config = SimpleNamespace(
+        vocab_size=128,
+        hidden_size=32,
+        num_hidden_layers=1,
+        rms_norm_eps=1e-6,
+        markov_rank=8,
+        draft_vocab_size=128,
+        use_aux_hidden_state=False,
+        enable_confidence_head=False,
+        has_own_lm_head=False,
+        logit_scale=1.0,
+    )
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=config)
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            get_total_num_hidden_layers=lambda: 1,
+            get_vocab_size=lambda: 128,
+        ),
+    )
+    model = dspark.IluMiniMaxDSparkForCausalLM(vllm_config=vllm_config, prefix="draft")
+    return model, dspark, vpe
 
-    class _Head:
-        def __init__(self):
-            devices.append(torch.empty(0).device.type)
 
-    monkeypatch.setattr(dspark.qwen3_dflash, "VocabParallelEmbedding", _Embed)
-    monkeypatch.setattr(dspark.qwen3_dflash, "ParallelLMHead", _Head)
-    with dspark._shared_vocab_layers_on_meta():
-        assert dspark.qwen3_dflash.VocabParallelEmbedding is not _Embed
-        dspark.qwen3_dflash.VocabParallelEmbedding()
-        dspark.qwen3_dflash.ParallelLMHead()
-    assert devices == ["meta", "meta"]
-    assert dspark.qwen3_dflash.VocabParallelEmbedding is _Embed
-    assert dspark.qwen3_dflash.ParallelLMHead is _Head
-    with pytest.raises(RuntimeError):
-        with dspark._shared_vocab_layers_on_meta():
-            raise RuntimeError("boom")
-    assert dspark.qwen3_dflash.VocabParallelEmbedding is _Embed
-    assert dspark.qwen3_dflash.ParallelLMHead is _Head
+def test_minimax_dspark_shared_vocab_layers_are_built_on_meta(monkeypatch):
+    model, dspark, vpe = _build_minimax_dspark(monkeypatch)
+
+    assert isinstance(model.model.embed_tokens, vpe.VocabParallelEmbedding)
+    assert isinstance(model.lm_head, vpe.ParallelLMHead)
+    assert model.model.embed_tokens.weight.device.type == "meta"
+    assert model.lm_head.weight.device.type == "meta"
+
+    assert dspark.qwen3_dflash.VocabParallelEmbedding is vpe.VocabParallelEmbedding
+    assert dspark.qwen3_dflash.ParallelLMHead is vpe.ParallelLMHead
+
+    assert model.model.markov_head.markov_w2.weight.device.type != "meta"
+    with torch.device("cpu"):
+        other_embed = dspark.qwen3_dflash.VocabParallelEmbedding(64, 32)
+        other_head = dspark.qwen3_dflash.ParallelLMHead(64, 32)
+    assert other_embed.weight.device.type != "meta"
+    assert other_head.weight.device.type != "meta"
+
+
+def test_minimax_dspark_meta_vocab_layers_alias_target_storage(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+
+    model, _dspark, vpe = _build_minimax_dspark(monkeypatch)
+    target_embed = vpe.VocabParallelEmbedding(128, 32, prefix="target.embed_tokens")
+    target_lm_head = vpe.ParallelLMHead(128, 32, prefix="target.lm_head")
+    target_model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=target_embed),
+        lm_head=target_lm_head,
+    )
+    monkeypatch.setattr(
+        eagle_utils, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+    )
+
+    eagle_utils.maybe_share_target_embed(model, model.model, target_model.model)
+    target_head = eagle_utils.get_target_lm_head(target_model, target_model)
+    assert eagle_utils._should_share(
+        model, "has_own_lm_head", model.lm_head, target_head
+    )
+    del model.lm_head
+    model.lm_head = target_head
+
+    assert model.model.embed_tokens is target_embed
+    assert (
+        model.model.embed_tokens.weight.untyped_storage().data_ptr()
+        == target_embed.weight.untyped_storage().data_ptr()
+    )
+    assert model.lm_head is target_lm_head
+    assert (
+        model.lm_head.weight.untyped_storage().data_ptr()
+        == target_lm_head.weight.untyped_storage().data_ptr()
+    )
 
 
 def test_wrap_offloadable_module_honors_single_wrap_offloaders(monkeypatch):

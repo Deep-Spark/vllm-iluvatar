@@ -1279,8 +1279,8 @@ def ilu_sparse_attn_indexer(
                     decode=False,
                 ):
                     continue
-            # A cache owner may provide a compact consumer. Writers, split KV,
-            # DCP and unsupported layouts must use the regular indexer.
+            # The consumer may return True only after filling the entire chunk.
+            # On False, the regular indexer overwrites the whole chunk, including partial writes.
             if (
                 candidate_topk is not None
                 and candidate_blocks is not None

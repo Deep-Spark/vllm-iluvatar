@@ -124,6 +124,8 @@ class _LazyDp8FastOps:
                 return False
             if name == "FfnStripOutput":
                 return _NeverFfnStripOutput
+            if name == "compact_moe_enabled":
+                return lambda: False
             raise AttributeError(name)
         return getattr(self._mod(), name)
 

@@ -22,6 +22,8 @@ class ProducerModel(IluDeepseekV41Model):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=producer_config(vllm_config), prefix=prefix)
         self.eager_pp_exchange = eager_requested(vllm_config)
+        self._pp_send_slots: list[dict[str, torch.Tensor]] = [{}, {}, {}, {}]
+        self._pp_send_idx = 0
         ops = load_kernels(torch.device("cuda", torch.cuda.current_device()))
         w2_v2 = settings.VLLM_ILU_W4A8_PREFILL_W2_V2
         if ops is None and not w2_v2:
@@ -52,6 +54,13 @@ class ProducerModel(IluDeepseekV41Model):
                 if key in tensors
             }
             ordered.update(tensors)
+            slots = getattr(self, "_pp_send_slots", None)
+            if slots is None:
+                slots = [{}, {}, {}, {}]
+                self._pp_send_slots = slots
+                self._pp_send_idx = 0
+            slot = slots[self._pp_send_idx]
+            self._pp_send_idx = (self._pp_send_idx + 1) & 3
             for key in (
                 "input_ids",
                 "main_kv",
@@ -61,7 +70,18 @@ class ProducerModel(IluDeepseekV41Model):
                 "candidates",
             ):
                 if key in ordered:
-                    ordered[key] = ordered[key].clone()
+                    src = ordered[key]
+                    buf = slot.get(key)
+                    if (
+                        buf is None
+                        or buf.shape != src.shape
+                        or buf.dtype != src.dtype
+                        or buf.device != src.device
+                    ):
+                        buf = torch.empty_like(src)
+                        slot[key] = buf
+                    buf.copy_(src)
+                    ordered[key] = buf
             return IntermediateTensors(ordered)
         return output
 

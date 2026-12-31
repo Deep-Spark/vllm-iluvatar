@@ -14,6 +14,15 @@
 
 ### Added
 
+- DeepSeek-V4.1-Flash (`deepseek_v41/ivcore30`) 新增 TG300 EP16/EP8 与独立 Producer 可选开关（均默认保持原有行为，设回默认值即可回退）：
+  - `VLLM_ILU_DSV41_EP8_RELAY_MAX_ROWS`（默认 `192`，最小值 `192`，可设为 `256`）：EP8 relay 行数上限；启动时在各 rank 间协商取最小值，并在缺失 `ep_comm.relay_max_rows` 的旧库上自动钳制回 `192`。
+  - `VLLM_ILU_DSV41_EP16_DISP_MAX_TOK`（默认 `16`，最小值 `1`）：EP16 direct P2P dispatch 行数上限；各 rank 初始化时协商取最小值并同步给在线 EPLB。
+  - `VLLM_ILU_DSV41_EP16_OWNER_MAX_TOK`（默认 `48`，最小值 `1`）：EP16 OwnerW2 行数上限；各 rank 初始化时协商取最小值并同步给在线 EPLB。
+  - `VLLM_ILU_DSV41_EP16_DRAFT_VOCAB`（默认 `0`）：设为 `1` 时启用 EP16 `draft_vocab`（`8080` 列，放行 9 档 `{48, 80, 160, 320, 480, 640, 800, 960, 1280}`），在旧版 `ds4.1f` 下按 `(rows, cols)` 回退 `F.linear` 且不影响 EP8。
+  - `VLLM_ILU_DSV41_STANDALONE_PRODUCER`（默认 `0`）：设为 `1` 时允许 `ivcore30` 上的 DeepSeek-V4.1 纯 `kv_producer` 启用 ProducerWorker（仍严格限定模型与架构，不影响其他模型）。
+  - 隔离与兼容性：`target_vocab.py` 保持与主线一致（`PERF=0` 及基础模型继续排除 `synthetic_conditional_rates`）；`target_greedy.py` 在普通贪心采样（`rates=None`）下省略新增可选参数，合成接受率按算子独立检查签名；`indexer.py` 仅在 `tokens == 2` 且能力就绪时走 `decode_two_topk_128k_out`，否则在分配 `logits` 前直接返回 `False`；`producer/indexer.py` 按已加载 `ds4.1f` 的 `_INDEXER_MAX_CONTEXT` 决定合块上限，避免旧库多余的 `.cpu()` 回读。
+  - 备注：双机 2P1D（`1214` 权重、24 die、`1500 MHz`、AgentX `C=256`）相对旧基线（`1800 MHz`、`C=160`）为跨频率/跨并发组合对照；配套 `ds4.1f-iluvatar` PR #24。
+
 - ivcore11 上的 V2 Runner 在绑定 KV cache 后预编译插件 GDN 的 MTP1 Conv1D 内核，
   减少首次纯 Prefill 和混合批次的 JIT 等待。预编译不执行卷积，不发送预热请求。
 

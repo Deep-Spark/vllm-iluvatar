@@ -58,19 +58,65 @@ def _relay_profile(world_size):
     return "" if profile == "off" else profile
 
 
-def _ep8_path(top_k, rows, profile):
+def _relay_max_rows():
+    req = int(settings.VLLM_ILU_DSV41_EP8_RELAY_MAX_ROWS)
+    if req <= 192:
+        return 192
+    fn = getattr(ep_comm, "relay_max_rows", None)
+    cap = 192
+    if callable(fn):
+        try:
+            cap = int(fn())
+        except Exception:
+            cap = 192
+    return min(req, max(192, cap))
+
+
+def _local_comm_caps(world_size: int, top_k: int) -> tuple[int, int, int]:
+    if world_size == 8:
+        relay_max = _relay_max_rows()
+        return relay_max, relay_max, relay_max
+    if top_k == 6:
+        disp_max = (
+            min(256, int(settings.VLLM_ILU_DSV41_EP16_DISP_MAX_TOK))
+            if world_size >= 16
+            else 32
+        )
+        owner_max = (
+            min(256, int(settings.VLLM_ILU_DSV41_EP16_OWNER_MAX_TOK))
+            if world_size >= 16
+            else 48
+        )
+        return disp_max, owner_max, 192
+    if top_k == 3:
+        disp_max = (
+            min(256, int(settings.VLLM_ILU_DSV41_EP16_DISP_MAX_TOK))
+            if world_size >= 16
+            else 256
+        )
+        owner_max = (
+            min(256, int(settings.VLLM_ILU_DSV41_EP16_OWNER_MAX_TOK))
+            if world_size >= 16
+            else disp_max
+        )
+        return disp_max, owner_max, 192
+    return 0, 0, 192
+
+
+def _ep8_path(top_k, rows, profile, max_rows=None):
     """Select the wire protocol from the captured shape on every rank."""
+    limit = _relay_max_rows() if max_rows is None else int(max_rows)
     if top_k == 3:
         if rows <= 20:
             return "direct"
-        if profile and rows <= 192:
+        if profile and rows <= limit:
             return "relay"
         return ""
     if top_k != 6:
         return ""
     if rows <= 24:
         return "direct"
-    if profile and rows <= 192:
+    if profile and rows <= limit:
         return "relay"
     return ""
 
@@ -196,6 +242,9 @@ class EpP2PContext:
         self.dev_idx = torch.cuda.current_device()
         self.device = torch.device(f"cuda:{self.dev_idx}")
         self.relay_profile = relay_profile
+        self.disp_max_tok, self.owner_max_tok, self.relay_max_rows = _local_comm_caps(
+            self.world_size, self.top_k
+        )
         self.direct = None
         self._owns_slabs = shared_slabs is None
         self._closed = False
@@ -206,6 +255,15 @@ class EpP2PContext:
 
         try:
             if shared_slabs is not None:
+                caps_meta = self._run_init_stage(
+                    "negotiating comm limits",
+                    lambda: (
+                        self.disp_max_tok,
+                        self.owner_max_tok,
+                        self.relay_max_rows,
+                    ),
+                )
+                self._apply_negotiated_caps(caps_meta)
                 slab_bases, slab_bytes = shared_slabs
                 self._run_init_stage(
                     "initializing shared relay table",
@@ -247,13 +305,30 @@ class EpP2PContext:
             self.world_size, self.dev_idx, **kwargs
         )
         self._alloc_records.append((dptr, size, handle, fd))
-        return os.getpid(), fd, size, self.relay_profile
+        return (
+            os.getpid(),
+            fd,
+            size,
+            self.relay_profile,
+            (self.disp_max_tok, self.owner_max_tok, self.relay_max_rows),
+        )
+
+    def _apply_negotiated_caps(self, caps_list):
+        if not caps_list:
+            return
+        self.disp_max_tok = min(int(c[0]) for c in caps_list)
+        self.owner_max_tok = min(int(c[1]) for c in caps_list)
+        self.relay_max_rows = min(int(c[2]) for c in caps_list)
 
     def _import_and_init_table(self, meta):
         slab_bases = []
-        if any(profile != self.relay_profile for _, _, _, profile in meta):
+        if any(m[3] != self.relay_profile for m in meta):
             raise ValueError("EP8 relay profile differs across ranks")
-        for rank, (pid, fd, size, _) in enumerate(meta):
+        peer_caps = [m[4] for m in meta if len(m) >= 5 and m[4] is not None]
+        if len(peer_caps) == len(meta):
+            self._apply_negotiated_caps(peer_caps)
+        for rank, entry in enumerate(meta):
+            pid, fd, size = entry[0], entry[1], entry[2]
             if rank == self.my_rank:
                 dptr = self._alloc_records[0][0]
             else:
@@ -582,32 +657,13 @@ def try_run_ep_p2p_moe(
         return None
     rows = int(prebuilt_packet.size(0))
     top_k = int(runner.router.top_k)
-    relay = False
-    if len(sizes) == 8:
-        path = _ep8_path(top_k, rows, _relay_profile(8))
-        if not path:
-            return None
-        relay = path == "relay"
-        disp_max_tok = owner_max_tok = max_handled_tok = 192 if relay else 24
-        expected_global_exp = 384 if top_k == 6 else 128
-    elif top_k == 6:
-        disp_max_tok = 16 if len(sizes) >= 16 else 32
-        owner_max_tok = 48
-        max_handled_tok = max(disp_max_tok, owner_max_tok)
-        expected_global_exp = 384
-    elif top_k == 3:
-        disp_max_tok = 48 if len(sizes) >= 16 else 256
-        owner_max_tok = disp_max_tok
-        max_handled_tok = disp_max_tok
-        expected_global_exp = 128
-    else:
+    if top_k not in (3, 6) or len(sizes) < 2:
         return None
+    expected_global_exp = 384 if top_k == 6 else 128
     moe_config = getattr(runner, "moe_config", None)
     moe_parallel_config = getattr(moe_config, "moe_parallel_config", None)
     if (
         rows <= 0
-        or rows > max_handled_tok
-        or len(sizes) < 2
         or any(int(n) != rows for n in sizes)
         or getattr(runner.router, "capture_fn", None) is not None
         or getattr(moe_parallel_config, "enable_eplb", False)
@@ -628,9 +684,27 @@ def try_run_ep_p2p_moe(
 
     dp_group = get_dp_group()
     ctx = cached_context(dp_group, int(layer.local_num_experts), top_k)
-    if ctx is not None and ctx.relay_profile and not relay:
-        ctx = ctx.direct
-    if ctx is None or bool(ctx.relay_profile) != relay:
+    if ctx is None:
+        return None
+
+    relay = False
+    if len(sizes) == 8:
+        relay_max = int(getattr(ctx, "relay_max_rows", _relay_max_rows()))
+        path = _ep8_path(top_k, rows, _relay_profile(8), max_rows=relay_max)
+        if not path:
+            return None
+        relay = path == "relay"
+        disp_max_tok = owner_max_tok = max_handled_tok = relay_max if relay else 24
+        if ctx.relay_profile and not relay:
+            ctx = ctx.direct
+        if ctx is None or bool(ctx.relay_profile) != relay:
+            return None
+    else:
+        default_disp, default_owner, _ = _local_comm_caps(len(sizes), top_k)
+        disp_max_tok = int(getattr(ctx, "disp_max_tok", default_disp))
+        owner_max_tok = int(getattr(ctx, "owner_max_tok", default_owner))
+        max_handled_tok = max(disp_max_tok, owner_max_tok)
+    if rows > max_handled_tok:
         return None
 
     from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (

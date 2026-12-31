@@ -265,17 +265,33 @@ class _CQWorkerState:
             t_ctx = cached_context(self.group, perm_t, 6)
             d_ctx = cached_context(self.group, perm_d, 3)
             if world_size >= 16:
-                target_reserve_lo = 16 if t_ctx is not None else 0
+                # Target rows <= disp_max_tok stay on direct P2P; rows above
+                # disp_max_tok go through OwnerW2/AGRS (which record _eplb_hist).
+                target_reserve_lo = (
+                    int(getattr(t_ctx, "disp_max_tok", 16)) if t_ctx is not None else 0
+                )
                 target_track_lo = target_reserve_lo
-                draft_reserve_lo = 48 if d_ctx is not None else 0
+                draft_reserve_lo = (
+                    max(
+                        int(getattr(d_ctx, "disp_max_tok", 48)),
+                        int(getattr(d_ctx, "owner_max_tok", 48)),
+                    )
+                    if d_ctx is not None
+                    else 0
+                )
                 draft_track: int | tuple[tuple[int, int], ...] = draft_reserve_lo
             else:
+                from .ep_p2p import _relay_max_rows
+
+                default_relay_max = _relay_max_rows()
+                t_relay_max = int(getattr(t_ctx, "relay_max_rows", default_relay_max))
+                relay_max = int(getattr(t_ctx, "relay_max_rows", default_relay_max))
                 has_t_relay = bool(getattr(t_ctx, "relay_profile", ""))
                 target_reserve_lo = (
-                    (192 if has_t_relay else 24) if t_ctx is not None else 0
+                    (t_relay_max if has_t_relay else 24) if t_ctx is not None else 0
                 )
                 # Once Target EPLB activates (_eplb_meta installed), try_run_ep_p2p_moe
-                # rejects relay (25..192) and routes those graphs through AGRS +
+                # rejects relay (25..relay_max) and routes those graphs through AGRS +
                 # prepare_moe_eplb (recording into _eplb_hist); only 1..24 stay on
                 # direct P2P when a direct context is attached.
                 has_t_direct = t_ctx is not None and (
@@ -284,13 +300,15 @@ class _CQWorkerState:
                 target_track_lo = 24 if has_t_direct else 0
                 has_d_relay = bool(getattr(d_ctx, "relay_profile", ""))
                 draft_reserve_lo = (
-                    (192 if has_d_relay else 20) if d_ctx is not None else 0
+                    (relay_max if has_d_relay else 20) if d_ctx is not None else 0
                 )
-                # Draft P2P does not reject _eplb_meta on relay (21..192), so those
+                # Draft P2P does not reject _eplb_meta on relay (21..relay_max), so those
                 # graphs stay off AGRS; if direct init failed, 1..20 fall back to
                 # AGRS + _draft_packet (writing _eplb_hist) and must be tracked too.
                 if has_d_relay and getattr(d_ctx, "direct", None) is None:
-                    draft_track = ((0, 20), (192, 256))
+                    draft_track = (
+                        ((0, 20), (relay_max, 256)) if relay_max < 256 else ((0, 20),)
+                    )
                 else:
                     draft_track = draft_reserve_lo
 

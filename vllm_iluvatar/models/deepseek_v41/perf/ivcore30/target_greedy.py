@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import numpy as np
@@ -51,6 +52,27 @@ class _TargetGreedyState:
 
 
 _HANDLE: _TargetGreedyState | None = None
+
+
+def _op_supports_synthetic_al(op: Any) -> bool:
+    if op is None:
+        return False
+    try:
+        sig = inspect.signature(op)
+        return (
+            "synthetic_conditional_rates" in sig.parameters
+            and "seeds" in sig.parameters
+        )
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _dspark_supports_synthetic_al(op_name: str | None = None) -> bool:
+    if op_name is not None:
+        return _op_supports_synthetic_al(getattr(dspark, op_name, None))
+    return _op_supports_synthetic_al(
+        getattr(dspark, "lm_head_greedy_reject", None)
+    ) and _op_supports_synthetic_al(getattr(dspark, "verify_sharded_keys", None))
 
 
 def get_handle() -> _TargetGreedyState:
@@ -110,6 +132,8 @@ def lm_head_greedy_reject(
     max_spec_steps: int = 5,
     vocab_size: int | None = None,
     rms_eps: float = 1e-6,
+    synthetic_conditional_rates: torch.Tensor | None = None,
+    seeds: torch.Tensor | None = None,
     handle: _TargetGreedyState | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     handle = handle or get_handle()
@@ -122,6 +146,11 @@ def lm_head_greedy_reject(
     out_num_sampled = torch.empty((num_reqs,), dtype=torch.int32, device=device)
     out_num_rejected = torch.empty((num_reqs,), dtype=torch.int32, device=device)
     ws = handle.get_workspace(device)
+    synth_kwargs = (
+        {"synthetic_conditional_rates": synthetic_conditional_rates, "seeds": seeds}
+        if synthetic_conditional_rates is not None
+        else {}
+    )
     dspark.lm_head_greedy_reject(
         hidden_states,
         lm_head_weight,
@@ -142,6 +171,7 @@ def lm_head_greedy_reject(
         vocab_size=vsize,
         rms_eps=float(rms_eps),
         config_id=0,
+        **synth_kwargs,
     )
     return out_sampled, out_num_sampled, out_num_rejected
 
@@ -294,8 +324,34 @@ def can_use_target_greedy_fastpath(
             return False
         if getattr(rs, "watermark_key", None) is not None:
             return False
-        if getattr(rs, "synthetic_conditional_rates", None) is not None:
-            return False
+        synth_rates = getattr(rs, "synthetic_conditional_rates", None)
+        if synth_rates is not None:
+            if num_tokens > _MAX_FAST_TOKENS:
+                return False
+            op_name = (
+                "verify_sharded_keys"
+                if num_tokens > _FUSED_MAX_TOKENS
+                else "lm_head_greedy_reject"
+            )
+            if not _dspark_supports_synthetic_al(op_name):
+                return False
+            seeds_gpu = getattr(
+                getattr(sampler.sampling_states, "seeds", None), "gpu", None
+            )
+            if (
+                not isinstance(synth_rates, torch.Tensor)
+                or synth_rates.ndim != 1
+                or synth_rates.dtype != torch.float32
+                or synth_rates.device != hidden_states.device
+                or not synth_rates.is_contiguous()
+                or synth_rates.numel() < int(getattr(rs, "num_speculative_steps", 0))
+                or not isinstance(seeds_gpu, torch.Tensor)
+                or seeds_gpu.ndim != 1
+                or seeds_gpu.dtype != torch.int64
+                or seeds_gpu.device != hidden_states.device
+                or not seeds_gpu.is_contiguous()
+            ):
+                return False
         max_spec = int(getattr(rs, "num_speculative_steps", 0))
         if max_spec <= 0 or max_spec > 15:
             return False
@@ -375,6 +431,17 @@ def try_sample_target_greedy(
         )
         out_num_sampled = torch.empty((num_reqs,), dtype=torch.int32, device=device)
         out_num_rejected = torch.empty((num_reqs,), dtype=torch.int32, device=device)
+        synth_rates = getattr(
+            runner.rejection_sampler, "synthetic_conditional_rates", None
+        )
+        synth_kwargs = (
+            {
+                "synthetic_conditional_rates": synth_rates,
+                "seeds": runner.sampler.sampling_states.seeds.gpu,
+            }
+            if synth_rates is not None
+            else {}
+        )
         dspark.verify_sharded_keys(
             k_buf,
             0,
@@ -393,6 +460,7 @@ def try_sample_target_greedy(
             prefill_len=runner.req_states.prefill_len.gpu,
             out_num_sampled=out_num_sampled,
             out_num_rejected=out_num_rejected,
+            **synth_kwargs,
         )
         if getattr(runner, "adaptive_verification", None) is not None:
             runner.adaptive_verification.update_draft_acceptance(
@@ -430,6 +498,15 @@ def try_sample_target_greedy(
         )
         return out, num_sampled, num_rejected
 
+    synth_rates = getattr(runner.rejection_sampler, "synthetic_conditional_rates", None)
+    synth_kwargs = (
+        {
+            "synthetic_conditional_rates": synth_rates,
+            "seeds": runner.sampler.sampling_states.seeds.gpu,
+        }
+        if synth_rates is not None
+        else {}
+    )
     sampled, num_sampled, num_rejected = lm_head_greedy_reject(
         hidden_states,
         weight,
@@ -443,6 +520,7 @@ def try_sample_target_greedy(
         prefill_len=runner.req_states.prefill_len.gpu,
         max_spec_steps=int(runner.rejection_sampler.num_speculative_steps),
         vocab_size=org_vocab_size,
+        **synth_kwargs,
     )
     if getattr(runner, "adaptive_verification", None) is not None:
         runner.adaptive_verification.update_draft_acceptance(

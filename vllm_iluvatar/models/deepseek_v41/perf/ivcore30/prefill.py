@@ -20,7 +20,23 @@ def _kernels_requested():
 def producer_enabled(config):
     # PERF registration already selected this path. PP1 and disabling all
     # optional kernels must still keep a producer out of the CQ decoder.
-    return is_tg300_push_pd_role(config, role="producer")
+    if is_tg300_push_pd_role(config, role="producer"):
+        return True
+    if not envs.VLLM_ILU_DSV41_STANDALONE_PRODUCER or config is None:
+        return False
+    from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    if not is_ivcore30():
+        return False
+    if not is_ilu_dsv41_model_config(getattr(config, "model_config", None)):
+        return False
+    kv = getattr(config, "kv_transfer_config", None)
+    return bool(
+        kv is not None
+        and getattr(kv, "is_kv_producer", False)
+        and not getattr(kv, "is_kv_consumer", False)
+    )
 
 
 def eager_requested(config):

@@ -23,6 +23,15 @@ from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_indexer_metadata import
 )
 
 
+def _indexer_max_context() -> int:
+    try:
+        from dsv41_kernels import prefill_300
+
+        return int(getattr(prefill_300, "_INDEXER_MAX_CONTEXT", 131072))
+    except Exception:
+        return 131072
+
+
 class ProducerIndexerBuilder(IluDeepseekV41IndexerMetadataBuilder):
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         md = super().build(common_prefix_len, common_attn_metadata, fast_build)
@@ -55,10 +64,12 @@ class ProducerIndexerBuilder(IluDeepseekV41IndexerMetadataBuilder):
     def split_prefill_chunks(
         seq_lens_cpu, query_lens_cpu, workspace_size, max_logits_bytes, request_offset=0
     ):
+        max_ctx = _indexer_max_context()
+        merge_limit = 16384 if max_ctx > 131072 else 8192
         if (
             not seq_lens_cpu.numel()
             or int(query_lens_cpu.sum()) < 256
-            or int(seq_lens_cpu.max()) > 131072
+            or int(seq_lens_cpu.max()) > max_ctx
         ):
             return split_indexer_prefill_chunks(
                 seq_lens_cpu,
@@ -76,7 +87,7 @@ class ProducerIndexerBuilder(IluDeepseekV41IndexerMetadataBuilder):
         for requests, rows in chunks:
             if requests.stop - requests.start == 1:
                 length = int(query_lens_cpu[requests.start - request_offset])
-                if length <= 8192:
+                if length <= merge_limit:
                     if rows.start == 0:
                         result.append((requests, slice(0, length)))
                     continue

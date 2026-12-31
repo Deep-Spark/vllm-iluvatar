@@ -964,3 +964,152 @@ def test_target_vocab_perf_isolation_equal_and_unbalanced_dp(
     # Even CQModelState with PERF=0 does not expand fused_limit.
     cq_off_tv = build_state(cq_ms.CQModelState, perf_flag=False)
     assert cq_off_tv.fused_limit == 64
+
+
+def test_target_greedy_synthetic_al_r4_guard(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import target_greedy as tg
+
+    def _old_lm_head(
+        hidden_states,
+        lm_head_weight,
+        cu_num_logits,
+        workspace,
+        out_sampled,
+        out_num_sampled,
+        out_num_rejected=None,
+        *,
+        rms_norm_weight=None,
+        logits_indices=None,
+        draft_token_ids=None,
+        input_ids=None,
+        positions=None,
+        idx_mapping=None,
+        seq_lens=None,
+        prefill_len=None,
+        max_spec_steps=5,
+        vocab_size=0,
+        rms_eps=1e-6,
+        config_id=0,
+    ):
+        return out_sampled, out_num_sampled, out_num_rejected
+
+    def _new_lm_head(
+        *args,
+        synthetic_conditional_rates=None,
+        seeds=None,
+        **kwargs,
+    ):
+        return args[4], args[5], args[6]
+
+    def _old_verify(
+        all_keys,
+        rank_row_offset,
+        total_rows,
+        dp_world_size,
+        out_sampled,
+        num_tokens,
+        num_reqs,
+        out_stride,
+        *,
+        cu_num_logits=None,
+        input_ids=None,
+        positions=None,
+        logits_indices=None,
+        idx_mapping=None,
+        seq_lens=None,
+        prefill_len=None,
+        out_num_sampled=None,
+        out_num_rejected=None,
+    ):
+        return out_sampled
+
+    def _new_verify(
+        *args,
+        synthetic_conditional_rates=None,
+        seeds=None,
+        **kwargs,
+    ):
+        return args[4]
+
+    # Decoupled from installed dspark version: test old, new, and partial stubs.
+    monkeypatch.setattr(
+        tg,
+        "dspark",
+        SimpleNamespace(
+            target_greedy_workspace_bytes=lambda *a: 16,
+            lm_head_greedy_reject=_old_lm_head,
+            verify_sharded_keys=_old_verify,
+        ),
+    )
+    assert tg._dspark_supports_synthetic_al("lm_head_greedy_reject") is False
+    assert tg._dspark_supports_synthetic_al("verify_sharded_keys") is False
+    assert tg._dspark_supports_synthetic_al() is False
+
+    # Normal greedy (rates=None) must omit optional kwargs even on old signature.
+    handle = tg._TargetGreedyState()
+    handle._workspaces[0] = torch.empty(16, dtype=torch.uint8)
+    monkeypatch.setattr(tg, "_device_index", lambda dev: 0)
+    h = torch.empty((60, 5120), dtype=torch.bfloat16)
+    w = torch.empty((128, 5120), dtype=torch.bfloat16)
+    cu = torch.zeros((11,), dtype=torch.int32)
+    out_s, out_ns, out_nr = tg.lm_head_greedy_reject(
+        h, w, cu, handle=handle, max_spec_steps=5
+    )
+    assert out_s.shape == (10, 6) and out_ns.shape == (10,) and out_nr.shape == (10,)
+
+    # Only lm_head_greedy_reject updated -> verify_sharded_keys must still report False.
+    monkeypatch.setattr(
+        tg,
+        "dspark",
+        SimpleNamespace(
+            lm_head_greedy_reject=_new_lm_head,
+            verify_sharded_keys=_old_verify,
+        ),
+    )
+    assert tg._dspark_supports_synthetic_al("lm_head_greedy_reject") is True
+    assert tg._dspark_supports_synthetic_al("verify_sharded_keys") is False
+    assert tg._dspark_supports_synthetic_al() is False
+
+    monkeypatch.setattr(
+        tg,
+        "dspark",
+        SimpleNamespace(
+            lm_head_greedy_reject=_new_lm_head,
+            verify_sharded_keys=_new_verify,
+        ),
+    )
+    assert tg._dspark_supports_synthetic_al() is True
+
+
+def test_target_vocab_excludes_synthetic_al_for_isolation():
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+    from vllm_iluvatar.models.deepseek_v41 import target_vocab
+
+    rs = RejectionSampler.__new__(RejectionSampler)
+    rs.use_block_verification = False
+    rs.synthetic_conditional_rates = torch.zeros((5,), dtype=torch.float32)
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                data_parallel_size=8,
+                pipeline_parallel_size=1,
+                tensor_parallel_size=1,
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+            ),
+            lora_config=None,
+        ),
+        model=SimpleNamespace(lm_head=object(), logits_processor=object()),
+        rejection_sampler=rs,
+        sampler=Sampler.__new__(Sampler),
+        speculator=SimpleNamespace(),
+        batch_sharder=None,
+        adaptive_verification=None,
+    )
+    orig_sample = runner.sample = object()
+    target_vocab.install_target_vocab(runner)
+    assert runner.sample is orig_sample

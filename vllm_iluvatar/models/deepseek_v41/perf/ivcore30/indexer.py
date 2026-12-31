@@ -231,7 +231,7 @@ def _dense_scores(
         (page, candidate_write, candidate_blocks is not None)
         in ((64, False, False), (128, True, True))
         and (page == 64 or candidate_block_size == 8)
-        and width == page * 1024
+        and (width == page * 1024 or (page == 64 and width == 131072))
         and 4 <= rows <= 256
         and rows == max_q_len * requests
         # Keep benchmarked EP8 MTP-3 buckets unconditionally enabled;
@@ -295,12 +295,29 @@ def _dense_scores(
             return False
     if tokens not in (0, 2, 4, 8) or blocks not in (0, 2, 4, 8):
         return False
+    direct_topk = _direct_topk_enabled()
+    direct_128k_op = getattr(sparse_indexer, "decode_two_topk_128k_out", None)
+    has_direct_128k = (
+        direct_topk
+        and page == 64
+        and width == 131072
+        and tokens == 2
+        and rows <= 192
+        and callable(direct_128k_op)
+        and hasattr(torch.ops.dsv41_ivcore30, "decode_two_topk_128k_out")
+    )
+    if page == 64 and width == 131072 and not has_direct_128k:
+        return False
     if logits is None:
         logits = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
     score_args = q, kv_cache, weights, block_table, cu_seqlens_kv, valid_lens, logits
-    direct_topk = _direct_topk_enabled()
-    if page == 64 and (direct_topk or tokens == 4 or full_six_query):
+    if (
+        page == 64 and width == 65536 and (direct_topk or tokens == 4 or full_six_query)
+    ) or has_direct_128k:
         sparse_indexer.dense_mqa_scores_out(*score_args)
+        if has_direct_128k:
+            direct_128k_op(logits, cu_seqlen_ks, cu_seqlen_ke, topk_indices_buffer)
+            return True
         if direct_topk:
             if tokens == 2:
                 torch.ops.dsv41_ivcore30.decode_two_topk_out(

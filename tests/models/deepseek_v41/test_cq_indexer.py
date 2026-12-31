@@ -718,3 +718,59 @@ def test_page64_direct_topk_dispatch(monkeypatch, rows, queries, expected_op):
     assert int(out.min().item()) >= 0 and int(out.max().item()) < kv_len
     for r in (0, rows // 2, rows - 1):
         assert out[r].unique().numel() == 512
+
+
+def test_page64_128k_direct_topk_dispatch_and_r4_fallback(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import indexer as cq_idx
+
+    calls = []
+    fake_si = SimpleNamespace(
+        dense_mqa_scores_out=lambda *a: calls.append(("scores", a[-1].shape)),
+        decode_two_topk_128k_out=lambda *a: calls.append(("topk128k", a[0].shape)),
+        topk_slices=lambda m, n: 0,
+    )
+    monkeypatch.setattr(cq_idx, "sparse_indexer", fake_si)
+    monkeypatch.setattr(cq_idx, "_direct_topk_enabled", lambda: True)
+    monkeypatch.setattr(
+        torch.ops.dsv41_ivcore30,
+        "decode_two_topk_128k_out",
+        lambda *a: None,
+        raising=False,
+    )
+
+    def _build_128k_args(queries: int):
+        rows = 48
+        reqs = rows // queries
+        args = make_args(rows, 131072, "cuda", queries=queries)
+        args["candidate_blocks"] = None
+        args["kv_cache"] = torch.zeros((2, 64, 132), dtype=torch.uint8, device="cuda")
+        args["block_table"] = torch.zeros(
+            (reqs, 2048), dtype=torch.int32, device="cuda"
+        )
+        return args
+
+    # tokens == 2 hits the dedicated 128K two-slice selector.
+    assert cq_idx._dense_scores(**_build_128k_args(2)) is True
+    assert calls == [("scores", (48, 131072)), ("topk128k", (48, 131072))]
+
+    # tokens == 6 bypasses decode_two_topk_128k_out before calling dense_mqa_scores_out
+    # so tie-breaking matches the 4-slice window Top-512 path.
+    calls.clear()
+    assert cq_idx._dense_scores(**_build_128k_args(6)) is False
+    assert calls == []
+
+    # R4 fallback when sparse_indexer lacks decode_two_topk_128k_out:
+    # zero native dense_mqa_scores_out calls (old ds4.1f expects width=65536 for page=64).
+    calls.clear()
+    monkeypatch.setattr(
+        cq_idx,
+        "sparse_indexer",
+        SimpleNamespace(
+            dense_mqa_scores_out=lambda *a: calls.append(("scores", a[-1].shape)),
+            topk_slices=lambda m, n: 0,
+        ),
+    )
+    assert cq_idx._dense_scores(**_build_128k_args(2)) is False
+    assert calls == []

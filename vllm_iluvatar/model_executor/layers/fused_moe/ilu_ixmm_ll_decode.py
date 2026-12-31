@@ -2097,7 +2097,15 @@ def select_ixmm_ll_decode(owner, hidden, local_tokens):
     return state, capacity
 
 
-def _collect_model_decode_layers(model):
+def _missing_decode_bindings(method) -> tuple[str, ...]:
+    return tuple(
+        attr
+        for attr in ("_compute", "_runtime_weights")
+        if getattr(method, attr, None) is None
+    )
+
+
+def _collect_model_decode_layers(model, *, skipped=None):
     from .ilu_fused_moe_ep import IluFusedMoEEP
 
     layers = {}
@@ -2117,6 +2125,15 @@ def _collect_model_decode_layers(model):
         weights = getattr(method, "_runtime_weights", None)
         if compute is not None and weights is not None:
             layers[name] = (routed, compute, weights)
+        elif skipped is not None:
+            skipped.append(
+                (
+                    name,
+                    routed,
+                    type(method).__name__,
+                    _missing_decode_bindings(method),
+                )
+            )
     return layers
 
 
@@ -2138,7 +2155,8 @@ def prepare_model_decode(
     opted-in layer; each layer carries its own switch env.  ``switch_env`` is an
     optional explicit override for direct callers/tests.
     """
-    layers = _collect_model_decode_layers(model)
+    skipped: list[tuple[str, object, str, tuple[str, ...]]] = []
+    layers = _collect_model_decode_layers(model, skipped=skipped)
     layer_plan = tuple(
         (
             name,
@@ -2153,6 +2171,23 @@ def prepare_model_decode(
     else:
         fallback_switch = switch_env or V41_IXMM_LL_DECODE_ENV
         enabled = bool(getattr(envs, fallback_switch))
+        diagnostics = []
+        for name, routed, method_name, missing in skipped:
+            layer_switch = (
+                switch_env
+                if switch_env is not None
+                else _ixmm_ll_decode_switch(routed)
+            )
+            if bool(getattr(envs, layer_switch)):
+                diagnostics.append(
+                    f"{name}: quant method {method_name} missing {', '.join(missing)}"
+                )
+        if diagnostics and int(getattr(ep_group, "rank_in_group", 0)) == 0:
+            logger.warning(
+                "IXMM LL decode switch is enabled but the layer plan is empty; "
+                "skipped layers: %s",
+                "; ".join(diagnostics),
+            )
     extra_vote_fn = getattr(model, "_ilu_decode_prepare_vote", None)
     if callable(extra_vote_fn):
         vote: tuple = (enabled, layer_plan, extra_vote_fn())

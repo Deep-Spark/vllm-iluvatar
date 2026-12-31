@@ -143,6 +143,13 @@ TG300 DP8/EP8 Offload Prefill 的启动脚本、冻结负载和双窗口客户�
   仅 2K 开启 `DP8_2K_REPLAY_TRIM_GEMM`，仅 16K 开启 `DP8_16K_REPLAY_SHARED_AUX`。
   4K 和 8K 只启用通用 replay 配置。切换模式后重启全部 rank。
 
+验证时使用相同的真实权重、并行配置、请求顺序和分块方式，分别运行 KV-only、完整 40 层主线和 140 行尾窗 replay。
+主线需手动设置 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=1` 和 `VLLM_ILU_PD_PREFILL_KV_ONLY=0`，不启用 producer replay。
+
+- 以主线为基准，逐请求对比三者的 L20 KV。仅对主线和 replay 对比 L39 最后一行有效数据对应的 logits 和相同采样设置下的首 token。
+- 覆盖连续多个分块为空尾后转为有效尾的情况，以及各 rank 有效行数不等的情况。
+- 对每个 token 预算，在相同负载、预热次数和测量区间下，记录并对比三者的吞吐量和各 rank 的显存峰值。
+
 `PREFILL_MODE` 只供脚本使用。手动配置时，关闭 `VLLM_ILU_V41_DECODER_REPLAY` 不会改变 producer 深度。
 要回到 KV-only，需同时设置 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=0` 和 `VLLM_ILU_PD_PREFILL_KV_ONLY=1`。
 

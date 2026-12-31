@@ -460,40 +460,6 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             **gather_kwargs,
         )
 
-    def _w2_padded_k(self, weights) -> int:
-        extension = get_compute_extension(self.name)
-        if extension is None:
-            return weights.w2_weight.shape[1] * 2
-        return extension._w2_padded_k(weights)
-
-    def _run_standard_block(self, *args, **kwargs):
-        extension = get_compute_extension(self.name)
-        if extension is None:
-            raise RuntimeError("No compute extension is registered for block execution")
-        return extension._run_standard_block(self, *args, **kwargs)
-
-    def run_compact_nsplit_rs(self, *args, **kwargs):
-        extension = get_compute_extension(self.name)
-        if extension is None:
-            raise RuntimeError(
-                "No compute extension is registered for compact execution"
-            )
-        return extension.run_compact_nsplit_rs(self, *args, **kwargs)
-
-    def run_compact_replay(self, *args, **kwargs):
-        extension = get_compute_extension(self.name)
-        if extension is None:
-            raise RuntimeError(
-                "No compute extension is registered for compact replay execution"
-            )
-        return extension.run_compact_replay(self, *args, **kwargs)
-
-    def run_t3_ce_2half_rs(self, *args, **kwargs):
-        extension = get_compute_extension(self.name)
-        if extension is None:
-            raise RuntimeError("No compute extension is registered for split execution")
-        return extension.run_t3_ce_2half_rs(self, *args, **kwargs)
-
     def run_batched(self, x, weights, scale, counts, *, output, workspace):
         extension = self._run_extension()
         if extension is not None:

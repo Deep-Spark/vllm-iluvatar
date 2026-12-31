@@ -152,7 +152,7 @@ def get_p1_comm_ctx(
 def resolve_replay_rs_widths(
     t_glob: int, out_elem_sz: int, hidden: int = 5120
 ) -> tuple[int, ...]:
-    """Select exact-protocol (>=4.5 MB/chunk) W2+RS strip widths for replay MoE."""
+    """Select mode 3 W2 strip widths for a single full-width reduce-scatter."""
     spec = dp8_getenv("DP8_REPLAY_RS_STRIPS", "legacy").strip() or "legacy"
     if spec == "auto":
         if hidden == 5120 and t_glob * 2048 * out_elem_sz >= 8_000_000:
@@ -1705,7 +1705,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         weights,
         expert_map: torch.Tensor,
         comm_ctx: dict,
-        ixfd_group,
+        device_group,
         tile: int,
         buf_comb: torch.Tensor,
         comb_offset: int,
@@ -1782,7 +1782,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             rows,
         )
 
-        padded_k = self._w2_padded_k(weights)
+        padded_k = DP8MoEExtension._w2_padded_k(weights)
         w13_k = self.config.w13_k
         w13_n = 2 * self.intermediate
         fp8_w = max(padded_k, self.intermediate)
@@ -1912,7 +1912,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     )
                     col_off += width
                 active_n_strips = dyn_strips
-        if active_n_strips is not None:
+        if exact_mode == 2 and active_n_strips is not None:
             c_off = off_q2
             comb_s = []
             rs_s = []
@@ -1958,167 +1958,40 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 ev_c[i].record(compute_stream)
                 comm_stream.wait_event(ev_c[i])
                 with torch.cuda.stream(comm_stream):
-                    ixfd.reduce_scatter_tensor(
-                        rs_s[i], comb_s[i], group=ixfd_group, async_op=True
-                    )
+                    torch.distributed.reduce_scatter_tensor(
+                        rs_s[i], comb_s[i], group=device_group, async_op=True
+                    ).wait()
                 ev_rs[i].record(comm_stream)
             del q2, s2
             for i in range(len(active_n_strips)):
                 compute_stream.wait_event(ev_rs[i])
             return rs_s
-        if (
-            exact_mode == 3
-            and rs_widths is not None
-            and len(rs_widths) >= 2
-            and len(strips) in (2, 3)
-            and t_glob * strips[0][3] * out_elem_sz >= 4_500_000
-        ):
-            # 2-chunk [2048, 3072] exact overlapped RS: both chunks are >= 4 MB
-            # so NCCL stays in the exact same RS protocol as 1-shot RS (800/800
-            # bit-exact), while hiding RS(2048) (40% of RS) behind W2(3072)
-            # (60% of W2) with zero extra HBM!
-            w0_s, s0_s, _, w0 = strips[0]
-            if len(strips) == 2:
-                w1_s, s1_s, _, w1 = strips[1]
-                w2_s = s2_s = None
-                w1a = w1
-                w1b = 0
-            else:
-                w1_s, s1_s, _, w1a = strips[1]
-                w2_s, s2_s, _, w1b = strips[2]
-                w1 = w1a + w1b
-            comb_0, c_off = _CompactArena.view_at(
-                buf_comb, off_q2, (t_glob, w0), output_dtype
-            )
-            comb_1, c_off = _CompactArena.view_at(
-                buf_comb, c_off, (t_glob, w1), output_dtype
-            )
-            rs_0, r_off = _CompactArena.view_at(buf_rs, 0, (tile, w0), output_dtype)
-            rs_1, _ = _CompactArena.view_at(buf_rs, r_off, (tile, w1), output_dtype)
-            # Chunk 0: W2(2048) -> gather -> pre-RS shared -> launch RS(2048)
-            g2_0, _ = _CompactArena.view_at(buf_comb, c_off, (rows, w0), output_dtype)
-            _w2_strip_gemm(
-                a=q2,
-                scale_a=s2,
-                weight=w0_s,
-                scale_weight=s0_s,
-                group_layout=layout,
-                output=g2_0,
-                backend="ixmm",
-                mode=gemm_mode,
-            )
-            ops.moe_gather_output_reduce_sum(
-                g2_0,
-                topk_w_f32,
-                inverse,
-                output=comb_0,
-                extra_residual=None,
-                scaling_factor=self.output_scale,
-            )
-            if shared_out_pre is not None:
-                n_pre = shared_out_pre.shape[0]
-                comb_0[rank * tile : rank * tile + n_pre].add_(shared_out_pre[:, :w0])
-            ev_c[0].record(compute_stream)
-            comm_stream.wait_event(ev_c[0])
-            with torch.cuda.stream(comm_stream):
-                ixfd.reduce_scatter_tensor(
-                    rs_0, comb_0, group=ixfd_group, async_op=True
-                )
-            ev_rs[0].record(comm_stream)
-
-            # Chunk 1: W2(3072) in 1 GEMM + 1 contiguous gather if 2-strip or full W2 view exists,
-            # else W2(1792) + W2(1280) overlapped with RS(2048) -> RS(3072).
-            if len(strips) == 2:
-                w1_merged, s1_merged = w1_s, s1_s
-            elif (
-                weights.w2_weight is not None
-                and weights.w2_weight_scale is not None
-                and w0 + w1 <= weights.w2_weight.shape[-1]
-            ):
-                w1_merged = weights.w2_weight[:, :, w0 : w0 + w1]
-                s1_merged = weights.w2_weight_scale[:, :, w0 : w0 + w1]
-            else:
-                w1_merged = s1_merged = None
-            if w1_merged is not None:
-                g2_1, _ = _CompactArena.view_at(
-                    buf_comb, c_off, (rows, w1), output_dtype
-                )
-                _w2_strip_gemm(
-                    a=q2,
-                    scale_a=s2,
-                    weight=w1_merged,
-                    scale_weight=s1_merged,
-                    group_layout=layout,
-                    output=g2_1,
-                    backend="ixmm",
-                    mode=gemm_mode,
-                )
-                ops.moe_gather_output_reduce_sum(
-                    g2_1,
-                    topk_w_f32,
-                    inverse,
-                    output=comb_1,
-                    extra_residual=None,
-                    scaling_factor=self.output_scale,
-                )
-            else:
-                for ws_k, ss_k, dst_off, wk in (
-                    (w1_s, s1_s, 0, w1a),
-                    (w2_s, s2_s, w1a, w1b),
-                ):
-                    g2_k, _ = _CompactArena.view_at(
-                        buf_comb, c_off, (rows, wk), output_dtype
-                    )
-                    _w2_strip_gemm(
-                        a=q2,
-                        scale_a=s2,
-                        weight=ws_k,
-                        scale_weight=ss_k,
-                        group_layout=layout,
-                        output=g2_k,
-                        backend="ixmm",
-                        mode=gemm_mode,
-                    )
-                    ops.moe_gather_output_reduce_sum(
-                        g2_k,
-                        topk_w_f32,
-                        inverse,
-                        output=comb_1[:, dst_off : dst_off + wk],
-                        extra_residual=None,
-                        scaling_factor=self.output_scale,
-                    )
-            del q2, s2
-            if shared_out_pre is not None:
-                n_pre = shared_out_pre.shape[0]
-                comb_1[rank * tile : rank * tile + n_pre].add_(
-                    shared_out_pre[:, w0 : w0 + w1]
-                )
-
-            ev_c[1].record(compute_stream)
-            comm_stream.wait_event(ev_c[1])
-            with torch.cuda.stream(comm_stream):
-                ixfd.reduce_scatter_tensor(
-                    rs_1, comb_1, group=ixfd_group, async_op=True
-                )
-            ev_rs[1].record(comm_stream)
-
-            compute_stream.wait_event(ev_rs[0])
-            compute_stream.wait_event(ev_rs[1])
-            return [rs_0, rs_1]
         if exact_mode in (1, 3):
             comb_full, c_off = _CompactArena.view_at(
                 buf_comb, off_q2, (t_glob, self.hidden), output_dtype
             )
             use_full_w2_exact = (
                 exact_mode == 3
+                and active_n_strips is None
                 and weights.w2_weight is not None
                 and weights.w2_weight_scale is not None
             )
+            trim_w2 = exact_mode == 3 and gemm_rows < rows
+            if trim_w2:
+                q2, s2 = q2[:gemm_rows], s2[:gemm_rows]
             if use_full_w2_exact:
                 g2_full, _ = _CompactArena.view_at(
                     buf_comb, c_off, (rows, self.hidden), output_dtype
                 )
-                self.gemm(weights, q2, s2, "w2", layout, g2_full, mode=gemm_mode)
+                self.gemm(
+                    weights,
+                    q2,
+                    s2,
+                    "w2",
+                    layout,
+                    g2_full[:gemm_rows] if trim_w2 else g2_full,
+                    mode=gemm_mode,
+                )
                 ops.moe_gather_output_reduce_sum(
                     g2_full,
                     topk_w_f32,
@@ -2129,7 +2002,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 )
                 del g2_full
             else:
-                for w_s, s_s, off, width in strips:
+                w2_strips = active_n_strips if active_n_strips is not None else strips
+                for w_s, s_s, off, width in w2_strips:
                     g2_i, _ = _CompactArena.view_at(
                         buf_comb, c_off, (rows, width), output_dtype
                     )
@@ -2139,7 +2013,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                         weight=w_s,
                         scale_weight=s_s,
                         group_layout=layout,
-                        output=g2_i,
+                        output=g2_i[:gemm_rows] if trim_w2 else g2_i,
                         backend="ixmm",
                         mode=gemm_mode,
                     )
@@ -2161,9 +2035,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             ev_c[0].record(compute_stream)
             comm_stream.wait_event(ev_c[0])
             with torch.cuda.stream(comm_stream):
-                ixfd.reduce_scatter_tensor(
-                    rs_full, comb_full, group=ixfd_group, async_op=True
-                )
+                torch.distributed.reduce_scatter_tensor(
+                    rs_full, comb_full, group=device_group, async_op=True
+                ).wait()
             ev_rs[0].record(comm_stream)
 
             compute_stream.wait_event(ev_rs[0])
@@ -2210,9 +2084,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             ev_c[i].record(compute_stream)
             comm_stream.wait_event(ev_c[i])
             with torch.cuda.stream(comm_stream):
-                ixfd.reduce_scatter_tensor(
-                    rs_s[i], comb_s[i], group=ixfd_group, async_op=True
-                )
+                torch.distributed.reduce_scatter_tensor(
+                    rs_s[i], comb_s[i], group=device_group, async_op=True
+                ).wait()
             ev_rs[i].record(comm_stream)
 
         del q2, s2

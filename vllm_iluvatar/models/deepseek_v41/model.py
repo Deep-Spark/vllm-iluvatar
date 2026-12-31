@@ -571,7 +571,15 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             nsplit = len([x for x in widths_env.split(",") if x.strip()])
         else:
             nsplit = int(nsplit_raw) if nsplit_raw else 3
-        if nsplit not in (2, 3) or shared_gate_up_input is not None:
+        regular_split = nsplit in (2, 3)
+        if shared_gate_up_input is not None or (
+            not regular_split
+            and not (
+                self._compact_replay_moe
+                and self._replay_exact_mode == 3
+                and getattr(ctx, "_dp8_replay_tail", False)
+            )
+        ):
             _flush_h1_mhc()
             return super().forward_dp_ep_naive(
                 hidden_states, input_ids, shared_gate_up_input
@@ -628,7 +636,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         # Pre-initialize T3 CE IPC ring during profile_run (before determine_available_memory
         # sizes KV cache), so vLLM accounts for the 324 MiB CE IPC + peer mappings up front
         # and Chunk 1 has zero lazy-init stall. All 8 DP ranks enter forward_dp_ep_naive in lockstep.
-        if dp8_getenv("DP8_T3_CE_AG", "0") == "1":
+        if regular_split and dp8_getenv("DP8_T3_CE_AG", "0") == "1":
             _dg = get_dp_group()
             _ec = getattr(_dg, "device_communicator", None)
             if (
@@ -679,6 +687,11 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 sizes = None
             else:
                 sizes = raw_sizes
+        if not regular_split and sizes is not None:
+            _flush_h1_mhc()
+            return super().forward_dp_ep_naive(
+                hidden_states, input_ids, shared_gate_up_input
+            )
         if sizes is None:
             _flush_h1_mhc()
             if (
@@ -691,12 +704,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 and dp8_fast_ops.compact_moe_enabled()
             ):
                 dist_group = get_dp_group()
-                ep_comm = getattr(dist_group, "device_communicator", None)
-                if (
-                    ep_comm is not None
-                    and getattr(ep_comm, "use_vllm_comm", False)
-                    and getattr(ep_comm, "ixfd_group", None) is not None
-                ):
+                if getattr(dist_group, "device_group", None) is not None:
                     return self._dp8_forward_replay_compact(
                         hidden_states=hidden_states,
                         input_ids=input_ids,
@@ -705,7 +713,6 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                         compute=compute,
                         runtime_weights=runtime_weights,
                         dist_group=dist_group,
-                        ep_comm=ep_comm,
                         gate_pad=getattr(ctx, "_dp8_replay_gate_pad", None),
                     )
             if (
@@ -1788,13 +1795,12 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         compute,
         runtime_weights,
         dist_group,
-        ep_comm,
         gate_pad: torch.Tensor | None = None,
     ):
-        import ixformer.distributed as ixfd
         import ixformer.inference.functions as ops
 
         from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
+            DP8MoEExtension,
             _CompactArena,
             get_p1_comm_ctx,
             resolve_replay_rs_widths,
@@ -1843,7 +1849,9 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             and shared_fn.gate_up_proj.weight.dtype == torch.float8_e4m3fn
         )
 
-        # The arena and the collective must use the same W2 strip widths.
+        # Mode 3 uses strip widths for W2 GEMM and arena sizing. The backend
+        # fills the full output by column, then performs one full-width
+        # reduction to avoid changing the BF16 accumulation order across strips.
         exact_mode = self._replay_exact_mode
         out_elem_sz = hs.element_size()
         rs_widths = (
@@ -1863,7 +1871,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         rows = t_glob * 6
         w13_k = compute.config.w13_k
         w13_n = 2 * compute.intermediate
-        fp8_w = max(compute._w2_padded_k(runtime_weights), compute.intermediate)
+        fp8_w = max(DP8MoEExtension._w2_padded_k(runtime_weights), compute.intermediate)
         comb_offset = ((t_glob * 5184 + 255) // 256) * 256
         peak_b = comb_offset + rows * (w13_k + w13_n * out_elem_sz) + 16384
         peak_d = (
@@ -1920,9 +1928,9 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         comm_ctx["ev_pack"].record(compute_stream)
         comm_stream.wait_event(comm_ctx["ev_pack"])
         with torch.cuda.stream(comm_stream):
-            ixfd.all_gather_into_tensor(
-                gathered, packet, group=ep_comm.ixfd_group, async_op=True
-            )
+            torch.distributed.all_gather_into_tensor(
+                gathered, packet, group=dist_group.device_group, async_op=True
+            ).wait()
         comm_ctx["ev_ag"].record(comm_stream)
 
         # Always run the complete shared expert before the first reduction.
@@ -1963,14 +1971,15 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         # Mode 0 adds shared output locally after RS. Exact modes add it
         # only to this rank's rows before RS, preserving the reduction order.
         self._defer_h1_wait = False
-        rs_s = compute.run_compact_replay(
+        rs_s = DP8MoEExtension.run_compact_replay(
+            compute,
             gathered_fp8=gathered.view(torch.float8_e4m3fn),
             topk_weights=g_weights,
             topk_ids=g_ids,
             weights=runtime_weights,
             expert_map=runner.routed_experts.expert_map,
             comm_ctx=comm_ctx,
-            ixfd_group=ep_comm.ixfd_group,
+            device_group=dist_group.device_group,
             tile=tile,
             buf_comb=buf_comb,
             comb_offset=comb_offset,
@@ -4129,11 +4138,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     layer.ffn._defer_h1_wait = (
                         _next is not None
                         and (idx + 1) not in self.aux_hidden_state_layers
-                        and not (
-                            tail_context is not None
-                            and getattr(tail_context, "_replay_skip_tail", False)
-                            and (idx + 1) == replay.cut
-                        )
                     )
                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(
                     hidden_states,

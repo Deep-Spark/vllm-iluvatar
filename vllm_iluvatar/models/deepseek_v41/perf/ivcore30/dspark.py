@@ -327,6 +327,7 @@ class CQDraftModel(IluDSparkV41DraftModel):
             prefix=maybe_prefix(prefix, "lm_head"),
             owns_weight=self.has_own_lm_head,
         )
+        self._draft_steps = vllm_config.speculative_config.num_speculative_tokens
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
 
     def process_weights_after_loading(self) -> None:

@@ -689,7 +689,11 @@ def try_run_ep_p2p_moe(
 
     relay = False
     if len(sizes) == 8:
-        relay_max = int(getattr(ctx, "relay_max_rows", _relay_max_rows()))
+        relay_max = (
+            int(ctx.relay_max_rows)
+            if hasattr(ctx, "relay_max_rows")
+            else _relay_max_rows()
+        )
         path = _ep8_path(top_k, rows, _relay_profile(8), max_rows=relay_max)
         if not path:
             return None
@@ -700,9 +704,13 @@ def try_run_ep_p2p_moe(
         if ctx is None or bool(ctx.relay_profile) != relay:
             return None
     else:
-        default_disp, default_owner, _ = _local_comm_caps(len(sizes), top_k)
-        disp_max_tok = int(getattr(ctx, "disp_max_tok", default_disp))
-        owner_max_tok = int(getattr(ctx, "owner_max_tok", default_owner))
+        if hasattr(ctx, "disp_max_tok") and hasattr(ctx, "owner_max_tok"):
+            disp_max_tok = int(ctx.disp_max_tok)
+            owner_max_tok = int(ctx.owner_max_tok)
+        else:
+            default_disp, default_owner, _ = _local_comm_caps(len(sizes), top_k)
+            disp_max_tok = int(getattr(ctx, "disp_max_tok", default_disp))
+            owner_max_tok = int(getattr(ctx, "owner_max_tok", default_owner))
         max_handled_tok = max(disp_max_tok, owner_max_tok)
     if rows > max_handled_tok:
         return None

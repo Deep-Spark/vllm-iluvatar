@@ -1452,7 +1452,9 @@ def test_single_rank_eplb_veto(tmp_path):
     )
 
 
-def test_eplb_reservation_reuses_ep16_ctx_thresholds(monkeypatch):
+def test_eplb_reservation_reuses_ep16_ctx_thresholds(
+    monkeypatch, stub_dsv41_kernels_ivcore30
+):
     """[111880] EP16 EPLB _reservation must honor negotiated disp/owner caps."""
     from types import SimpleNamespace as NS
 
@@ -1492,6 +1494,57 @@ def test_eplb_reservation_reuses_ep16_ctx_thresholds(monkeypatch):
     # Default caps (16/48): Target 96 (>16) and Draft 96 (>48) are both reachable.
     res_def = _run(16, 48, [96], [96])
     assert res_def is not None and res_def[:2] == (16, 48)
-    # Raised caps (192/192): Target 96 (<=192) and Draft 96 (<=192) stay on P2P -> neither reserved.
+    # Raised caps (192/192): Target 96 (<=192) and Draft 96 (<=192) stay on P2P.
     res_192 = _run(192, 192, [96], [96])
     assert res_192 is None
+
+
+@pytest.mark.parametrize(
+    "t_max,d_max,expected",
+    [
+        (256, 192, (None, 192)),
+        (192, 256, None),
+    ],
+)
+def test_ep8_reservation_uses_draft_relay_max_rows(
+    monkeypatch, stub_dsv41_kernels_ivcore30, t_max, d_max, expected
+):
+    """[111907] EP8 Draft EPLB reservation must read relay_max_rows from d_ctx."""
+    from types import SimpleNamespace as NS
+
+    from dsv41_kernels.ivcore30 import ep_comm
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p, online_eplb
+
+    class _DummyWorker(online_eplb._CQWorkerState):
+        def __init__(self):
+            self.group = NS(world_size=8)
+            self.swap = None
+            self._profile_replay = ([96], [240])
+
+        def _owns_eplb_state(self):
+            return True
+
+    t_ctx = NS(relay_profile="vote6", relay_max_rows=t_max, direct=NS(relay_profile=""))
+    d_ctx = NS(relay_profile="vote6", relay_max_rows=d_max, direct=NS(relay_profile=""))
+    monkeypatch.setattr(
+        ep_p2p, "cached_context", lambda g, le, tk: t_ctx if tk == 6 else d_ctx
+    )
+    monkeypatch.setattr(
+        ep_p2p,
+        "_relay_max_rows",
+        lambda: (_ for _ in ()).throw(AssertionError("unexpected _relay_max_rows")),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.get_ep_group",
+        lambda: NS(device_communicator=NS(pynccl_comm=NS(disabled=False))),
+    )
+    monkeypatch.setattr(online_eplb, "_LAYERS", [object()])
+    monkeypatch.setattr(online_eplb, "_DRAFT_LAYERS", [object()])
+    monkeypatch.setattr(ep_comm, "prepare_moe_eplb", lambda *a: None, raising=False)
+
+    res = _DummyWorker()._reservation(NS(), static_available_bytes=64 << 30)
+    if expected is None:
+        assert res is None
+    else:
+        assert res is not None and res[:2] == expected

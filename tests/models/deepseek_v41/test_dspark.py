@@ -270,96 +270,54 @@ def test_markov_bounds_prepared_for_five_step_draft(monkeypatch):
     assert draft._greedy_bounds is prepare.return_value
 
 
-def test_cq_draft_model_init_sets_draft_steps(monkeypatch):
-    import importlib
+def test_cq_draft_model_init_sets_draft_steps(monkeypatch, stub_dsv41_kernels_ivcore30):
     import sys
     from unittest.mock import Mock
 
     import vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep as ep_mod
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dspark as cq_dspark
 
-    added_modules: list[str] = []
-    used_stubs = False
-    target_mod = "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dspark"
-    if target_mod in sys.modules:
-        cq_dspark = sys.modules[target_mod]
-    else:
-        before = set(sys.modules)
-        try:
-            importlib.import_module("dsv41_kernels.ivcore30")
-        except ModuleNotFoundError:
-            used_stubs = True
-            ivcore30_stubs = SimpleNamespace(
-                attention_writer=SimpleNamespace(),
-                dspark=SimpleNamespace(),
-                ep_comm=SimpleNamespace(),
-                routed_expert=SimpleNamespace(),
-            )
-            monkeypatch.setitem(
-                sys.modules, "dsv41_kernels", SimpleNamespace(ivcore30=ivcore30_stubs)
-            )
-            monkeypatch.setitem(sys.modules, "dsv41_kernels.ivcore30", ivcore30_stubs)
-            for name in ("attention_writer", "dspark", "ep_comm", "routed_expert"):
-                monkeypatch.setitem(
-                    sys.modules,
-                    f"dsv41_kernels.ivcore30.{name}",
-                    getattr(ivcore30_stubs, name),
-                )
-        cq_dspark = importlib.import_module(target_mod)
-        if used_stubs:
-            added_modules = [
-                k
-                for k in sys.modules
-                if k not in before
-                and k.startswith("vllm_iluvatar.models.deepseek_v41.perf.ivcore30")
-            ]
+    monkeypatch.setattr(
+        ep_mod, "_decode_max_tokens_per_rank_from_config", lambda cfg: 64
+    )
+    monkeypatch.setattr(ep_mod, "set_max_num_seqs", lambda n: None)
+    monkeypatch.setattr(
+        cq_dspark, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(cq_dspark, "CQDSparkModel", lambda **kw: torch.nn.Identity())
+    monkeypatch.setattr(
+        cq_dspark, "_make_vocab_layer", lambda *a, **kw: torch.nn.Identity()
+    )
+    monkeypatch.setattr(cq_dspark, "LogitsProcessor", lambda v: SimpleNamespace())
 
-    try:
-        monkeypatch.setattr(
-            ep_mod, "_decode_max_tokens_per_rank_from_config", lambda cfg: 64
-        )
-        monkeypatch.setattr(ep_mod, "set_max_num_seqs", lambda n: None)
-        monkeypatch.setattr(
-            cq_dspark, "get_pp_group", lambda: SimpleNamespace(world_size=1)
-        )
-        monkeypatch.setattr(
-            cq_dspark, "CQDSparkModel", lambda **kw: torch.nn.Identity()
-        )
-        monkeypatch.setattr(
-            cq_dspark, "_make_vocab_layer", lambda *a, **kw: torch.nn.Identity()
-        )
-        monkeypatch.setattr(cq_dspark, "LogitsProcessor", lambda v: SimpleNamespace())
-
-        cfg = SimpleNamespace(
-            speculative_config=SimpleNamespace(
-                num_speculative_tokens=5,
-                draft_model_config=SimpleNamespace(
-                    hf_config=SimpleNamespace(vocab_size=128, hidden_size=16)
-                ),
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5,
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(vocab_size=128, hidden_size=16)
             ),
-            quant_config=None,
-            parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
-        )
-        draft = cq_dspark.CQDraftModel(vllm_config=cfg, prefix="draft")
-        assert draft._draft_steps == 5
+        ),
+        quant_config=None,
+        parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+    )
+    draft = cq_dspark.CQDraftModel(vllm_config=cfg, prefix="draft")
+    assert draft._draft_steps == 5
 
-        monkeypatch.setenv("VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS", "1")
-        monkeypatch.setattr(
-            torch.ops, "_ixformer_C", SimpleNamespace(bounded_markov_bf16=object())
-        )
-        prepare = Mock()
-        monkeypatch.setitem(
-            sys.modules,
-            "ixformer.inference.functions.models.deepseek_v41.dspark.float.markov",
-            SimpleNamespace(prepare_markov_bounds=prepare),
-        )
-        draft._greedy_markov_weight = object()
-        draft.model.markov_head = SimpleNamespace(
-            markov_w1=SimpleNamespace(weight=object()),
-            markov_w2=SimpleNamespace(weight=object()),
-        )
-        draft.prepare_greedy_bounds()
-        prepare.assert_called_once()
-        assert draft._greedy_bounds is prepare.return_value
-    finally:
-        for mod_name in added_modules:
-            sys.modules.pop(mod_name, None)
+    monkeypatch.setenv("VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS", "1")
+    monkeypatch.setattr(
+        torch.ops, "_ixformer_C", SimpleNamespace(bounded_markov_bf16=object())
+    )
+    prepare = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "ixformer.inference.functions.models.deepseek_v41.dspark.float.markov",
+        SimpleNamespace(prepare_markov_bounds=prepare),
+    )
+    draft._greedy_markov_weight = object()
+    draft.model.markov_head = SimpleNamespace(
+        markov_w1=SimpleNamespace(weight=object()),
+        markov_w2=SimpleNamespace(weight=object()),
+    )
+    draft.prepare_greedy_bounds()
+    prepare.assert_called_once()
+    assert draft._greedy_bounds is prepare.return_value

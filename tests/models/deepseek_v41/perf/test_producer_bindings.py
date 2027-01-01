@@ -510,7 +510,7 @@ def test_producer_wo_fp8_cache_reuse():
         new_empty=lambda shape: torch.zeros(shape, dtype=torch.bfloat16),
     )
     pos = torch.arange(tokens, dtype=torch.int64)
-    cached_g = torch.zeros((8, tokens, 512), dtype=torch.float8_e4m3fn)
+    cached_g = torch.zeros((8, tokens, 4096), dtype=torch.float8_e4m3fn)
     cached_s = torch.ones((8, tokens), dtype=torch.float32)
     attn = NS(
         hidden_size=5120,
@@ -548,6 +548,9 @@ def test_producer_wo_fp8_cache_reuse():
         inverse.assert_not_called()
         transpose.assert_called_once()
         assert mm.call_count == 2
+        first_args = mm.call_args_list[0].args
+        assert first_args[0] is cached_g
+        assert first_args[2] is cached_s
 
 
 def test_standalone_producer_rejects_non_dsv41_model(monkeypatch):

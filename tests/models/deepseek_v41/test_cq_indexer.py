@@ -726,12 +726,19 @@ def test_page64_128k_direct_topk_dispatch_and_r4_fallback(monkeypatch):
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import indexer as cq_idx
 
     calls = []
-    fake_si = SimpleNamespace(
-        dense_mqa_scores_out=lambda *a: calls.append(("scores", a[-1].shape)),
-        decode_two_topk_128k_out=lambda *a: calls.append(("topk128k", a[0].shape)),
-        topk_slices=lambda m, n: 0,
-    )
-    monkeypatch.setattr(cq_idx, "sparse_indexer", fake_si)
+
+    def _make_si(slices: int, *, with_128k: bool = True):
+        ns = SimpleNamespace(
+            dense_mqa_scores_out=lambda *a: calls.append(("scores", a[-1].shape)),
+            topk_slices=lambda m, n: slices,
+        )
+        if with_128k:
+            ns.decode_two_topk_128k_out = lambda *a: calls.append(
+                ("topk128k", a[0].shape)
+            )
+        return ns
+
+    monkeypatch.setattr(cq_idx, "sparse_indexer", _make_si(2))
     monkeypatch.setattr(cq_idx, "_direct_topk_enabled", lambda: True)
     monkeypatch.setattr(
         torch.ops.dsv41_ivcore30,
@@ -740,8 +747,9 @@ def test_page64_128k_direct_topk_dispatch_and_r4_fallback(monkeypatch):
         raising=False,
     )
 
-    def _build_128k_args(queries: int):
+    def _build_128k_args():
         rows = 48
+        queries = 6
         reqs = rows // queries
         args = make_args(rows, 131072, "cuda", queries=queries)
         args["candidate_blocks"] = None
@@ -751,26 +759,20 @@ def test_page64_128k_direct_topk_dispatch_and_r4_fallback(monkeypatch):
         )
         return args
 
-    # tokens == 2 hits the dedicated 128K two-slice selector.
-    assert cq_idx._dense_scores(**_build_128k_args(2)) is True
+    # topk_slices == 2 hits the dedicated 128K two-slice selector.
+    assert cq_idx._dense_scores(**_build_128k_args()) is True
     assert calls == [("scores", (48, 131072)), ("topk128k", (48, 131072))]
 
-    # tokens == 6 bypasses decode_two_topk_128k_out before calling dense_mqa_scores_out
-    # so tie-breaking matches the 4-slice window Top-512 path.
+    # topk_slices == 4 bypasses decode_two_topk_128k_out before calling
+    # dense_mqa_scores_out so tie-breaking matches the 4-slice window Top-512 path.
     calls.clear()
-    assert cq_idx._dense_scores(**_build_128k_args(6)) is False
+    monkeypatch.setattr(cq_idx, "sparse_indexer", _make_si(4))
+    assert cq_idx._dense_scores(**_build_128k_args()) is False
     assert calls == []
 
     # R4 fallback when sparse_indexer lacks decode_two_topk_128k_out:
-    # zero native dense_mqa_scores_out calls (old ds4.1f expects width=65536 for page=64).
+    # zero native dense_mqa_scores_out calls (old ds4.1f expects width=65536).
     calls.clear()
-    monkeypatch.setattr(
-        cq_idx,
-        "sparse_indexer",
-        SimpleNamespace(
-            dense_mqa_scores_out=lambda *a: calls.append(("scores", a[-1].shape)),
-            topk_slices=lambda m, n: 0,
-        ),
-    )
-    assert cq_idx._dense_scores(**_build_128k_args(2)) is False
+    monkeypatch.setattr(cq_idx, "sparse_indexer", _make_si(2, with_128k=False))
+    assert cq_idx._dense_scores(**_build_128k_args()) is False
     assert calls == []

@@ -695,6 +695,7 @@ def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     monkeypatch.delenv("VLLM_ILU_DSV41_STEADY_DRAFT", raising=False)
     monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_PAIR_REQS_5", set())
     monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_ROWS", set())
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_SHAPES", set())
 
     steps = 5
     rows = total_reqs * steps
@@ -729,7 +730,6 @@ def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     assert torch.equal(unpaired, out_ref)
 
 
-@pytest.mark.parametrize("total_reqs", [80, 192])
 def test_ep16_draft_vocab_legacy_fallback_no_ep8_poison(monkeypatch):
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import sharded_vocab
 
@@ -764,6 +764,7 @@ def test_ep16_draft_vocab_legacy_fallback_no_ep8_poison(monkeypatch):
     assert seen == [(160, 8080), (160, 16160)]
 
 
+@pytest.mark.parametrize("total_reqs", [80, 192])
 def test_steady_draft_c80_c192_legacy_kernel_fallback(monkeypatch, total_reqs):
     """Verify C80/C192 fall back cleanly when paired with legacy dsv41_kernels (e.g. 194e89d7)."""
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import sharded_vocab
@@ -771,6 +772,7 @@ def test_steady_draft_c80_c192_legacy_kernel_fallback(monkeypatch, total_reqs):
     monkeypatch.delenv("VLLM_ILU_DSV41_STEADY_DRAFT", raising=False)
     monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_PAIR_REQS_5", set())
     monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_ROWS", set())
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_SHAPES", set())
 
     steps = 5
     rows = total_reqs * steps

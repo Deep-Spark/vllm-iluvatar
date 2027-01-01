@@ -283,9 +283,17 @@ class _CQWorkerState:
             else:
                 from .ep_p2p import _relay_max_rows
 
-                default_relay_max = _relay_max_rows()
-                t_relay_max = int(getattr(t_ctx, "relay_max_rows", default_relay_max))
-                relay_max = int(getattr(t_ctx, "relay_max_rows", default_relay_max))
+                if hasattr(t_ctx, "relay_max_rows") and hasattr(
+                    d_ctx, "relay_max_rows"
+                ):
+                    t_relay_max = int(t_ctx.relay_max_rows)
+                    relay_max = int(d_ctx.relay_max_rows)
+                else:
+                    default_relay_max = _relay_max_rows()
+                    t_relay_max = int(
+                        getattr(t_ctx, "relay_max_rows", default_relay_max)
+                    )
+                    relay_max = int(getattr(d_ctx, "relay_max_rows", default_relay_max))
                 has_t_relay = bool(getattr(t_ctx, "relay_profile", ""))
                 target_reserve_lo = (
                     (t_relay_max if has_t_relay else 24) if t_ctx is not None else 0

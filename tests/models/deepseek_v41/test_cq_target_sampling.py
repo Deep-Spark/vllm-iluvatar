@@ -966,7 +966,7 @@ def test_target_vocab_perf_isolation_equal_and_unbalanced_dp(
     assert cq_off_tv.fused_limit == 64
 
 
-def test_target_greedy_synthetic_al_r4_guard(monkeypatch):
+def test_target_greedy_synthetic_al_r4_guard(monkeypatch, stub_dsv41_kernels_ivcore30):
     from types import SimpleNamespace
 
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import target_greedy as tg
@@ -1083,33 +1083,55 @@ def test_target_greedy_synthetic_al_r4_guard(monkeypatch):
     assert tg._dspark_supports_synthetic_al() is True
 
 
-def test_target_vocab_excludes_synthetic_al_for_isolation():
-    from vllm.v1.worker.gpu.sample.sampler import Sampler
-    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+def test_target_vocab_excludes_synthetic_al_for_isolation(
+    monkeypatch, default_vllm_config
+):
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        UnquantizedEmbeddingMethod,
+    )
 
+    from vllm_iluvatar import envs as ilu_envs
     from vllm_iluvatar.models.deepseek_v41 import target_vocab
 
-    rs = RejectionSampler.__new__(RejectionSampler)
-    rs.use_block_verification = False
-    rs.synthetic_conditional_rates = torch.zeros((5,), dtype=torch.float32)
-    runner = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                data_parallel_size=8,
-                pipeline_parallel_size=1,
-                tensor_parallel_size=1,
-                decode_context_parallel_size=1,
-                prefill_context_parallel_size=1,
-            ),
-            lora_config=None,
-        ),
-        model=SimpleNamespace(lm_head=object(), logits_processor=object()),
-        rejection_sampler=rs,
-        sampler=Sampler.__new__(Sampler),
-        speculator=SimpleNamespace(),
-        batch_sharder=None,
-        adaptive_verification=None,
-    )
-    orig_sample = runner.sample = object()
-    target_vocab.install_target_vocab(runner)
-    assert runner.sample is orig_sample
+    monkeypatch.setattr(ilu_envs, "VLLM_ILU_MERGE_DP_SYNC", True)
+    group = Mock(world_size=8, rank_in_group=0)
+    group.device_communicator.all_gather_into_tensor = Mock()
+    monkeypatch.setattr(target_vocab, "get_dp_group", lambda: group)
+
+    head = ParallelLMHead.__new__(ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.quant_method = UnquantizedEmbeddingMethod()
+    head.weight = torch.empty((128, 8), dtype=torch.bfloat16)
+
+    def _build_runner(rates):
+        r = make_runner()
+        r.vllm_config = default_vllm_config
+        r.vllm_config.parallel_config.data_parallel_size = 8
+        r.vllm_config.parallel_config.pipeline_parallel_size = 1
+        r.vllm_config.parallel_config.tensor_parallel_size = 1
+        r.vllm_config.parallel_config.decode_context_parallel_size = 1
+        r.vllm_config.parallel_config.prefill_context_parallel_size = 1
+        r.vllm_config.scheduler_config.max_num_seqs = 8
+        r.vllm_config.lora_config = None
+        r.speculator = None
+        r.rejection_sampler.num_speculative_steps = 5
+        r.rejection_sampler.synthetic_conditional_rates = rates
+        r.model.lm_head = head
+        r.model.logits_processor = LogitsProcessor(128)
+        r.gather_batch_req_state = lambda scheduler_output, dummy_run: (None, 4)
+        r.execute_model = lambda: None
+        return r
+
+    # Control: rates=None installs the wrapper.
+    ctrl = _build_runner(None)
+    ctrl_orig = ctrl.sample
+    target_vocab.install_target_vocab(ctrl)
+    assert ctrl.sample is not ctrl_orig
+
+    # Changing only synthetic_conditional_rates must keep the original sampler.
+    guarded = _build_runner(torch.zeros((5,), dtype=torch.float32))
+    guarded_orig = guarded.sample
+    target_vocab.install_target_vocab(guarded)
+    assert guarded.sample is guarded_orig

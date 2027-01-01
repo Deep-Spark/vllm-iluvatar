@@ -99,10 +99,12 @@
   关闭后仍会进入当前 W4A8 新 dense/grouped API。SwiGLU-OAI 的 packed/grouped
   路径需要 ixformer 提供带 `uninterleave/alpha/beta/limit/output_format` 参数的
   `moe_group_gemv_swigluoai_quant` 与带 `uninterleave/alpha/beta/limit` 的
-  `activation_swigluoai_dynamic_scaled_int8`，并注册
-  `moe_group_gemv_swigluoai_quant` 的 `torch.ops._ixformer_C` schema/Meta 实现；
-  旧版 ixformer 缺少这些算子、参数或 Torch 注册时会在首次调用（含
-  `IXFORMER_USE_TORCH_OPS=1`）报 `AttributeError`/`TypeError`，当前不保留
+  `activation_swigluoai_dynamic_scaled_int8`。依赖按入口区分：默认普通张量调用
+  走 pybind，需要导出对应算子及参数；开启 `IXFORMER_USE_TORCH_OPS=1` 后走
+  `torch.ops._ixformer_C`，除 schema 外还要求对应设备实现；Meta 推演还需要
+  Meta 实现（配套入口对 Meta 输入即使未开启该变量也走 Torch 分发）。
+  `moe_group_gemv_swigluoai_quant` 的 Torch schema/Meta 注册需随配套版本提供；
+  缺少上述依赖时会在查找或分发阶段失败，具体异常随入口和缺失项不同，当前不保留
   Python 侧 legacy fallback，恢复旧算子兼容需同时回退 ixformer 与
   vllm-iluvatar 到配套旧版本。
 - DeepSeek V4.1 在 TG300 上支持异步 PP 打包传输，默认关闭。使用 V2

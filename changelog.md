@@ -99,10 +99,12 @@
   关闭后仍会进入当前 W4A8 新 dense/grouped API。SwiGLU-OAI 的 packed/grouped
   路径需要 ixformer 提供带 `uninterleave/alpha/beta/limit/output_format` 参数的
   `moe_group_gemv_swigluoai_quant` 与带 `uninterleave/alpha/beta/limit` 的
-  `activation_swigluoai_dynamic_scaled_int8`（本仓库 `Dockerfile` 当前
-  `IXFORMER_COMMIT` pin 已包含）；旧版 ixformer 缺少这些算子或参数时会在首次
-  调用报 `AttributeError`/`TypeError`，当前不保留 Python 侧 legacy fallback，
-  恢复旧算子兼容需同时回退 ixformer 与 vllm-iluvatar 到配套旧版本。
+  `activation_swigluoai_dynamic_scaled_int8`，并注册
+  `moe_group_gemv_swigluoai_quant` 的 `torch.ops._ixformer_C` schema/Meta 实现；
+  旧版 ixformer 缺少这些算子、参数或 Torch 注册时会在首次调用（含
+  `IXFORMER_USE_TORCH_OPS=1`）报 `AttributeError`/`TypeError`，当前不保留
+  Python 侧 legacy fallback，恢复旧算子兼容需同时回退 ixformer 与
+  vllm-iluvatar 到配套旧版本。
 - DeepSeek V4.1 在 TG300 上支持异步 PP 打包传输，默认关闭。使用 V2
   eager、TP1、DP1、PP 大于 1 且关闭投机时，设置
   `VLLM_ILU_PP_SYNC_SENDRECV=0` 和 `VLLM_ILU_PP_PACKED_EXCHANGE=1`。

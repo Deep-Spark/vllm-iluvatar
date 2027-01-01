@@ -354,11 +354,12 @@ A/B 定位。
   到配套旧版本，才恢复旧算子兼容；仅关闭该开关或 M3 路径不能恢复旧算子兼容。
 - packed/grouped SwiGLU-OAI 路径要求 ixformer 提供带
   `uninterleave/alpha/beta/limit/output_format` 的
-  `moe_group_gemv_swigluoai_quant` 及带 `uninterleave/alpha/beta/limit` 的
-  `activation_swigluoai_dynamic_scaled_int8`（当前 `Dockerfile` 的
-  `IXFORMER_COMMIT` pin 已满足）；旧版 ixformer 缺少这些算子或参数时首次调用
-  会报 `AttributeError`/`TypeError`，当前无 Python 侧 legacy fallback，回退需
-  同时回退到配套的旧版 ixformer 与 vllm-iluvatar。
+  `moe_group_gemv_swigluoai_quant`、带 `uninterleave/alpha/beta/limit` 的
+  `activation_swigluoai_dynamic_scaled_int8`，以及
+  `moe_group_gemv_swigluoai_quant` 的 `torch.ops._ixformer_C` schema/Meta 注册；
+  旧版 ixformer 缺少这些算子、参数或 Torch 注册时，首次调用（含
+  `IXFORMER_USE_TORCH_OPS=1`）会报 `AttributeError`/`TypeError`，当前无 Python
+  侧 legacy fallback，回退需同时回退到配套的旧版 ixformer 与 vllm-iluvatar。
 
 #### `VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP`
 

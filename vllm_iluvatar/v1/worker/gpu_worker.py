@@ -413,29 +413,25 @@ class IluWorker(Worker):
                 install_prompt_score_update(self.model_runner)
                 install_draft_kv_hooks(self.model_runner)
         parallel = self.vllm_config.parallel_config
-        _hf_cfg = getattr(self.vllm_config.model_config, "hf_config", None)
-        _is_glm_loop = getattr(_hf_cfg, "model_type", None) in (
-            "glm_loop",
-            "glm_moe_dsa_loop",
-        ) or any(
-            a in ("GlmLoopForConditionalGeneration", "GlmLoopForCausalLM")
-            for a in (getattr(_hf_cfg, "architectures", None) or ())
-        )
-        if parallel.enable_expert_parallel and parallel.data_parallel_size > 1:
-            model = self.model_runner.get_model()
-            use_ll_decode = getattr(type(model), "use_ixmm_ll_decode", None)
-            if (
-                is_ilu_dsv41_model_config(self.vllm_config.model_config)
-                or _is_glm_loop
-                or (use_ll_decode is not None and use_ll_decode())
-            ):
-                from vllm.distributed import get_ep_group, get_tp_group
+        if (
+            parallel.enable_expert_parallel
+            and parallel.data_parallel_size > 1
+            and not joining
+        ):
+            from vllm.distributed import get_ep_group, get_tp_group
 
-                from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (  # noqa: E501
-                    prepare_model_decode,
-                )
+            from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+                prepare_model_decode,
+            )
 
-                prepare_model_decode(model, get_ep_group(), get_tp_group())
+            # Every EP rank enters the collective vote on normal loads
+            # (including ranks whose local layer manifest is empty) so
+            # prepare_model_decode can decide group-wide whether to bind layers
+            # or fall back to NVSM. Joining workers have no matching DP
+            # collective and must not rebind the IXMM runtime.
+            prepare_model_decode(
+                self.model_runner.get_model(), get_ep_group(), get_tp_group()
+            )
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner

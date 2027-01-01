@@ -386,6 +386,9 @@ def _v41_ixmm_ll_decode_default() -> str:
 _v41_ixmm_ll_decode_enabled = _bool_reader(
     "VLLM_ILU_V41_IXMM_LL_DECODE", _v41_ixmm_ll_decode_default
 )
+_minimax_m3_ixmm_ll_decode_enabled = _bool_reader(
+    "VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0"
+)
 
 
 def _cq_dsv41_default() -> str:
@@ -395,7 +398,12 @@ def _cq_dsv41_default() -> str:
 
 
 def _malloc_tail_pad_default() -> str:
-    """Auto-on only when IXMM LL decode is on and arch is ivcore11."""
+    """Auto-on only for DSV4.1 V41 IXMM LL decode on ivcore11.
+
+    Model-specific switches such as ``VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE`` do
+    not change this process-wide default; MiniMax-M3 launches that need the
+    workaround must set ``VLLM_ILU_MALLOC_TAIL_PAD=1`` explicitly.
+    """
     if not _v41_ixmm_ll_decode_enabled():
         return "0"
     from vllm_iluvatar.ilu_util.arch import is_ivcore11
@@ -555,6 +563,7 @@ if TYPE_CHECKING:
     VLLM_ILU_MOE_AG_SHARED_OVERLAP: bool = False
     VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP: bool = False
     VLLM_ILU_V41_IXMM_LL_DECODE: bool = False
+    VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE: bool = False
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
     VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS: bool = False
@@ -1305,6 +1314,10 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # Launches using only CLI --all2all-backend deepep_low_latency must set this
     # explicitly because env defaults are resolved before CLI config parsing.
     "VLLM_ILU_V41_IXMM_LL_DECODE": _v41_ixmm_ll_decode_enabled,
+    # MiniMax-M3.1 W4A8/MXFP8 decode IXMM LL path; independent from the DSV4.1
+    # switch so layer discovery stays per-model. Requires ivcore11, NN weights,
+    # shared experts and a decode-only CUDA graph.
+    "VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE": _minimax_m3_ixmm_ll_decode_enabled,
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),
@@ -1448,7 +1461,8 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # (0, 1]; unset/blank -> None. 0 is rejected (baseline exclusive lower bound).
     "VLLM_ILU_CUDA_MEM_FRACTION": _cuda_mem_fraction_reader(),
     # Temporary UMD guard-page workaround: disabled by default and auto-enabled
-    # on ivcore11 (MR) only when VLLM_ILU_V41_IXMM_LL_DECODE=1.
+    # on ivcore11 (MR) only when VLLM_ILU_V41_IXMM_LL_DECODE=1. Model-specific
+    # switches (e.g. MiniMax-M3) do not alter this default.
     "VLLM_ILU_MALLOC_TAIL_PAD": _malloc_tail_pad_enabled,
     # Appended vs 1d9238b9 (refactor / not in that tree order).
     "VLLM_ILU_BACKEND_IMPORT_GUARD": _bool_reader("VLLM_ILU_BACKEND_IMPORT_GUARD", "1"),

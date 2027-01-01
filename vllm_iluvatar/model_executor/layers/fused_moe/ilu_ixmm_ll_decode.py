@@ -40,10 +40,15 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+V41_IXMM_LL_DECODE_ENV = "VLLM_ILU_V41_IXMM_LL_DECODE"
+MINIMAX_M3_IXMM_LL_DECODE_ENV = "VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE"
+
 _SUPPORTED_EP_SIZES = (2, 4, 8, 16)
 _SUPPORTED_TP_JOIN_SIZES = (2, 4, 8)
 # Intersect grouped swiglu_quant widths with Combine V1's K >= 256 rule.
 _SUPPORTED_SWIGLU_INTERMEDIATE_SIZES = (256, 288, 512, 576, 1024, 1152, 2048, 2304)
+_OAI_ACTIVATION = "swigluoai_uninterleave"
 _SUPPORTED_ROUTER_SCORING_FUNCS = ("sqrtsoftplus", "sigmoid", "softmax")
 _MAX_COMBINE_V1_TOKENS_PER_RANK = 128
 _MAX_COMBINE_V1_BLOCKS = 1024
@@ -55,6 +60,7 @@ _WORLD_PAIRS_ENV = "IXMM_FUSED_ROUTE_AG_SHARED_AR_WORLD_PAIRS"
 _BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
 _CAPACITIES_ATTR = "_ilu_ixmm_ll_capacities"
+_SWITCH_ENV_ATTR = "_ilu_ixmm_ll_switch_env"
 _LAYER_STATE_ATTR = "_ilu_ixmm_ll_state"
 _GROUP_CACHE_ATTR = "_ilu_ixmm_ll_group_cache"
 _DESTROY_HOOKED_ATTR = "_ilu_ixmm_ll_destroy_hooked"
@@ -82,6 +88,7 @@ class IxmmLLShapeSpec:
     hidden_size: int
     intermediate_size: int
     top_k: int
+    activation: str = "swiglu"
 
     def validate(self) -> None:
         if self.ep_size not in _SUPPORTED_EP_SIZES:
@@ -111,7 +118,13 @@ class IxmmLLShapeSpec:
                 "IXMM LL decode requires hidden_size >= 256 and hidden_size % 256 == 0, "
                 f"got {self.hidden_size}"
             )
-        if self.intermediate_size not in _SUPPORTED_SWIGLU_INTERMEDIATE_SIZES:
+        if self.activation == _OAI_ACTIVATION:
+            from .experts.ilu_ixmm_w4a8 import oai_intermediate_width_error
+
+            width_error = oai_intermediate_width_error(self.intermediate_size)
+            if width_error is not None:
+                raise ValueError(f"IXMM LL decode {width_error}")
+        elif self.intermediate_size not in _SUPPORTED_SWIGLU_INTERMEDIATE_SIZES:
             raise ValueError(
                 "IXMM LL decode requires intermediate_size in "
                 f"{_SUPPORTED_SWIGLU_INTERMEDIATE_SIZES}, got {self.intermediate_size}"
@@ -1218,13 +1231,15 @@ def prepare_runtime(
     *,
     layer_error: str | None = None,
     sample_w2: SampleW2Arg = None,
+    enabled: bool | None = None,
 ) -> IxmmLLRuntime | None:
     """Collectively validate and initialize an ``IxmmLLRuntime`` on ``group``."""
     cache = _group_cache(group)
     if cache.group_enabled is False:
         return None
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    if enabled is None:
+        enabled = _ixmm_ll_decode_enabled()
     if not enabled and (group.cpu_group is None or not dist.is_initialized()):
         return None
 
@@ -1359,9 +1374,26 @@ def is_target_backbone_moe_layer(prefix: str, hf_config: Any) -> bool:
         return True
 
 
-def enable_ixmm_ll_decode(layer: Any, token_capacities: Sequence[int]) -> None:
+def _ixmm_ll_decode_switch(layer: Any) -> str:
+    return str(getattr(layer, _SWITCH_ENV_ATTR, V41_IXMM_LL_DECODE_ENV))
+
+
+def _ixmm_ll_decode_enabled(layer: Any | None = None) -> bool:
+    """Return the model-specific IXMM LL decode switch state for a layer."""
+    if layer is None:
+        return bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    return bool(getattr(envs, _ixmm_ll_decode_switch(layer)))
+
+
+def enable_ixmm_ll_decode(
+    layer: Any,
+    token_capacities: Sequence[int],
+    *,
+    switch_env: str = V41_IXMM_LL_DECODE_ENV,
+) -> None:
     """Mark a routed-experts layer eligible for graph-scoped IXMM LL decode."""
     setattr(layer, _CAPACITIES_ATTR, tuple(int(c) for c in token_capacities))
+    setattr(layer, _SWITCH_ENV_ATTR, switch_env)
 
 
 def get_layer_state(layer: Any) -> IxmmLLLayerState | None:
@@ -1426,6 +1458,9 @@ def _layer_compatibility_error(
         or getattr(layer, "w2_bias", None) is not None
     ):
         return "expert biases are not supported"
+    for name in ("w13_input_scale", "w2_input_scale"):
+        if getattr(layer, name, None) is not None:
+            return f"static {name} smooth scales are not supported"
     return compute.ixmm_nn_support_error(weights)
 
 
@@ -1446,7 +1481,7 @@ def maybe_prepare_layer(
     if cache.group_enabled is False:
         return None
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    enabled = _ixmm_ll_decode_enabled(layer)
     if not enabled and (active_ep.cpu_group is None or not dist.is_initialized()):
         return None
 
@@ -1458,6 +1493,7 @@ def maybe_prepare_layer(
         hidden_size=int(cfg.hidden),
         intermediate_size=int(cfg.intermediate),
         top_k=int(layer.moe_config.experts_per_token),
+        activation=str(getattr(cfg, "activation", "swiglu")),
     )
     error = (
         _layer_compatibility_error(layer, compute, weights, spec) if enabled else None
@@ -1478,6 +1514,7 @@ def maybe_prepare_layer(
         active_tp,
         layer_error=error,
         sample_w2=_sample_w2 if enabled and error is None else None,
+        enabled=enabled,
     )
     if runtime is None or ixmm_weights is None:
         return None
@@ -2060,8 +2097,15 @@ def select_ixmm_ll_decode(owner, hidden, local_tokens):
     return state, capacity
 
 
-def prepare_model_decode(model, ep_group, tp_group):
-    """Agree the target layer list before any rank enters per-layer collectives."""
+def _missing_decode_bindings(method) -> tuple[str, ...]:
+    return tuple(
+        attr
+        for attr in ("_compute", "_runtime_weights")
+        if getattr(method, attr, None) is None
+    )
+
+
+def _collect_model_decode_layers(model, *, skipped=None):
     from .ilu_fused_moe_ep import IluFusedMoEEP
 
     layers = {}
@@ -2081,20 +2125,81 @@ def prepare_model_decode(model, ep_group, tp_group):
         weights = getattr(method, "_runtime_weights", None)
         if compute is not None and weights is not None:
             layers[name] = (routed, compute, weights)
+        elif skipped is not None:
+            skipped.append(
+                (
+                    name,
+                    routed,
+                    type(method).__name__,
+                    _missing_decode_bindings(method),
+                )
+            )
+    return layers
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+
+def model_has_ixmm_ll_decode_layers(model) -> bool:
+    """Return True when the model side opted layers into IXMM LL decode."""
+    return bool(_collect_model_decode_layers(model))
+
+
+def prepare_model_decode(
+    model,
+    ep_group,
+    tp_group,
+    *,
+    switch_env: str | None = None,
+):
+    """Agree the target layer list before any rank enters per-layer collectives.
+
+    The model side calls ``enable_ixmm_ll_decode(..., switch_env=...)`` for each
+    opted-in layer; each layer carries its own switch env.  ``switch_env`` is an
+    optional explicit override for direct callers/tests.
+    """
+    skipped: list[tuple[str, object, str, tuple[str, ...]]] = []
+    layers = _collect_model_decode_layers(model, skipped=skipped)
+    layer_plan = tuple(
+        (
+            name,
+            switch_env
+            if switch_env is not None
+            else _ixmm_ll_decode_switch(layers[name][0]),
+        )
+        for name in sorted(layers)
+    )
+    if layer_plan:
+        enabled = all(bool(getattr(envs, layer_switch)) for _, layer_switch in layer_plan)
+    else:
+        fallback_switch = switch_env or V41_IXMM_LL_DECODE_ENV
+        enabled = bool(getattr(envs, fallback_switch))
+        diagnostics = []
+        for name, routed, method_name, missing in skipped:
+            layer_switch = (
+                switch_env
+                if switch_env is not None
+                else _ixmm_ll_decode_switch(routed)
+            )
+            if bool(getattr(envs, layer_switch)):
+                diagnostics.append(
+                    f"{name}: quant method {method_name} missing {', '.join(missing)}"
+                )
+        if diagnostics and int(getattr(ep_group, "rank_in_group", 0)) == 0:
+            logger.warning(
+                "IXMM LL decode switch is enabled but the layer plan is empty; "
+                "skipped layers: %s",
+                "; ".join(diagnostics),
+            )
     extra_vote_fn = getattr(model, "_ilu_decode_prepare_vote", None)
     if callable(extra_vote_fn):
-        vote: tuple = (enabled, tuple(sorted(layers)), extra_vote_fn())
+        vote: tuple = (enabled, layer_plan, extra_vote_fn())
     else:
-        vote = (enabled, tuple(sorted(layers)))
+        vote = (enabled, layer_plan)
     votes = [None] * int(ep_group.world_size)
     dist.all_gather_object(votes, vote, group=ep_group.cpu_group)
     if callable(extra_vote_fn):
         model._ilu_decode_prepare_votes = [
             v[2] if isinstance(v, tuple) and len(v) >= 3 else None for v in votes
         ]
-    if any(v[:2] != vote[:2] for v in votes) or not enabled or not layers:
+    if any(v[:2] != vote[:2] for v in votes) or not enabled or not layer_plan:
         if any(v[0] for v in votes) and int(ep_group.rank_in_group) == 0:
             logger.warning(
                 "IXMM LL decode layer plan unavailable or inconsistent; "
@@ -2102,5 +2207,5 @@ def prepare_model_decode(model, ep_group, tp_group):
                 ep_group.world_size,
             )
         return
-    for name in vote[1]:
+    for name in sorted(layers):
         maybe_prepare_layer(*layers[name], ep_group=ep_group, tp_group=tp_group)

@@ -384,6 +384,38 @@ def test_malloc_tail_pad_default_follows_arch_and_ixmm_ll(
 
 
 @pytest.mark.parametrize(
+    "is_ivcore11,explicit,expected",
+    [
+        (True, None, False),
+        (False, None, False),
+        (True, "1", True),
+    ],
+)
+def test_malloc_tail_pad_default_ignores_minimax_m3_switch(
+    monkeypatch, is_ivcore11, explicit, expected
+):
+    envs = importlib.import_module("vllm_iluvatar.envs")
+    arch = importlib.import_module("vllm_iluvatar.ilu_util.arch")
+    monkeypatch.setattr(
+        vllm_envs,
+        "environment_variables",
+        dict(vllm_envs.environment_variables),
+    )
+    monkeypatch.delenv("VLLM_ILU_V41_IXMM_LL_DECODE", raising=False)
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "1")
+    if explicit is None:
+        monkeypatch.delenv("VLLM_ILU_MALLOC_TAIL_PAD", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ILU_MALLOC_TAIL_PAD", explicit)
+    monkeypatch.setattr(arch, "is_ivcore11", lambda: is_ivcore11)
+
+    envs.apply()
+
+    reader = vllm_envs.environment_variables["VLLM_ILU_MALLOC_TAIL_PAD"]
+    assert reader() is expected
+
+
+@pytest.mark.parametrize(
     "perf,disable_deepep,decode_ep,explicit_ixmm,is_ivcore11,expected",
     [
         ("1", "1", "deepep_low_latency", None, True, True),

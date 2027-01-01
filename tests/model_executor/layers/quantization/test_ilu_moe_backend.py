@@ -105,29 +105,20 @@ def test_ixmm_w4a8_applies_per_projection_alignment():
 
 @pytest.mark.parametrize("activation", ["swigluoai", "swigluoai_uninterleave"])
 @pytest.mark.parametrize(
-    "overrides,rejected_for",
+    "overrides",
     [
-        ({"alpha": 1.702, "beta": 1.0}, None),
-        # Unset means the layer kept the activation's own default, which is
-        # what the op has compiled in.
-        ({}, None),
-        ({"alpha": 1.0}, "alpha"),
-        ({"beta": 0.0}, "beta"),
-        ({"limit": 8.0}, "limit"),
+        {"alpha": 1.702, "beta": 1.0},
+        {},
+        {"alpha": 1.0},
+        {"beta": 0.0},
+        {"limit": 8.0},
     ],
 )
-def test_swigluoai_is_admitted_only_with_the_baked_coefficients(
-    activation, overrides, rejected_for
-):
-    # ``activation_swigluoai_dynamic_scaled_int8`` exposes no coefficients, so
-    # a checkpoint wanting different ones must be refused, not reinterpreted.
+def test_swigluoai_is_admitted_with_checkpoint_coefficients(activation, overrides):
     error = _support_error(
         "ivcore11", "ixinfer_w4a8", "NN", activation=activation, **overrides
     )
-    if rejected_for is None:
-        assert error is None, error
-    else:
-        assert error is not None and rejected_for in error
+    assert error is None, error
 
 
 def test_ixmm_takes_swigluoai_only_in_the_packed_form_and_only_clamped():
@@ -180,6 +171,57 @@ def _ixinfer_backend(activation, rows=32, intermediate=384, *, w2_k_padded=None)
     )
 
 
+def test_ixinfer_batched_interleaved_swigluoai_uses_uninterleave_false(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixinfer_w4a8 as mod,
+    )
+
+    backend = _ixinfer_backend("swigluoai")
+    captured = []
+    dense = torch.zeros(5, dtype=torch.uint32)
+
+    monkeypatch.setattr(
+        mod.ops,
+        "moe_group_gemv_reformat_input_fused_dense",
+        lambda **kw: (kw["input"], kw["input_scales"], dense),
+    )
+
+    def fake_grouped_oai(**kw):
+        captured.append(kw)
+        rows = kw["input"].shape[0]
+        return (
+            torch.zeros((rows, backend.intermediate), dtype=torch.int8),
+            torch.ones(rows, dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(mod.ops, "moe_group_gemv_swigluoai_quant", fake_grouped_oai)
+
+    def fake_gemm(weights, x, scale, prefix, counts, dtype, **kwargs):
+        if prefix == "w13":
+            return torch.zeros(
+                (x.shape[0], 2 * backend.intermediate), dtype=dtype
+            )
+        return kwargs["output"]
+
+    backend.gemm = fake_gemm
+    x = torch.zeros((4, backend.hidden), dtype=torch.int8)
+    scale = torch.ones(4, dtype=torch.float32)
+    counts = torch.zeros(backend.local_num_experts, dtype=torch.int32)
+    output = torch.zeros((4, backend.hidden), dtype=torch.bfloat16)
+    workspace = SimpleNamespace(release=lambda *args: None)
+    weights = SimpleNamespace(w13_weight=torch.zeros(1, dtype=torch.int8))
+    backend.run_batched(
+        x, weights, scale, counts, output=output, workspace=workspace
+    )
+    assert len(captured) == 1
+    assert captured[0]["uninterleave"] is False
+    assert captured[0]["alpha"] == 1.702
+    assert captured[0]["beta"] == 1.0
+    assert captured[0]["limit"] == 7.0
+
+
 @requires_cuda
 def test_swigluoai_activation_matches_the_oai_formula():
     import torch
@@ -192,8 +234,7 @@ def test_swigluoai_activation_matches_the_oai_formula():
 
     codes, scales = backend._activation_quant(gemm1, order, False, workspace)
 
-    # The op reads interleaved gate/up pairs; getting the halves-to-interleaved
-    # conversion wrong would mix the two branches and still look plausible.
+    # Packed [gates; ups] must keep the two branches separate.
     gate = gemm1[:, :intermediate].float().clamp(max=7.0)
     up = gemm1[:, intermediate:].float().clamp(-7.0, 7.0)
     expected = gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
@@ -256,17 +297,14 @@ def test_ixinfer_swiglustep_uses_step_activation(
     }
 
 
-def test_only_swigluoai_pays_for_the_interleave_buffer():
+def test_swigluoai_does_not_allocate_an_interleave_buffer():
     import torch
 
-    assert (
-        "gemm1_interleaved"
-        in _ixinfer_backend("swigluoai").workspace_spec(8, torch.bfloat16).buffers
-    )
-    assert (
-        "gemm1_interleaved"
-        not in _ixinfer_backend("silu").workspace_spec(8, torch.bfloat16).buffers
-    )
+    for activation in ("swigluoai", "swigluoai_uninterleave", "silu"):
+        assert (
+            "gemm1_interleaved"
+            not in _ixinfer_backend(activation).workspace_spec(8, torch.bfloat16).buffers
+        )
 
 
 def test_registration_and_explicit_priority(monkeypatch):

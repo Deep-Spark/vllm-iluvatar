@@ -265,6 +265,89 @@ def test_dp_agreement_during_elastic_join(
     assert events == [("load", dummy)] + ["check"] * expected_checks
 
 
+def _run_ep_load_model(_stub_gpu_worker, monkeypatch, *, joining, dummy, model):
+    worker = _make_worker(SimpleNamespace())
+    worker.model_runner.get_model = lambda: model
+    worker.vllm_config = SimpleNamespace(
+        use_v2_model_runner=False,
+        model_config=None,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+        ),
+    )
+    events = []
+    envs = ModuleType("vllm.envs")
+    envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH = joining
+    envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE = 0
+    monkeypatch.setitem(sys.modules, envs.__name__, envs)
+    monkeypatch.setattr(sys.modules["vllm"], "envs", envs, raising=False)
+
+    ep_group, tp_group = object(), object()
+    distributed = ModuleType("vllm.distributed")
+    distributed.get_ep_group = lambda: ep_group
+    distributed.get_tp_group = lambda: tp_group
+    monkeypatch.setitem(sys.modules, distributed.__name__, distributed)
+
+    decode_mod = ModuleType(
+        "vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode"
+    )
+    decode_mod.prepare_model_decode = lambda m, ep, tp: events.append(
+        ("prepare", m, ep, tp)
+    )
+    monkeypatch.setitem(sys.modules, decode_mod.__name__, decode_mod)
+
+    sync = ModuleType("vllm_iluvatar.v1.worker.gpu.merged_dp_sync")
+    sync.validate_dp_sync_config = lambda *_: events.append("check")
+    monkeypatch.setitem(sys.modules, sync.__name__, sync)
+    mtp = ModuleType("vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache")
+    mtp.uses_glm_mtp = lambda _: False
+    monkeypatch.setitem(sys.modules, mtp.__name__, mtp)
+    monkeypatch.setattr(
+        _stub_gpu_worker.Worker,
+        "load_model",
+        lambda self, *, load_dummy_weights: events.append(
+            ("load", load_dummy_weights)
+        ),
+        raising=False,
+    )
+
+    worker._load_model_with_ilu_config(load_dummy_weights=dummy)
+    return events, model, ep_group, tp_group
+
+
+@pytest.mark.parametrize(
+    "joining, dummy, expects_prepare",
+    [
+        (False, False, True),
+        (False, True, True),
+        (True, True, False),
+        (True, False, True),
+    ],
+)
+def test_expert_parallel_load_prepares_decode_except_elastic_join(
+    _stub_gpu_worker, monkeypatch, joining, dummy, expects_prepare
+):
+    model = SimpleNamespace(named_modules=lambda: [])
+    events, model, ep_group, tp_group = _run_ep_load_model(
+        _stub_gpu_worker, monkeypatch, joining=joining, dummy=dummy, model=model
+    )
+    expected = [("load", dummy)]
+    if not (joining and dummy):
+        expected.append("check")
+    if expects_prepare:
+        expected.append(("prepare", model, ep_group, tp_group))
+    assert events == expected
+
+
+def test_elastic_join_does_not_rebind_ixmm_runtime(_stub_gpu_worker, monkeypatch):
+    model = SimpleNamespace(named_modules=lambda: [])
+    events, *_ = _run_ep_load_model(
+        _stub_gpu_worker, monkeypatch, joining=True, dummy=True, model=model
+    )
+    assert events == [("load", True)]
+
+
 @pytest.mark.parametrize("is_draft", [False, True])
 def test_finish_weight_update_refreshes_only_draft_after_finalize(
     _stub_gpu_worker, monkeypatch, is_draft

@@ -26,6 +26,11 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compres
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_w4a8_gemv import (
     w4a8_group_gemv,
 )
+from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
+    hidden_padding,
+)
+
+_SWIGLUOAI_ACTIVATIONS = ("swigluoai", "swigluoai_uninterleave")
 
 
 class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
@@ -35,6 +40,104 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             raise ValueError(
                 f"IluMoEBatchedExpertsW4A8 requires quant_mode='w4a8', got {self.quant_mode!r}"
             )
+
+    def _batched_oai_params(
+        self, act_value: str
+    ) -> tuple[bool, float, float, float]:
+        swiglu_limit = getattr(self, "swiglu_limit", None)
+        limit = 7.0 if swiglu_limit is None else float(swiglu_limit)
+        alpha = getattr(self, "swiglu_alpha", None)
+        beta = getattr(self, "swiglu_beta", None)
+        alpha = 1.702 if alpha is None else float(alpha)
+        beta = 1.0 if beta is None else float(beta)
+        return act_value == "swigluoai_uninterleave", alpha, beta, limit
+
+    def _batched_oai_activation_quant(
+        self,
+        intermediate: torch.Tensor,
+        act_value: str,
+        expert_num_tokens: torch.Tensor,
+        max_num_tokens_per_expert: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """GEMM1 output -> INT8 for W2 (SwiGLU-OAI batched GEMV)."""
+        if getattr(self, "w2_input_scale", None) is not None:
+            raise NotImplementedError(
+                "IluMoEBatchedExpertsW4A8: SwiGLU-OAI grouped GEMV does not "
+                "support static w2_input_scale smooth scales"
+            )
+        uninterleave, alpha, beta, limit = self._batched_oai_params(act_value)
+        gemm1 = intermediate
+        gemm2_info = getattr(self, "gemm2_info", None)
+        if gemm2_info is not None:
+            logical = gemm1.shape[-1] // 2
+            pad = hidden_padding(logical, gemm2_info.get_pad_k())
+            if pad:
+                if uninterleave:
+                    gemm1 = torch.nn.functional.pad(
+                        gemm1.view(-1, 2, logical), (0, pad)
+                    ).flatten(1)
+                else:
+                    gemm1 = torch.nn.functional.pad(gemm1, (0, 2 * pad))
+        return ixff.moe_group_gemv_swigluoai_quant(
+            input=gemm1,
+            expert_num_tokens=expert_num_tokens,
+            max_num_tokens_per_expert=max_num_tokens_per_expert,
+            uninterleave=uninterleave,
+            alpha=alpha,
+            beta=beta,
+            limit=limit,
+        )
+
+    def _batched_oai_activation_quant_gemm(
+        self,
+        intermediate: torch.Tensor,
+        act_value: str,
+        num_tokens_per_expert,
+        max_num_tokens_per_expert: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """GEMM1 output -> INT8 for W2 (SwiGLU-OAI grouped GEMM format-0)."""
+        if getattr(self, "w2_input_scale", None) is not None:
+            raise NotImplementedError(
+                "IluMoEBatchedExpertsW4A8: grouped GEMM SwiGLU-OAI does not "
+                "support static w2_input_scale smooth scales"
+            )
+        logical = intermediate.shape[-1] // 2
+        gemm2_info = getattr(self, "gemm2_info", None)
+        pad = (
+            hidden_padding(logical, gemm2_info.get_pad_k())
+            if gemm2_info is not None
+            else 0
+        )
+        if pad != 0:
+            raise NotImplementedError(
+                "IluMoEBatchedExpertsW4A8: grouped GEMM SwiGLU-OAI requires "
+                f"non-padded W2 input (logical={logical}, pad={pad}); the "
+                "expert token offset table assumes inter_size // 2 channels"
+            )
+        uninterleave, alpha, beta, limit = self._batched_oai_params(act_value)
+
+        if isinstance(num_tokens_per_expert, torch.Tensor):
+            expert_num_tokens = num_tokens_per_expert.to(
+                device=intermediate.device, dtype=torch.int32
+            ).contiguous()
+        else:
+            expert_num_tokens = torch.tensor(
+                num_tokens_per_expert,
+                dtype=torch.int32,
+                device=intermediate.device,
+            )
+        # Counts above capacity are clamped by the grouped kernel; keeping this
+        # check on device avoids a host sync that would negate the single-launch path.
+        return ixff.moe_group_gemv_swigluoai_quant(
+            input=intermediate,
+            expert_num_tokens=expert_num_tokens,
+            max_num_tokens_per_expert=max_num_tokens_per_expert,
+            uninterleave=uninterleave,
+            alpha=alpha,
+            beta=beta,
+            limit=limit,
+            output_format=0,
+        )
 
     def moe_problem_size(self, a1, w1, w2, topk_ids):
         # BaseBatchExperts reads N from w1.shape[1], which is K for packed NN.
@@ -257,12 +360,21 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             dense_tokens_per_experts=dense_tokens_per_experts,
         )
 
-        output_2, a2_scale = ixff.moe_group_gemv_swiglu_quant(
-            input=output_1,
-            expert_num_tokens=expert_num_tokens_gpu,
-            max_num_tokens_per_expert=max_num_tokens_per_expert,
-            limit=self.swiglu_limit,
-        )
+        act_value = getattr(activation, "value", activation)
+        if act_value in _SWIGLUOAI_ACTIVATIONS:
+            output_2, a2_scale = self._batched_oai_activation_quant(
+                output_1,
+                act_value,
+                expert_num_tokens_gpu,
+                max_num_tokens_per_expert,
+            )
+        else:
+            output_2, a2_scale = ixff.moe_group_gemv_swiglu_quant(
+                input=output_1,
+                expert_num_tokens=expert_num_tokens_gpu,
+                max_num_tokens_per_expert=max_num_tokens_per_expert,
+                limit=self.swiglu_limit,
+            )
 
         w4a8_group_gemv(
             input=output_2,
@@ -321,6 +433,9 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
         num_experts, N, _ = w1.size()
 
         max_num_tokens_per_expert = hidden_states.shape[0] // num_experts
+        # Non-graph moe_w4a8_group_gemm requires CPU counts and sums them on the
+        # host; the device-count path is graph-only and does not accept the
+        # offsets / w_i8scales used here, so this D2H sync must stay.
         num_tokens_per_local_experts = expert_tokens_meta.expert_num_tokens.cpu()
 
         if self.quant_mode != "w4a8":
@@ -361,13 +476,22 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             output_expert_token_offset=self.output_expert_token_offset_l1,
         )
 
-        output_2, a2_scale = grouped_act_int8(
-            input=output_1,
-            num_tokens_per_expert=num_tokens_per_local_experts,
-            max_num_tokens_per_expert=max_num_tokens_per_expert,
-            act=activation,
-            swiglu_limit=self.swiglu_limit,
-        )
+        act_value = getattr(activation, "value", activation)
+        if act_value in _SWIGLUOAI_ACTIVATIONS:
+            output_2, a2_scale = self._batched_oai_activation_quant_gemm(
+                output_1,
+                act_value,
+                expert_tokens_meta.expert_num_tokens,
+                max_num_tokens_per_expert,
+            )
+        else:
+            output_2, a2_scale = grouped_act_int8(
+                input=output_1,
+                num_tokens_per_expert=num_tokens_per_local_experts,
+                max_num_tokens_per_expert=max_num_tokens_per_expert,
+                act=activation,
+                swiglu_limit=self.swiglu_limit,
+            )
 
         output = output.reshape(-1, output.shape[-1])
         ixff.moe_w4a8_group_gemm(

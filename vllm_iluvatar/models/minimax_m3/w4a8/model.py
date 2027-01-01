@@ -67,8 +67,16 @@ from vllm.models.minimax_m3.common.vision_tower import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+    IluFusedMoEEP,
+    set_max_num_seqs_from_config,
+)
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     IluQuantConfig,
+)
+from vllm_iluvatar.models.minimax_m3.model import (
+    maybe_enable_ixmm_ll_decode,
+    wrap_offloadable_module,
 )
 from vllm_iluvatar.models.minimax_m3.w4a8.attention import (
     IluMiniMaxM3Attention,
@@ -231,9 +239,15 @@ class IluMiniMaxM3MLP(nn.Module):
         return x
 
 
-class IluMiniMaxM3MoE(nn.Module):
+class IluMiniMaxM3MoE(nn.Module, IluFusedMoEEP):
     """Sigmoid-routed MoE block with a routing-bias correction and a shared
-    expert."""
+    expert.
+
+    DP/EP execution follows MiniMax-M2: ``forward_dp_ep`` only when
+    ``_should_use_forward_dp_ep()`` is true. Configured all2all stays AG-RS;
+    decode-only steps switch to DeepEP LL only when
+    ``VLLM_ILU_DECODE_EP_BACKEND`` is set. TP8/DP1 stays on ``experts()``.
+    """
 
     def __init__(
         self,
@@ -241,6 +255,7 @@ class IluMiniMaxM3MoE(nn.Module):
         layer_id: int,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        vllm_config: VllmConfig | None = None,
     ) -> None:
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -308,6 +323,12 @@ class IluMiniMaxM3MoE(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.experts",
         )
+        # NVSM / DeepEP LL handle init is a no-op unless the decode override
+        # is configured for this DP+EP layer. The M3 IXMM LL decode path is
+        # opt-in via VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE and keeps IxInfer W4A8
+        # as the NVSM fallback (also used by DSpark).
+        self.init_ep()
+        maybe_enable_ixmm_ll_decode(self, vllm_config, prefix, config)
 
     @staticmethod
     def ebias_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
@@ -318,11 +339,14 @@ class IluMiniMaxM3MoE(nn.Module):
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        # router_logits: (num_tokens, n_experts); GateLinear casts to fp32.
-        router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=router_logits
-        )
+        if self._should_use_forward_dp_ep():
+            final_hidden_states = self.forward_dp_ep(hidden_states)
+        else:
+            # router_logits: (num_tokens, n_experts); GateLinear casts to fp32.
+            router_logits, _ = self.gate(hidden_states)
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
 
         return final_hidden_states.view(num_tokens, hidden_dim)
 
@@ -384,6 +408,7 @@ class IluMiniMaxM3DecoderLayer(nn.Module):
                 layer_id=layer_id,
                 quant_config=quant_config,
                 prefix=f"{prefix}.block_sparse_moe",
+                vllm_config=vllm_config,
             )
         else:
             self.mlp = IluMiniMaxM3MLP(
@@ -450,6 +475,9 @@ class IluMiniMaxM3Model(nn.Module, EagleModelMixin):
                 config.hidden_size,
                 quant_config=quant_config,
                 prefix=f"{prefix}.embed_tokens",
+            )
+            self.embed_tokens = wrap_offloadable_module(
+                self.embed_tokens, maybe_prefix(prefix, "embed_tokens")
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -677,6 +705,7 @@ class IluMiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        set_max_num_seqs_from_config(vllm_config)
         config = vllm_config.model_config.hf_text_config
         quant_config = vllm_config.quant_config
         self.config = config
@@ -691,6 +720,9 @@ class IluMiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
                 config.hidden_size,
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
+            )
+            self.lm_head = wrap_offloadable_module(
+                self.lm_head, maybe_prefix(prefix, "lm_head")
             )
         else:
             self.lm_head = PPMissingLayer()

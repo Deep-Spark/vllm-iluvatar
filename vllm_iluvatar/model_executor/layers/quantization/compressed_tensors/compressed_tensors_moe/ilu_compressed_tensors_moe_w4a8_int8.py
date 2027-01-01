@@ -229,10 +229,6 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
             )
         self.static_input_scales = not self.input_quant.dynamic
 
-        # Grow-only buffer for swigluoai_uninterleave (MiniMax-M3); unused by
-        # DeepSeek-V4 silu/swiglu paths.
-        self._interleave_buf: torch.Tensor | None = None
-
         # Decode kernel follows the on-disk layout by default: NN/v1 uses
         # moe_w4a8_group_gemm(enable_cuda_graph=True); TN/v2 stays on
         # moe_w4a8_group_gemv. create_weights keeps the on-disk shapes so
@@ -1944,6 +1940,8 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
             version=self.version,
             group_size=self.group_size,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
+            swiglu_alpha=getattr(layer, "swiglu_alpha", None),
+            swiglu_beta=getattr(layer, "swiglu_beta", None),
             max_num_tokens=prepare_finalize.max_num_tokens_per_rank(),
             num_dispatchers=prepare_finalize.num_dispatchers(),
         )

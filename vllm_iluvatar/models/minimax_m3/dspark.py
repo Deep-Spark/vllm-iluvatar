@@ -10,17 +10,25 @@ import functools
 import ixformer.inference.functions as ixf_ops
 import torch
 import torch.nn.functional as F
+import vllm.model_executor.models.qwen3_dflash as qwen3_dflash
+from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Attention,
     DFlashQwen3DecoderLayer,
-    DFlashQwen3ForCausalLM,
+    _add_global_draft_layer_exclusions,
+    _get_dflash_fc_input_size,
     _resolve_layer_attention,
 )
 from vllm.model_executor.models.qwen3_dspark import (
+    DSparkConfidenceHead,
+    DSparkMarkovHead,
     Qwen3DSparkForCausalLM,
     Qwen3DSparkModel,
 )
+from vllm.model_executor.models.utils import get_draft_quant_config, maybe_prefix
 
 from .mxfp8.attention import MiniMAXGemmaRMSNorm
 from .mxfp8.model import MiniMaxM3MLP
@@ -108,8 +116,72 @@ class IluMiniMaxDSparkDecoderLayer(DFlashQwen3DecoderLayer):
 class IluMiniMaxDSparkModel(Qwen3DSparkModel):
     decoder_layer_cls = IluMiniMaxDSparkDecoderLayer
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, *, vllm_config, start_layer_id=0, prefix=""):
+        # Mirrors DFlashQwen3Model and Qwen3DSparkModel construction, with
+        # embed_tokens built on meta. The checkpoint omits both vocab weights;
+        # load_dspark_model aliases the target embedding after construction.
+        torch.nn.Module.__init__(self)
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None
+        self.config = speculative_config.draft_model_config.hf_config
+        self.vocab_size = self.config.vocab_size
+        self.quant_config = get_draft_quant_config(vllm_config)
+        _add_global_draft_layer_exclusions(
+            self.quant_config,
+            start_layer_id,
+            self.config.num_hidden_layers,
+        )
+        drafter_config = getattr(self.config, "eagle_config", {})
+        drafter_config.update(getattr(self.config, "dflash_config", {}))
+        self.use_aux_hidden_state = drafter_config.get(
+            "use_aux_hidden_state",
+            getattr(self.config, "use_aux_hidden_state", True),
+        )
+        current_vllm_config = get_current_vllm_config()
+
+        with torch.device("meta"):
+            self.embed_tokens = qwen3_dflash.VocabParallelEmbedding(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
+            )
+
+        self.mask_token_id = drafter_config.get(
+            "mask_token_id", getattr(self.config, "mask_token_id", None)
+        )
+        self.mask_embedding = torch.nn.Parameter(
+            torch.zeros(
+                self.config.hidden_size,
+                dtype=vllm_config.model_config.dtype,
+            ),
+            requires_grad=False,
+        )
+        self.has_separate_mask_embedding = False
+        self.layers = torch.nn.ModuleList(
+            [
+                self.decoder_layer_cls(
+                    current_vllm_config,
+                    config=self.config,
+                    layer_idx=layer_idx,
+                    cache_config=current_vllm_config.cache_config,
+                    quant_config=self.quant_config,
+                    prefix=maybe_prefix(
+                        prefix, f"layers.{layer_idx + start_layer_id}"
+                    ),
+                )
+                for layer_idx in range(self.config.num_hidden_layers)
+            ]
+        )
+        if self.use_aux_hidden_state:
+            self.fc = ReplicatedLinear(
+                input_size=_get_dflash_fc_input_size(vllm_config),
+                output_size=self.config.hidden_size,
+                bias=False,
+                params_dtype=vllm_config.model_config.dtype,
+                quant_config=self.quant_config,
+                prefix=maybe_prefix(prefix, "fc"),
+                return_bias=False,
+            )
         self.hidden_norm = MiniMAXGemmaRMSNorm(
             self.config.hidden_size, self.config.rms_norm_eps
         )
@@ -118,6 +190,33 @@ class IluMiniMaxDSparkModel(Qwen3DSparkModel):
         )
         self._context_kv_weights = None
         self._context_kv_scales = None
+
+        config = self.config
+        draft_vocab_size = (
+            getattr(config, "draft_vocab_size", None) or config.vocab_size
+        )
+        self.markov_head = DSparkMarkovHead(
+            config.vocab_size,
+            draft_vocab_size,
+            config.markov_rank,
+            prefix=maybe_prefix(prefix, "markov_head"),
+            quant_config=self.quant_config,
+            retain_weight_for_gather=(
+                getattr(config, "dspark_draft_topk", None) is not None
+            ),
+        )
+        self.confidence_head: DSparkConfidenceHead | None = None
+        if getattr(config, "enable_confidence_head", False):
+            with_markov = getattr(config, "confidence_head_with_markov", False)
+            input_dim = config.hidden_size
+            if with_markov:
+                input_dim += config.markov_rank
+            self.confidence_head = DSparkConfidenceHead(
+                input_dim,
+                prefix=maybe_prefix(prefix, "confidence_head"),
+                bias=True,
+                with_markov=with_markov,
+            )
 
     def _build_context_kv_buffers(self, layers_attn, has_bias):
         super()._build_context_kv_buffers(layers_attn, has_bias)
@@ -246,10 +345,46 @@ class IluMiniMaxDSparkForCausalLM(Qwen3DSparkForCausalLM):
     model_cls = IluMiniMaxDSparkModel
 
     def __init__(self, *, vllm_config, prefix=""):
-        # The DFlash constructor honors model_cls; Qwen DSpark hardcodes its
-        # decoder. All DSpark sampling methods operate on the common interface.
-        DFlashQwen3ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        # Mirrors DFlashQwen3ForCausalLM with the shared lm_head built on meta.
+        # The DFlash constructor allocates the full vocab table only to discard
+        # it when load_dspark_model aliases the target head.
+        torch.nn.Module.__init__(self)
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None
+        self.draft_model_config = speculative_config.draft_model_config
+        self.config = self.draft_model_config.hf_config
+        if getattr(self.config, "draft_vocab_size", None) is None:
+            self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
+        target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
+        self.model = self.model_cls(
+            vllm_config=vllm_config,
+            prefix=maybe_prefix(prefix, "model"),
+            start_layer_id=target_layer_num,
+        )
+
+        logit_scale = getattr(self.config, "logit_scale", 1.0)
+        with torch.device("meta"):
+            self.lm_head = qwen3_dflash.ParallelLMHead(
+                self.config.draft_vocab_size,
+                self.config.hidden_size,
+                quant_config=(
+                    get_draft_quant_config(vllm_config)
+                    if getattr(self.config, "has_own_lm_head", False)
+                    else None
+                ),
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+        self.logits_processor = LogitsProcessor(
+            self.config.draft_vocab_size, scale=logit_scale
+        )
         self.target_vocab_size = vllm_config.model_config.get_vocab_size()
+        if self.config.draft_vocab_size != self.target_vocab_size:
+            self.draft_id_to_target_id = torch.nn.Parameter(
+                torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
+                requires_grad=False,
+            )
+        else:
+            self.draft_id_to_target_id = None
 
     def try_bind_target_context(self, target_model, output: torch.Tensor) -> bool:
         """Opt in only when the target can publish our projected auxiliary states.

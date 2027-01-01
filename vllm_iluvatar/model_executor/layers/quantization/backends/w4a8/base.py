@@ -60,7 +60,8 @@ def w4a8_activation_and_quant(
     check_valid: bool = False,
     expand_tokens_gpu: torch.Tensor | None = None,
     gemm_format: str | None = None,
-    halves_to_interleaved=None,
+    swiglu_alpha: float | None = None,
+    swiglu_beta: float | None = None,
     ops=None,
     error_prefix: str = "IluW4A8MoE",
 ):
@@ -97,12 +98,12 @@ def w4a8_activation_and_quant(
         output, scale = ops.swiglu_limit_dynamic_scaled_int8(
             limit=float(swiglu_limit), **kwargs
         )
-    elif act_value == "swigluoai":
+    elif act_value in ("swigluoai", "swigluoai_uninterleave"):
         kwargs["bias"] = None
-        output, scale = ops.activation_swigluoai_dynamic_scaled_int8(**kwargs)
-    elif act_value == "swigluoai_uninterleave" and halves_to_interleaved is not None:
-        kwargs["bias"] = None
-        kwargs["input"] = halves_to_interleaved(input)
+        kwargs["uninterleave"] = act_value == "swigluoai_uninterleave"
+        kwargs["limit"] = 7.0 if swiglu_limit is None else float(swiglu_limit)
+        kwargs["alpha"] = 1.702 if swiglu_alpha is None else float(swiglu_alpha)
+        kwargs["beta"] = 1.0 if swiglu_beta is None else float(swiglu_beta)
         output, scale = ops.activation_swigluoai_dynamic_scaled_int8(**kwargs)
     elif act_value == "swiglustep":
         kwargs["bias"] = None
@@ -119,8 +120,6 @@ def w4a8_activation_and_quant(
     else:
         supported = (
             "'silu', 'swiglu', 'swiglustep', 'swigluoai', 'swigluoai_uninterleave'"
-            if halves_to_interleaved is not None
-            else "'silu', 'swiglu', 'swiglustep', 'swigluoai'"
         )
         raise ValueError(
             f"{error_prefix}: unsupported MoE activation {act_value!r}. "
@@ -160,43 +159,6 @@ class IluW4A8MoEBaseMethod(FusedMoEMethodBase):
         # kernel, while shared experts are still combined separately per rank.
         return None
 
-    def _halves_to_interleaved(self, x: torch.Tensor) -> torch.Tensor:
-        """Convert packed ``[gates; ups]`` to interleaved ``[g0,u0,g1,u1,...]``.
-
-        Uses a grow-only persistent buffer so FULL CUDA graph capture does not
-        allocate via ``torch.stack`` (MiniMax-M3 ``swigluoai_uninterleave``).
-        DeepSeek-V4 silu/swiglu paths never call this.
-        """
-        d = x.shape[-1] // 2
-        n = x.shape[0]
-        need_shape = (n, x.shape[-1])
-        buf = getattr(self, "_interleave_buf", None)
-        if (
-            buf is None
-            or buf.device != x.device
-            or buf.dtype != x.dtype
-            or buf.shape[0] < n
-            or buf.shape[1] != x.shape[-1]
-        ):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "W4A8 MoE interleave buffer undersized during CUDA graph "
-                    "capture; pre-size outside capture "
-                    f"(need={need_shape}, have="
-                    f"{None if buf is None else tuple(buf.shape)})"
-                )
-            cap_n = max(n, 1 if buf is None else buf.shape[0] * 2)
-            self._interleave_buf = torch.empty(
-                cap_n, x.shape[-1], device=x.device, dtype=x.dtype
-            )
-            buf = self._interleave_buf
-        out = buf[:n]
-        gate = x[..., :d]
-        up = x[..., d:]
-        out[..., 0::2].copy_(gate)
-        out[..., 1::2].copy_(up)
-        return out
-
     def _activation_and_quant(
         self,
         layer,
@@ -218,7 +180,8 @@ class IluW4A8MoEBaseMethod(FusedMoEMethodBase):
             check_valid=check_valid,
             expand_tokens_gpu=expand_tokens_gpu,
             gemm_format=getattr(self, "gemm_format", None),
-            halves_to_interleaved=self._halves_to_interleaved,
+            swiglu_alpha=getattr(layer, "swiglu_alpha", None),
+            swiglu_beta=getattr(layer, "swiglu_beta", None),
             ops=ixfops,
             error_prefix=type(self).__name__,
         )
@@ -254,6 +217,8 @@ class IluMoEStandardExpertsW4A8Base(BaseStandardExperts):
             output_format=output_format,
             check_valid=check_valid,
             expand_tokens_gpu=expand_tokens_gpu,
+            swiglu_alpha=getattr(self, "swiglu_alpha", None),
+            swiglu_beta=getattr(self, "swiglu_beta", None),
             ops=ixfops,
             error_prefix=type(self).__name__,
         )

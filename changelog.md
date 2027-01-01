@@ -81,6 +81,32 @@
   `VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS` 默认 0，不额外限制捕图档位。
   生效条件和回退方式见[GLM 部署说明](docs/models/supported_models.md#glm-在-tg300-上的可选优化)。
 - DeepSeek-V4.1-Flash TG300 Push-PD `kv_consumer` 的 DSpark `flex-K` 支持范围扩展至 `(1, 2, 3, 4, 5)`（设置 `VLLM_ILU_DSV41_PD_DSPARK_FLEX_K=0` 可回退至固定 `k=5`）。
+- 新增 `VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE`（默认 `0`）：仅 MiniMax-M3 的
+  MXFP8 或在线 runtime W4A8 专家路径（已绑定 `_compute`/`_runtime_weights`）
+  在 `ivcore11`、DP>1 + EP、`VLLM_ILU_DISABLE_DEEPEP=1` 且 decode
+  使用低延迟 backend 等条件下，可在纯 Decode CUDA Graph 中使用 IXMM LL 通信和
+  SwiGLU-OAI group GEMM；DSpark draft、其他层、不满足条件的 rank 以及开关关闭
+  时统一回退 NVSM + NN GEMV。`ivcore11` 上 tail-pad guard 已生效是必要条件：
+  该模型专属开关不会自动启用 `VLLM_ILU_MALLOC_TAIL_PAD`，必须显式设置
+  `VLLM_ILU_MALLOC_TAIL_PAD=1` 并确认 worker preload 生效，否则回退 NVSM。
+  命中可查启动日志 `Initialized IXMM LL decode runtime (...)` 与 worker 的
+  `ILU: SmallPool malloc tail-pad preload active`；回退时 rank 0 打印
+  `IXMM LL decode unavailable (<原因>); all <N> EP ranks are using NVSM`；
+  离线 compressed-tensors W4A8（`IluCompressedTensorsW4A8Int8MoEMethod`）没有
+  IXMM 绑定，会回退 NVSM。开关打开但 layer plan 为空时，rank 0 日志会打印被
+  跳过层的量化方法类名及缺失的是 `_compute` 还是 `_runtime_weights`。
+  设置 `0` 并重启只关闭 IXMM LL 通信/执行优化，不等于回退到旧 ixformer 算子：
+  关闭后仍会进入当前 W4A8 新 dense/grouped API。SwiGLU-OAI 的 packed/grouped
+  路径需要 ixformer 提供带 `uninterleave/alpha/beta/limit/output_format` 参数的
+  `moe_group_gemv_swigluoai_quant` 与带 `uninterleave/alpha/beta/limit` 的
+  `activation_swigluoai_dynamic_scaled_int8`。依赖按入口区分：默认普通张量调用
+  走 pybind，需要导出对应算子及参数；开启 `IXFORMER_USE_TORCH_OPS=1` 后走
+  `torch.ops._ixformer_C`，除 schema 外还要求对应设备实现；Meta 推演还需要
+  Meta 实现（配套入口对 Meta 输入即使未开启该变量也走 Torch 分发）。
+  `moe_group_gemv_swigluoai_quant` 的 Torch schema/Meta 注册需随配套版本提供；
+  缺少上述依赖时会在查找或分发阶段失败，具体异常随入口和缺失项不同，当前不保留
+  Python 侧 legacy fallback，恢复旧算子兼容需同时回退 ixformer 与
+  vllm-iluvatar 到配套旧版本。
 - DeepSeek V4.1 在 TG300 上支持异步 PP 打包传输，默认关闭。使用 V2
   eager、TP1、DP1、PP 大于 1 且关闭投机时，设置
   `VLLM_ILU_PP_SYNC_SENDRECV=0` 和 `VLLM_ILU_PP_PACKED_EXCHANGE=1`。

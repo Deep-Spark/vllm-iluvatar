@@ -22,7 +22,6 @@ from .ilu_compute_backend import (
     MoEComputeBackend,
     MoEWeights,
     MoEWeightSpec,
-    MoEWorkspaceSpec,
     register_moe_backend,
 )
 from .ilu_ixmm_w4a8 import (
@@ -36,22 +35,16 @@ from .ilu_ixmm_w4a8 import (
     v4_to_nn,
 )
 
-# SwiGLU-OAI, in the two layouts a checkpoint can declare. The activation op is
-# interleaved-only, so the packed-halves variant is converted before the call.
+# SwiGLU-OAI, in the two layouts a checkpoint can declare. Both the standard
+# dense op and the batched grouped op read either layout and take alpha/beta/limit.
 _SWIGLUSTEP = "swiglustep"
 _SWIGLUSTEP_LIMIT = 7.0
 _SWIGLUOAI = "swigluoai"
 _SWIGLUOAI_UNINTERLEAVE = "swigluoai_uninterleave"
 _SWIGLUOAI_ACTIVATIONS = (_SWIGLUOAI, _SWIGLUOAI_UNINTERLEAVE)
 
-# ``activation_swigluoai_dynamic_scaled_int8`` takes no coefficients: it applies
-# ``ref_swigluoai_and_mul``, which clamps at 7.0, scales the swish gate by 1.702
-# and adds 1.0 to the up branch. A checkpoint asking for anything else has to be
-# rejected rather than silently run as this activation.
+# Defaults used when the layer leaves a SwiGLU-OAI coefficient unset.
 _SWIGLUOAI_LIMIT, _SWIGLUOAI_ALPHA, _SWIGLUOAI_BETA = 7.0, 1.702, 1.0
-
-# Interleaved GEMM1 output, held only for SwiGLU-OAI.
-_INTERLEAVED = "gemm1_interleaved"
 
 
 @register_moe_backend
@@ -179,9 +172,8 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 )
         return None
 
-    # [ILU override] MoEComputeBackend.support_error -- delta: SwiGLU-OAI
-    # coefficients are baked into the activation op, so they are part of what
-    # this backend can and cannot consume.
+    # [ILU override] MoEComputeBackend.support_error -- delta: SwiGLUStep still
+    # requires the baked clamp of 7.
     @classmethod
     def support_error(cls, config, selection):
         error = super().support_error(config, selection)
@@ -192,35 +184,19 @@ class IxInferW4A8Backend(MoEComputeBackend):
             _SWIGLUSTEP_LIMIT,
         ):
             return f"{cls.name} supports SwiGLUStep with limit 7, got {config.limit}"
-        if config.activation not in _SWIGLUOAI_ACTIVATIONS:
-            return None
-        for name, value, baked in (
-            ("limit", config.limit, _SWIGLUOAI_LIMIT),
-            ("alpha", config.alpha, _SWIGLUOAI_ALPHA),
-            ("beta", config.beta, _SWIGLUOAI_BETA),
-        ):
-            # None means the layer left it at the activation's own default,
-            # which is the baked value.
-            if value is not None and float(value) != baked:
-                return (
-                    f"{cls.name} runs SwiGLU-OAI through an op with {name}="
-                    f"{baked} compiled in; this layer asks for {value}"
-                )
         return None
 
-    # [ILU override] MoEComputeBackend.workspace_spec -- delta: SwiGLU-OAI needs
-    # a second [rows, 2I] buffer, because its op reads interleaved gate/up pairs
-    # while the grouped GEMM writes packed halves.
-    def workspace_spec(self, rows, dtype, *, batched=False, skip_sort=False):
-        spec = super().workspace_spec(rows, dtype, batched=batched, skip_sort=skip_sort)
-        if self.config.activation not in _SWIGLUOAI_ACTIVATIONS:
-            return spec
-        return MoEWorkspaceSpec(
-            {
-                **spec.buffers,
-                _INTERLEAVED: ((rows, 2 * self.intermediate), dtype),
-            }
+    def _swigluoai_coeffs(self):
+        limit = _SWIGLUOAI_LIMIT if self.limit is None else float(self.limit)
+        alpha = (
+            _SWIGLUOAI_ALPHA
+            if self.config.alpha is None
+            else float(self.config.alpha)
         )
+        beta = (
+            _SWIGLUOAI_BETA if self.config.beta is None else float(self.config.beta)
+        )
+        return limit, alpha, beta
 
     def _activation_quant(self, intermediate, order, decode, workspace):
         """GEMM1 output -> activation -> per-row INT8 for GEMM2."""
@@ -251,15 +227,13 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 limit=float(self.limit),
                 **quant_args,
             )
-        if self.config.activation == _SWIGLUOAI_UNINTERLEAVE:
-            rows, columns = intermediate.shape
-            interleaved = workspace.get(_INTERLEAVED, rows)
-            half = columns // 2
-            interleaved[:, 0::2].copy_(intermediate[:, :half])
-            interleaved[:, 1::2].copy_(intermediate[:, half:])
-            intermediate = interleaved
+        limit, alpha, beta = self._swigluoai_coeffs()
         return ops.activation_swigluoai_dynamic_scaled_int8(
             input=intermediate,
+            uninterleave=self.config.activation == _SWIGLUOAI_UNINTERLEAVE,
+            alpha=alpha,
+            beta=beta,
+            limit=limit,
             **quant_args,
         )
 
@@ -652,7 +626,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
         workspace.release("input", "input_scale")
         q, scale = self._activation_quant(intermediate, order, decode, workspace)
         del intermediate
-        workspace.release("gemm1", _INTERLEAVED)
+        workspace.release("gemm1")
         out = workspace.get("gemm2")
         self.gemm(
             weights,
@@ -734,7 +708,28 @@ class IxInferW4A8Backend(MoEComputeBackend):
             del q, scale
         workspace.release("input", "input_scale")
         if self.config.activation in _SWIGLUOAI_ACTIVATIONS:
-            q, scale = self._activation_quant(intermediate, None, True, workspace)
+            uninterleave = self.config.activation == _SWIGLUOAI_UNINTERLEAVE
+            if self.config.w2_k != self.intermediate:
+                pad = self.config.w2_k - self.intermediate
+                if uninterleave:
+                    intermediate = torch.nn.functional.pad(
+                        intermediate.view(-1, 2, self.intermediate),
+                        (0, pad),
+                    ).flatten(1)
+                else:
+                    intermediate = torch.nn.functional.pad(
+                        intermediate, (0, 2 * pad)
+                    )
+            limit, alpha, beta = self._swigluoai_coeffs()
+            q, scale = ops.moe_group_gemv_swigluoai_quant(
+                input=intermediate,
+                expert_num_tokens=counts,
+                max_num_tokens_per_expert=capacity,
+                uninterleave=uninterleave,
+                alpha=alpha,
+                beta=beta,
+                limit=limit,
+            )
         else:
             if self.config.w2_k != self.intermediate:
                 # Grouped GEMV reorders INT8 columns during quantization. Pad the
@@ -751,7 +746,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 limit=-1.0 if self.limit is None else self.limit,
             )
         del intermediate
-        workspace.release("gemm1", _INTERLEAVED)
+        workspace.release("gemm1")
         output_rows = output.reshape(-1, output.shape[-1])
         needs_crop = self.config.w2_n != self.hidden
         gemm_output = (

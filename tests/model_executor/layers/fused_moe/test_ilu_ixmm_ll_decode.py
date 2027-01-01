@@ -10,12 +10,13 @@ import queue
 import socket
 import traceback
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from conftest import requires_cuda
 from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
 from vllm_iluvatar.model_executor.layers.fused_moe import (
@@ -202,6 +203,350 @@ def test_shape_spec_validation_uses_operator_invariants(kwargs, valid):
     else:
         with pytest.raises(ValueError):
             spec.validate()
+
+
+def test_shape_spec_scopes_3072_width_to_swigluoai():
+    oai = decode.IxmmLLShapeSpec(
+        local_experts=8,
+        ep_size=16,
+        hidden_size=6144,
+        intermediate_size=3072,
+        top_k=4,
+        activation="swigluoai_uninterleave",
+    )
+    oai.validate()
+    with pytest.raises(ValueError):
+        decode.IxmmLLShapeSpec(
+            local_experts=8,
+            ep_size=16,
+            hidden_size=6144,
+            intermediate_size=3072,
+            top_k=4,
+        ).validate()
+    with pytest.raises(ValueError):
+        decode.IxmmLLShapeSpec(
+            local_experts=8,
+            ep_size=16,
+            hidden_size=6144,
+            intermediate_size=3000,
+            top_k=4,
+            activation="swigluoai_uninterleave",
+        ).validate()
+
+
+def test_ixmm_ll_decode_switch_is_isolated_per_layer(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "0")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "1")
+
+    v41_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(v41_layer, (4,))
+    assert decode._ixmm_ll_decode_enabled(v41_layer) is False
+
+    m3_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(
+        m3_layer,
+        (4,),
+        switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV,
+    )
+    assert decode._ixmm_ll_decode_enabled(m3_layer) is True
+
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    assert decode._ixmm_ll_decode_enabled(v41_layer) is True
+    assert decode._ixmm_ll_decode_enabled(m3_layer) is False
+
+
+def test_prepare_model_decode_does_not_bind_other_models_switch(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+        IluFusedMoEEP,
+    )
+
+    calls = []
+    monkeypatch.setattr(
+        decode, "maybe_prepare_layer", lambda *args, **kwargs: calls.append(args[0])
+    )
+
+    def gather(output, vote, group=None):
+        output[:] = [vote] * len(output)
+
+    monkeypatch.setattr(decode.dist, "all_gather_object", gather)
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+
+    def make_model(routed):
+        owner = IluFusedMoEEP()
+        owner.experts = SimpleNamespace(
+            routed_experts=routed,
+            shared_experts=object(),
+            moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+            _quant_method=SimpleNamespace(
+                _compute=object(), _runtime_weights=object()
+            ),
+        )
+        return SimpleNamespace(named_modules=lambda: [("layer", owner)])
+
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "0")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "1")
+    v41_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(v41_layer, (4,))
+    decode.prepare_model_decode(make_model(v41_layer), ep_group, tp_group)
+    assert calls == []
+
+    m3_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(
+        m3_layer, (4,), switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV
+    )
+    decode.prepare_model_decode(
+        make_model(m3_layer),
+        ep_group,
+        tp_group,
+        switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV,
+    )
+    assert calls == [m3_layer]
+    calls.clear()
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    decode.prepare_model_decode(
+        make_model(m3_layer),
+        ep_group,
+        tp_group,
+        switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV,
+    )
+    assert calls == []
+
+    calls.clear()
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    decode.prepare_model_decode(make_model(v41_layer), ep_group, tp_group)
+    assert calls == [v41_layer]
+
+
+def test_layer_compatibility_error_rejects_static_input_scales():
+    layer = SimpleNamespace(
+        w13_bias=None,
+        w2_bias=None,
+        w13_input_scale=None,
+        w2_input_scale=torch.ones(1),
+    )
+    compute = SimpleNamespace(
+        config=SimpleNamespace(global_num_experts=16),
+        ixmm_nn_support_error=lambda weights: None,
+    )
+    spec = decode.IxmmLLShapeSpec(
+        local_experts=8,
+        ep_size=2,
+        hidden_size=512,
+        intermediate_size=256,
+        top_k=2,
+    )
+    error = decode._layer_compatibility_error(layer, compute, object(), spec)
+    assert error == "static w2_input_scale smooth scales are not supported"
+
+
+def test_ixmm_fc1_act_quant_oai_passes_packed_dense_contract(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8,
+    )
+
+    calls = []
+
+    def fake_fc1_gemm(x, w, sx, sw, layout, out, **kwargs):
+        calls.append(("gemm", kwargs))
+        assert layout is not None
+        for row in layout.tolist():
+            start, end = int(row[0]), int(row[1])
+            if start < end:
+                out[start:end].fill_(1.0)
+
+    def fake_oai(**kwargs):
+        calls.append(("oai", kwargs))
+        kwargs["i8_output"].fill_(1)
+        kwargs["output_scales"].fill_(0.5)
+        return kwargs["i8_output"], kwargs["output_scales"]
+
+    backend = SimpleNamespace(
+        config=SimpleNamespace(
+            activation="swigluoai_uninterleave",
+            limit=None,
+            alpha=None,
+            beta=None,
+        ),
+        _ixmm_fc1_gemm=fake_fc1_gemm,
+    )
+    weights = SimpleNamespace(
+        w13_weight=torch.zeros((1,), dtype=torch.int8),
+        w13_weight_scale=torch.ones((1,), dtype=torch.float32),
+    )
+    monkeypatch.setattr(w4a8, "is_v4_weight", lambda weight: False)
+    monkeypatch.setattr(
+        w4a8.ops, "activation_swigluoai_dynamic_scaled_int8", fake_oai
+    )
+    fc1_out = torch.full((2, 512), 9.0, dtype=torch.bfloat16)
+    act_out = torch.empty((2, 256), dtype=torch.int8)
+    act_scale_out = torch.empty(2, dtype=torch.float32)
+    out, scale = w4a8._run_ixmm_fc1_act_quant(
+        backend,
+        torch.zeros((2, 512), dtype=torch.bfloat16),
+        torch.ones(2, dtype=torch.float32),
+        weights,
+        torch.tensor([[0, 1, 0], [0, 0, 1]], dtype=torch.int32),
+        fc1_out=fc1_out,
+        act_out=act_out,
+        act_scale_out=act_scale_out,
+    )
+    assert out is act_out
+    assert scale is act_scale_out
+    oai = next(kwargs for name, kwargs in calls if name == "oai")
+    assert oai["input"] is fc1_out
+    assert oai["i8_output"] is act_out
+    assert oai["output_scales"] is act_scale_out
+    assert oai["output_format"] == 0
+    assert oai["uninterleave"] is True
+    assert (oai["limit"], oai["alpha"], oai["beta"]) == (7.0, 1.702, 1.0)
+    assert torch.equal(fc1_out[0], torch.ones(512, dtype=torch.bfloat16))
+    assert torch.equal(fc1_out[1], torch.zeros(512, dtype=torch.bfloat16))
+
+
+def test_ixmm_oai_quant_defines_unwritten_fc1_rows_across_replays(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8,
+    )
+
+    step = [0.0]
+    seen_inputs = []
+
+    def fake_fc1_gemm(x, w, sx, sw, layout, out, **kwargs):
+        step[0] += 1.0
+        for row in layout.tolist():
+            start, end = int(row[0]), int(row[1])
+            if start < end:
+                out[start:end].fill_(step[0])
+
+    def fake_oai(**kwargs):
+        seen_inputs.append(kwargs["input"].clone())
+        kwargs["i8_output"].fill_(1)
+        kwargs["output_scales"].fill_(0.5)
+        return kwargs["i8_output"], kwargs["output_scales"]
+
+    backend = SimpleNamespace(
+        config=SimpleNamespace(
+            activation="swigluoai_uninterleave",
+            limit=None,
+            alpha=None,
+            beta=None,
+        ),
+        _ixmm_fc1_gemm=fake_fc1_gemm,
+    )
+    weights = SimpleNamespace(
+        w13_weight=torch.zeros((1,), dtype=torch.int8),
+        w13_weight_scale=torch.ones((1,), dtype=torch.float32),
+    )
+    monkeypatch.setattr(w4a8, "is_v4_weight", lambda weight: False)
+    monkeypatch.setattr(
+        w4a8.ops, "activation_swigluoai_dynamic_scaled_int8", fake_oai
+    )
+    rows = 8
+    fc1_out = torch.full((rows, 512), 9.0, dtype=torch.bfloat16)
+    act_out = torch.empty((rows, 256), dtype=torch.int8)
+    act_scale_out = torch.empty(rows, dtype=torch.float32)
+    x = torch.zeros((rows, 512), dtype=torch.bfloat16)
+    scale_x = torch.ones(rows, dtype=torch.float32)
+    # Empty expert, hot-first rows, and non-contiguous hit intervals.
+    large_layout = torch.tensor(
+        [[1, 3, 2], [5, 7, 0], [0, 0, 1]], dtype=torch.int32
+    )
+    small_layout = torch.tensor(
+        [[2, 3, 1], [4, 4, 0]], dtype=torch.int32
+    )
+
+    for layout, expected_active, expected_value in (
+        (large_layout, {1, 2, 5, 6}, 1.0),
+        (small_layout, {2}, 2.0),
+        (large_layout, {1, 2, 5, 6}, 3.0),
+    ):
+        w4a8._run_ixmm_fc1_act_quant(
+            backend,
+            x,
+            scale_x,
+            weights,
+            layout,
+            fc1_out=fc1_out,
+            act_out=act_out,
+            act_scale_out=act_scale_out,
+        )
+        snapshot = seen_inputs[-1]
+        for row in range(rows):
+            expected = expected_value if row in expected_active else 0.0
+            assert torch.equal(
+                snapshot[row],
+                torch.full((512,), expected, dtype=torch.bfloat16),
+            ), f"row {row} after step {len(seen_inputs)}"
+
+
+def test_w4a8_nn_grouped_support_error_accepts_oai_coefficients(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as ixmm_w4a8,
+    )
+
+    monkeypatch.setattr(ixmm_w4a8, "_load_ixmm_graph_group_gemm", lambda: object())
+    cfg = SimpleNamespace(
+        activation="swigluoai_uninterleave",
+        apply_router_weight_on_input=False,
+        w13_k=256,
+        w2_n=256,
+        w2_k=3072,
+        hidden=256,
+        intermediate=3072,
+        local_num_experts=2,
+        limit=None,
+        alpha=None,
+        beta=None,
+    )
+    backend = SimpleNamespace(config=cfg)
+    weights = SimpleNamespace(
+        spec=SimpleNamespace(layout="NN", format_id="ixmm_w4a8_nn"),
+        w13_weight=torch.zeros(2, 256, 3072, dtype=torch.int8),
+        w2_weight=torch.zeros(2, 3072, 128, dtype=torch.int8),
+    )
+    assert ixmm_w4a8._w4a8_nn_grouped_support_error(backend, weights) is None
+    assert not hasattr(backend, "_ixmm_swiglu_quant")
+    cfg.limit, cfg.alpha, cfg.beta = 5.0, 1.25, 0.5
+    assert ixmm_w4a8._w4a8_nn_grouped_support_error(backend, weights) is None
+
+
+def test_ixmm_swigluoai_quant_uses_packed_uninterleave(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as ixmm_w4a8,
+    )
+
+    calls = []
+
+    def fake_oai(**kwargs):
+        calls.append(kwargs)
+        return (
+            torch.zeros((2, 16), dtype=torch.int8),
+            torch.ones((2,), dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(
+        ixmm_w4a8.ops, "activation_swigluoai_dynamic_scaled_int8", fake_oai
+    )
+    backend = SimpleNamespace(config=SimpleNamespace(limit=5.0, alpha=1.25, beta=0.5))
+    intermediate = torch.zeros((2, 32), dtype=torch.bfloat16)
+    out, scale = ixmm_w4a8.IxMMW4A8Backend._swigluoai_quant(backend, intermediate)
+    assert out.shape == (2, 16) and scale.shape == (2,)
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["input"] is intermediate
+    assert call["output_format"] == 0
+    assert call["uninterleave"] is True
+    assert (call["limit"], call["alpha"], call["beta"]) == (5.0, 1.25, 0.5)
 
 
 def test_intermediate_size_128_falls_back_early_while_256_binds(monkeypatch):
@@ -2084,36 +2429,135 @@ def _decode_worker(model, model_type):
     return worker
 
 
-@pytest.mark.parametrize(
-    "model_type, enabled, tg300, expected",
-    [
-        ("deepseek_v41", False, False, True),
-        ("deepseek_v41_text", False, True, True),
-        ("glm_loop", False, True, True),
-        ("glm_moe_dsa_loop", False, False, True),
-        ("glm_moe_dsa", False, True, False),
-        ("glm_moe_dsa", True, False, False),
-        ("glm_moe_dsa", True, True, True),
-        ("llama", True, True, False),
-    ],
-)
-def test_worker_prepares_decode_for_opted_in_models(
-    monkeypatch, model_type, enabled, tg300, expected
+def _opt_in_decode_model(
+    switch_env: str = decode.V41_IXMM_LL_DECODE_ENV,
+    *,
+    opt_in: bool = True,
 ):
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+        IluFusedMoEEP,
+    )
+
+    owner = IluFusedMoEEP()
+    routed = torch.nn.Module()
+    if opt_in:
+        decode.enable_ixmm_ll_decode(routed, (4,), switch_env=switch_env)
+    owner.experts = SimpleNamespace(
+        routed_experts=routed,
+        shared_experts=object(),
+        moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+        _quant_method=SimpleNamespace(_compute=object(), _runtime_weights=object()),
+    )
+    return SimpleNamespace(named_modules=lambda: [("layer", owner)])
+
+
+def _decode_owner_model(method, *, switch_env=None):
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+        IluFusedMoEEP,
+    )
+
+    owner = IluFusedMoEEP()
+    routed = torch.nn.Module()
+    if switch_env is None:
+        decode.enable_ixmm_ll_decode(routed, (4,))
+    else:
+        decode.enable_ixmm_ll_decode(routed, (4,), switch_env=switch_env)
+    owner.experts = SimpleNamespace(
+        routed_experts=routed,
+        shared_experts=object(),
+        moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+        _quant_method=method,
+    )
+    return SimpleNamespace(named_modules=lambda: [("layer", owner)])
+
+
+def _decode_binding_layer():
+    return SimpleNamespace(
+        moe_config=SimpleNamespace(
+            hidden_dim=256,
+            intermediate_size_per_partition=256,
+            intermediate_size_per_partition_unpadded=None,
+            ep_rank=0,
+            ep_size=1,
+            tp_size=1,
+            tp_rank=0,
+            moe_backend="auto",
+        ),
+        local_num_experts=2,
+        global_num_experts=4,
+        activation="silu",
+        swiglu_limit=None,
+        apply_router_weight_on_input=False,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        ilu_quantize_before_expand=False,
+    )
+
+
+def _real_ixmm_w4a8_binding():
+    selection = MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11")
+    compute = make_moe_compute(
+        MoEComputeConfig(
+            hidden=256,
+            intermediate=256,
+            local_num_experts=2,
+            global_num_experts=4,
+            activation="silu",
+        ),
+        selection,
+    )
+    weights = MoEWeights(
+        compute.weight_spec,
+        torch.zeros(2, 256, 256, dtype=torch.int8),
+        torch.full((2, 1, 512), 18.0),
+        torch.zeros(2, 256, 128, dtype=torch.int8),
+        torch.full((2, 1, 256), 36.0),
+    )
+    return selection, weights
+
+
+def _real_online_w4a8_method(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
+        FusedMoEMethodBase,
+    )
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeSelection,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.native.moe import (
+        IluNativeToW4A8MoEMethod,
+    )
+
+    monkeypatch.setattr(
+        FusedMoEMethodBase,
+        "__init__",
+        lambda self, moe: setattr(self, "moe", moe),
+    )
+    layer = _decode_binding_layer()
+    selection = MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11")
+    return IluNativeToW4A8MoEMethod(layer, selection), layer
+
+
+def _real_mxfp8_method():
+    from vllm_iluvatar.model_executor.layers.quantization.backends.mxfp8.moe import (
+        IluMxFp8MoEMethod,
+    )
+
+    return (
+        IluMxFp8MoEMethod(quant_config=None, moe_config=MagicMock()),
+        _decode_binding_layer(),
+    )
+
+
+def _self_vote_gather(output, vote, **_kwargs):
+    output[:] = [vote] * len(output)
+
+
+def _run_worker_load_model(monkeypatch, model, model_type="llama"):
     import vllm.distributed
     import vllm.envs
     from vllm.v1.worker.gpu_worker import Worker
 
-    from vllm_iluvatar.models.glm_moe_dsa import model as glm
-    from vllm_iluvatar.models.glm_moe_dsa.fp8_model import IluGlmMoeDsaFp8ForCausalLM
-
-    monkeypatch.setattr(glm.ilu_envs, "VLLM_ILU_GLM_IXMM_LL_DECODE", enabled)
-    monkeypatch.setattr(glm, "is_ivcore30", lambda: tg300)
-    model = (
-        object.__new__(IluGlmMoeDsaFp8ForCausalLM)
-        if model_type == "glm_moe_dsa"
-        else torch.nn.Module()
-    )
     from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
 
     worker = _decode_worker(model, model_type)
@@ -2128,10 +2572,257 @@ def test_worker_prepares_decode_for_opted_in_models(
     prepare = Mock()
     monkeypatch.setattr(decode, "prepare_model_decode", prepare)
     worker.load_model()
-    if expected:
-        prepare.assert_called_once_with(model, ep_group, tp_group)
+    return prepare, ep_group, tp_group
+
+
+def test_worker_enters_prepare_model_decode_for_all_ep_dp_models(monkeypatch):
+    plain = torch.nn.Module()
+    prepare, ep_group, tp_group = _run_worker_load_model(
+        monkeypatch, plain, "deepseek_v41"
+    )
+    prepare.assert_called_once_with(plain, ep_group, tp_group)
+
+    model = _opt_in_decode_model()
+    prepare, ep_group, tp_group = _run_worker_load_model(monkeypatch, model, "llama")
+    prepare.assert_called_once_with(model, ep_group, tp_group)
+
+
+def test_worker_enters_prepare_model_decode_with_m3_switch_off(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    model = _opt_in_decode_model(
+        decode.MINIMAX_M3_IXMM_LL_DECODE_ENV, opt_in=False
+    )
+    prepare, ep_group, tp_group = _run_worker_load_model(
+        monkeypatch, model, "minimax_m3"
+    )
+    prepare.assert_called_once_with(model, ep_group, tp_group)
+
+
+def test_worker_enters_collective_with_inconsistent_layer_manifest(monkeypatch):
+    import vllm.distributed
+    import vllm.envs
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
+
+    model = torch.nn.Module()
+    worker = _decode_worker(model, "minimax_m3")
+    monkeypatch.setattr(Worker, "load_model", lambda self: None)
+    monkeypatch.setattr(
+        merged_dp_sync, "validate_dp_sync_config", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(vllm.envs, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, raising=False)
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    ep_group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(vllm.distributed, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: tp_group)
+    votes = []
+
+    def gather(output, vote, **kwargs):
+        votes.append(vote)
+        output[:] = [vote, (True, ("model.layers.0.ffn",))]
+
+    monkeypatch.setattr(decode.dist, "all_gather_object", gather)
+    prepare_layer = Mock()
+    monkeypatch.setattr(decode, "maybe_prepare_layer", prepare_layer)
+
+    worker.load_model()
+
+    assert votes == [(True, ())]
+    prepare_layer.assert_not_called()
+
+
+def test_worker_empty_manifest_normal_load_still_enters_vote(monkeypatch):
+    import vllm.distributed
+    import vllm.envs
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
+
+    model = torch.nn.Module()
+    worker = _decode_worker(model, "minimax_m3")
+    monkeypatch.setattr(Worker, "load_model", lambda self: None)
+    monkeypatch.setattr(
+        merged_dp_sync, "validate_dp_sync_config", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(vllm.envs, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, raising=False)
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    ep_group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(vllm.distributed, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: tp_group)
+    votes = []
+
+    def gather(output, vote, **kwargs):
+        votes.append(vote)
+        output[:] = [vote] * len(output)
+
+    monkeypatch.setattr(decode.dist, "all_gather_object", gather)
+    prepare_layer = Mock()
+    monkeypatch.setattr(decode, "maybe_prepare_layer", prepare_layer)
+
+    worker.load_model()
+
+    assert votes == [(True, ())]
+    prepare_layer.assert_not_called()
+
+
+def test_offline_compressed_tensors_w4a8_logs_method_and_missing_bindings(
+    monkeypatch, caplog
+):
+    from compressed_tensors.quantization import QuantizationStrategy
+
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        ilu_compressed_tensors_moe_w4a8_int8 as w4a8_moe,
+    )
+
+    method = w4a8_moe.IluCompressedTensorsW4A8Int8MoEMethod(
+        weight_quant=SimpleNamespace(
+            group_size=None,
+            strategy=QuantizationStrategy.CHANNEL,
+            symmetric=True,
+        ),
+        input_quant=SimpleNamespace(
+            strategy=QuantizationStrategy.TOKEN,
+            dynamic=True,
+        ),
+        moe=SimpleNamespace(has_bias=False, num_experts=8, ep_size=2),
+        ilu_params={"gemm_format": "NN", "pack_version": 1},
+    )
+    assert getattr(method, "_compute", None) is None
+    assert getattr(method, "_runtime_weights", None) is None
+    model = _decode_owner_model(
+        method, switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV
+    )
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "0")
+    ep_group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+    votes = []
+
+    def gather(output, vote, **kwargs):
+        votes.append(vote)
+        output[:] = [vote] * len(output)
+
+    monkeypatch.setattr(decode.dist, "all_gather_object", gather)
+    prepare = Mock()
+    monkeypatch.setattr(decode, "maybe_prepare_layer", prepare)
+    with caplog.at_level("WARNING", logger=decode.logger.name):
+        decode.prepare_model_decode(model, ep_group, tp_group)
+
+    assert votes == [(False, ())]
+    prepare.assert_not_called()
+    assert "IluCompressedTensorsW4A8Int8MoEMethod" in caplog.text
+    assert "_compute" in caplog.text
+    assert "_runtime_weights" in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["online_w4a8", "mxfp8"])
+def test_real_online_and_mxfp8_methods_enter_decode_layer_plan(monkeypatch, kind):
+    if kind == "online_w4a8":
+        method, layer = _real_online_w4a8_method(monkeypatch)
     else:
-        prepare.assert_not_called()
+        method, layer = _real_mxfp8_method()
+    selection, weights = _real_ixmm_w4a8_binding()
+    method.selection = selection
+    method._bind_compute(layer, weights)
+
+    assert method._runtime_weights is weights
+    model = _decode_owner_model(method)
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    ep_group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(decode.dist, "all_gather_object", _self_vote_gather)
+    prepared = []
+    monkeypatch.setattr(
+        decode,
+        "maybe_prepare_layer",
+        lambda routed, compute, weights, **kw: prepared.append(
+            (routed, compute, weights)
+        ),
+    )
+
+    decode.prepare_model_decode(model, ep_group, tp_group)
+
+    assert len(prepared) == 1
+    assert prepared[0][1] is method._compute
+    assert prepared[0][2] is weights
+
+
+def test_real_mxfp8_method_logs_only_missing_runtime_weights(monkeypatch, caplog):
+    method, _layer = _real_mxfp8_method()
+    selection, _weights = _real_ixmm_w4a8_binding()
+    method._compute = make_moe_compute(
+        MoEComputeConfig(
+            hidden=256,
+            intermediate=256,
+            local_num_experts=2,
+            global_num_experts=4,
+            activation="silu",
+        ),
+        selection,
+    )
+    method._runtime_weights = None
+    model = _decode_owner_model(
+        method, switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV
+    )
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "0")
+    ep_group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(decode.dist, "all_gather_object", _self_vote_gather)
+    monkeypatch.setattr(decode, "maybe_prepare_layer", Mock())
+    with caplog.at_level("WARNING", logger=decode.logger.name):
+        decode.prepare_model_decode(model, ep_group, tp_group)
+
+    assert "IluMxFp8MoEMethod" in caplog.text
+    assert "missing _runtime_weights" in caplog.text
+    assert "missing _compute" not in caplog.text
+
+
+def test_prepare_model_decode_uses_layer_recorded_switch(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        decode, "maybe_prepare_layer", lambda *args, **kwargs: calls.append(args[0])
+    )
+
+    def gather(output, vote, group=None):
+        output[:] = [vote] * len(output)
+
+    monkeypatch.setattr(decode.dist, "all_gather_object", gather)
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+
+    def make_model(routed):
+        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+            IluFusedMoEEP,
+        )
+
+        owner = IluFusedMoEEP()
+        owner.experts = SimpleNamespace(
+            routed_experts=routed,
+            shared_experts=object(),
+            moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+            _quant_method=SimpleNamespace(
+                _compute=object(), _runtime_weights=object()
+            ),
+        )
+        return SimpleNamespace(named_modules=lambda: [("layer", owner)])
+
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    m3_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(
+        m3_layer, (4,), switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV
+    )
+    decode.prepare_model_decode(make_model(m3_layer), ep_group, tp_group)
+    assert calls == []
+
+    v41_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(v41_layer, (4,))
+    decode.prepare_model_decode(make_model(v41_layer), ep_group, tp_group)
+    assert calls == [v41_layer]
 
 
 def test_kernel_format_reload_refreshes_both_ixmm_scales_in_place(monkeypatch):
@@ -3287,3 +3978,35 @@ def test_pack_w13_v4_inplace_rejects_upstream_upper_bounds(monkeypatch):
         (2, w4a8._V4_MAX_K, 65536),  # k * (n // 2) > UINT32_MAX
     ):
         assert w4a8.pack_w13_v4_inplace(_FakeCudaWeight(bad_shape), None) is False
+
+
+@requires_cuda
+def test_activation_swigluoai_format0_uninterleave_matches_torch_reference():
+    import ixformer.inference.functions as ixf_ops
+
+    torch.manual_seed(0)
+    hidden = 256
+    x = torch.randn(4, 2 * hidden, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(4, hidden, device="cuda", dtype=torch.int8)
+    scales = torch.empty(4, device="cuda", dtype=torch.float32)
+    ref_out = torch.empty_like(out)
+    ref_scales = torch.empty_like(scales)
+    kwargs = dict(
+        input=x,
+        output_format=0,
+        uninterleave=True,
+        alpha=1.702,
+        beta=1.0,
+        limit=7.0,
+    )
+    ixf_ops.activation_swigluoai_dynamic_scaled_int8(
+        **kwargs, i8_output=out, output_scales=scales, backend="ixformer_native"
+    )
+    ixf_ops.activation_swigluoai_dynamic_scaled_int8(
+        **kwargs,
+        i8_output=ref_out,
+        output_scales=ref_scales,
+        backend="torch",
+    )
+    torch.testing.assert_close(scales, ref_scales, atol=1e-5, rtol=1e-5)
+    assert (out.int() - ref_out.int()).abs().max().item() <= 1

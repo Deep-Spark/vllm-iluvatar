@@ -315,6 +315,55 @@ A/B 定位。
   `--all2all-backend deepep_low_latency` 启动而未设置
   `VLLM_ILU_DECODE_EP_BACKEND`，需显式设置 `VLLM_ILU_V41_IXMM_LL_DECODE=1`。
 
+#### `VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE`
+
+- 默认值：`0`；独立于 DSV4.1 开关，设置为 `1` 并重启模型进程后生效。
+- 生效条件：仅 MiniMax-M3 的 MXFP8 或在线 runtime W4A8 专家路径（已绑定
+  `_compute`/`_runtime_weights` 的在线方法）且架构必须为 `ivcore11`；DP>1 + EP、
+  配置的 all2all 为 AG-RS 且 decode override 为 `deepep_low_latency`（或配置
+  backend 本身为 `deepep_low_latency`）、`VLLM_ILU_DISABLE_DEEPEP=1`、EP size
+  为 2/4/8/16、PCP=1、linear 专家布局、未开启 ubatching/EPLB、目标 backbone
+  MoE 带 shared experts、BF16 输入和 W4A8 NN 专家布局。TP 不限于 1：TP=1 可用；
+  TP>1 时 fused TP join 要求 TP 为 2/4/8 且整除 EP size。非 `ivcore11` 架构
+  不会 opt-in 该路径，保持原 NVSM 回退。离线 compressed-tensors W4A8
+  （`IluCompressedTensorsW4A8Int8MoEMethod`）没有该绑定，不在 IXMM LL decode
+  支持范围内，会统一回退 NVSM。
+- `ivcore11` 的 tail-pad 前提：tail-pad guard 已生效是该路径的必要条件，不是
+  “需要时”的可选项。单独设置本开关不会自动开启 `VLLM_ILU_MALLOC_TAIL_PAD`
+  （其进程级默认值只跟随 `VLLM_ILU_V41_IXMM_LL_DECODE`），必须显式设置
+  `VLLM_ILU_MALLOC_TAIL_PAD=1`，并确认 worker 进程实际预加载了
+  `libilu_malloc_tail_pad.so`（启动早期为 spawn worker 准备 `LD_PRELOAD`）；
+  若 guard 被关闭或 worker preload 未生效，所有 EP rank 会一致回退到 NVSM。
+- 作用：在纯 Decode CUDA Graph 中为目标 backbone MoE 使用 IXMM 低延迟通信与
+  group GEMM（SwiGLU-OAI 走 `activation_swigluoai_dynamic_scaled_int8`）；
+  DSpark draft、未命中上述条件的层、guard 未生效以及开关为 `0` 时继续走
+  NVSM + NN GEMV 回退路径。
+- 命中与回退判定：命中时启动日志（rank 0）出现
+  `Initialized IXMM LL decode runtime (ep=..., tp=..., fused_tp_join=..., capacities=...)`，
+  worker 日志出现 `ILU: SmallPool malloc tail-pad preload active in worker pid=...`，
+  且没有 IXMM 回退警告。未满足条件或初始化失败时，rank 0 会打印
+  `IXMM LL decode unavailable (<原因>); all <N> EP ranks are using NVSM`，所有
+  EP rank 统一使用 NVSM；开关打开但 layer plan 为空时，rank 0 日志会列出被跳过
+  层的量化方法类名以及缺失的是 `_compute` 还是 `_runtime_weights`；开关为 `0`、
+  非 `ivcore11` 或模型层条件不满足时不会打印初始化日志，路径未生效。
+- 关闭与版本回退：设置 `VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE=0` 并重启只关闭
+  IXMM LL 通信/执行优化，不会回退到旧 ixformer 算子；关闭后仍会进入当前
+  W4A8 的新 dense/grouped API（如 `activation_swigluoai_dynamic_scaled_int8`、
+  `moe_group_gemv_swigluoai_quant` 等），它们同样要求配套的新 ixformer。只有
+  将 ixformer 与 vllm-iluvatar 两仓（以及对应 Dockerfile pin/镜像）一起回退
+  到配套旧版本，才恢复旧算子兼容；仅关闭该开关或 M3 路径不能恢复旧算子兼容。
+- packed/grouped SwiGLU-OAI 路径要求 ixformer 提供带
+  `uninterleave/alpha/beta/limit/output_format` 的
+  `moe_group_gemv_swigluoai_quant`、带 `uninterleave/alpha/beta/limit` 的
+  `activation_swigluoai_dynamic_scaled_int8`。依赖按入口区分：默认普通张量调用
+  走 pybind，需要 ixformer 导出对应算子及参数；开启 `IXFORMER_USE_TORCH_OPS=1`
+  后走 `torch.ops._ixformer_C`，除 schema 外还要求对应设备实现；Meta 推演还
+  需要 Meta 实现（配套入口对 Meta 输入即使未开启该变量也走 Torch 分发）。
+  `moe_group_gemv_swigluoai_quant` 的 Torch schema/Meta 注册需随配套版本提供；
+  缺少上述依赖时会在算子查找或分发阶段失败，具体异常随入口和缺失项不同，当前
+  无 Python 侧 legacy fallback，回退需同时回退到配套的旧版 ixformer 与
+  vllm-iluvatar。
+
 #### `VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP`
 
 - 默认值：`0`；设置为 `1` 后重启模型进程。

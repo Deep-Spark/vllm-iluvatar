@@ -417,6 +417,23 @@ PID，默认文件也不会共享；此时若需要跨 server 的全局 round-ro
 当部分 rank ready 但没有 rank Decode 时，实现最多只短暂聚合两个 step，
 同时仍受该上限约束。
 
+#### `VLLM_ILU_DP_ADAPTIVE_PREFILL`
+
+默认 `0`。所有 DP rank 使用相同配置。在启用 `VLLM_ILU_DP_ENABLE_SYNC_PREFILLS=1`、
+`VLLM_ILU_DP_PREFILL_REARM=1` 且 `VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS` 大于零时，
+设为 `1` 可以按当前负载缩短等待。沿用已有的同步投票，负载估计值为全局
+运行请求数加上有待准入请求的 rank 数。该值不等于客户端并发数。
+在相同版本且均启用同步和重新准入的前提下，若各 rank 的自适应开关不一致，全部回退到固定等待。
+
+| 负载估计值 | 最多推迟步数 | 替补等待上限 |
+| --- | --- | --- |
+| 不超过 DP 数 | 1 | 0.5 ms |
+| 超过 DP 数且不超过其两倍 | 4 | 1 ms |
+| 超过 DP 数的两倍 | 原配置 | 原配置 |
+
+上述上限均不会超过手动配置。连续分块的 Prefill 保持放行，无 Decode 时仍受合并窗口约束。
+关闭开关并重启可恢复固定等待策略。
+
 #### `VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS`
 
 - 默认值：Hybrid LL + round-robin 时为 `5`，其它配置为 `0`。

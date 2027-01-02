@@ -651,6 +651,7 @@ if TYPE_CHECKING:
     VLLM_ILU_DP_ENABLE_SYNC_PREFILLS: bool = False
     VLLM_ILU_DP_SYNC_READY_REPLAY: bool = False
     VLLM_ILU_DP_PREFILL_REARM: bool = True
+    VLLM_ILU_DP_ADAPTIVE_PREFILL: bool = False
     VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS: int = 8
     VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS: float = 0.0
     VLLM_ILU_PP_PREFILL_COALESCE_MS: float = 0.0
@@ -1240,6 +1241,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "0",
     ),
     "VLLM_ILU_DP_PREFILL_REARM": _bool_reader("VLLM_ILU_DP_PREFILL_REARM", "1"),
+    "VLLM_ILU_DP_ADAPTIVE_PREFILL": _bool_reader("VLLM_ILU_DP_ADAPTIVE_PREFILL", "0"),
     "VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS": _int_reader(
         "VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS", 8, minimum=0, raise_error=True
     ),

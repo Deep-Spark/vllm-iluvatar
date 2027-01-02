@@ -19,8 +19,10 @@ Why      : Closed-loop traffic can deliver replacement prefills to DP ranks at
            partial prefill may wait before fail-open.
            - VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS bounds the post-completion wait
            for a replacement request before the rank enters a dummy batch.
-How      : Before scheduling, all DP EngineCore ranks synchronize two CPU
-           counters (prefill-ready and decode-busy) over a cloned c10d group,
+           - VLLM_ILU_DP_ADAPTIVE_PREFILL shortens both limits at low load
+             when all ranks opt in and rearm is enabled.
+How      : Before scheduling, all DP EngineCore ranks synchronize CPU counters
+           (prefill-ready, decode load and optional rearm) over a cloned c10d group,
            isolated from vLLM's DP lifecycle collectives. New and chunked
            prefills are deferred for a bounded number of steps, then fail open
            to prevent starvation. After a rank becomes empty, a bounded queue
@@ -164,9 +166,12 @@ class DPPrefillSyncState:
     coalesce_steps: int = 2
     partial_steps: int = 0
     force_throttle: bool = False
+    adaptive: bool = False
+    replacement_wait_s: float = field(init=False)
     sync_tensor: torch.Tensor | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        self.replacement_wait_s = self.max_replacement_wait_s
         if self.enabled:
             import torch
 
@@ -174,6 +179,17 @@ class DPPrefillSyncState:
             self.sync_tensor = torch.empty(counters, dtype=torch.int32, device="cpu")
         else:
             self.sync_tensor = None
+
+    def _adjust_limits(self, active: int, dp_size: int) -> int:
+        """Use the same reduced load on every rank. Both settings are ceilings."""
+        wait = self.max_replacement_wait_s
+        steps = self.max_defer_steps
+        if active <= dp_size:
+            wait, steps = min(wait, 0.0005), min(steps, 1)
+        elif active <= 2 * dp_size:
+            wait, steps = min(wait, 0.001), min(steps, 4)
+        self.replacement_wait_s = wait
+        return steps
 
     def update(
         self,
@@ -184,6 +200,13 @@ class DPPrefillSyncState:
         continuing_ranks: int = 0,
         admission_allowed: bool = True,
     ) -> bool:
+        defer_limit = self.max_defer_steps
+        if self.adaptive:
+            # With rearm enabled the second vote counts running requests.
+            # A ready rank contributes one additional admission opportunity.
+            defer_limit = self._adjust_limits(ready_ranks + decode_ranks, dp_size)
+        else:
+            self.replacement_wait_s = self.max_replacement_wait_s
         # An already-running chunked prefill must keep advancing. This vote is
         # global: otherwise ranks could enter different model/EP schedules.
         if self.rearm_after_admission and continuing_ranks:
@@ -197,7 +220,6 @@ class DPPrefillSyncState:
             return False
 
         self.partial_steps += 1
-        defer_limit = self.max_defer_steps
         if decode_ranks == 0:
             defer_limit = min(defer_limit, self.coalesce_steps)
         self.force_throttle = self.partial_steps <= defer_limit
@@ -341,6 +363,9 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
                 sync_group=_clone_dp_process_group(self.dp_group, self.dp_store),
                 sync_ready_replay=envs.VLLM_ILU_DP_SYNC_READY_REPLAY,
                 rearm_after_admission=envs.VLLM_ILU_DP_PREFILL_REARM,
+                adaptive=(
+                    envs.VLLM_ILU_DP_PREFILL_REARM and envs.VLLM_ILU_DP_ADAPTIVE_PREFILL
+                ),
             )
         prefill_sync_state = self._ilu_dp_prefill_sync_state
         waiting = False
@@ -357,11 +382,22 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
             state = prefill_sync_state.sync_tensor
             assert state is not None
             state[0] = int(waiting)
-            state[1] = int(running_decode)
+            # Keep the existing collective width and order. With rearm, any
+            # running prefill forces progress via state[2]. Otherwise every
+            # running request is a decode and only the zero test matters.
+            state[1] = (
+                len(self.scheduler.running)
+                if prefill_sync_state.adaptive
+                else int(running_decode)
+            )
             if prefill_sync_state.rearm_after_admission:
-                state[2] = int(
-                    any(request.is_prefill_chunk for request in self.scheduler.running)
+                # The sum of continuation votes is at most dp_size. Encode
+                # adaptive votes above it to agree without a new collective.
+                continuing = any(
+                    request.is_prefill_chunk for request in self.scheduler.running
                 )
+                stride = self.dp_size + 1
+                state[2] = int(continuing) + stride * int(prefill_sync_state.adaptive)
             dist.all_reduce(
                 state,
                 op=dist.ReduceOp.SUM,
@@ -372,7 +408,10 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
             continuing_ranks = 0
             admission_allowed = True
             if prefill_sync_state.rearm_after_admission:
-                continuing_ranks = int(values[2])
+                votes, continuing_ranks = divmod(values[2], self.dp_size + 1)
+                # A mixed vote reverts all ranks to fixed limits. The mixed
+                # busy count still gives the same zero/nonzero decision.
+                prefill_sync_state.adaptive = votes == self.dp_size
                 if community_should_throttle is not None:
                     admission_allowed = not community_should_throttle(self)
             prefill_sync_state.update(
@@ -397,10 +436,10 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
         executed = orig(self)
         if (
             executed
-            and prefill_sync_state.max_replacement_wait_s > 0
+            and prefill_sync_state.replacement_wait_s > 0
             and not self.scheduler.has_unfinished_requests()
         ):
-            deadline = time.monotonic() + prefill_sync_state.max_replacement_wait_s
+            deadline = time.monotonic() + prefill_sync_state.replacement_wait_s
             while not self.scheduler.has_unfinished_requests():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

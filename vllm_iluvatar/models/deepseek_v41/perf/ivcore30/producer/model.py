@@ -26,13 +26,14 @@ class ProducerModel(IluDeepseekV41Model):
         self._pp_send_idx = 0
         ops = load_kernels(torch.device("cuda", torch.cuda.current_device()))
         w2_v2 = settings.VLLM_ILU_W4A8_PREFILL_W2_V2
+        adaptive = w2_v2 and settings.VLLM_ILU_DSV41_PREFILL_ADAPTIVE_GEMM
         if ops is None and not w2_v2:
             return
         for module in self.modules():
             if isinstance(module, IluDeepseekV41MoE):
                 kernels = ops if ops is not None and ops.moe_b1_active() else None
                 if kernels is not None or w2_v2:
-                    bind_moe(module.experts, kernels, w2_v2=w2_v2)
+                    bind_moe(module.experts, kernels, w2_v2=w2_v2, adaptive=adaptive)
             elif ops is None:
                 continue
             elif isinstance(module, ProducerDecoderLayer) and ops.mhc_active():

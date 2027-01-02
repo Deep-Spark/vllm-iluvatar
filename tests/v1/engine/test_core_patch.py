@@ -186,6 +186,74 @@ def test_prefill_sync_state_is_initialized_once_from_env(monkeypatch):
     assert seen_tensors[0] is seen_tensors[1]
 
 
+@pytest.mark.parametrize(
+    "active,steps,wait",
+    [(8, 1, 0.0005), (9, 4, 0.001), (16, 4, 0.001), (17, 12, 0.002)],
+)
+def test_adaptive_sync_limits_and_release(active, steps, wait):
+    state = core.DPPrefillSyncState(
+        True, 0.002, 12, None, rearm_after_admission=True, adaptive=True
+    )
+    for _ in range(steps):
+        assert state.update(1, active - 1, 8)
+    assert not state.update(1, active - 1, 8)
+    assert state.replacement_wait_s == wait
+    assert not state.update(1, active - 1, 8, continuing_ranks=1)
+    assert not state.update(8, 64, 8)
+    assert state.replacement_wait_s == 0.002
+
+
+def test_adaptive_sync_respects_zero_and_smaller_caps():
+    state = core.DPPrefillSyncState(
+        True, 0.0002, 0, None, rearm_after_admission=True, adaptive=True
+    )
+    assert not state.update(1, 1, 8)
+    assert state.replacement_wait_s == 0.0002
+
+
+def test_adaptive_sync_reuses_global_vote(monkeypatch):
+    engine = _engine(running=[_request(is_prefill_chunk=False) for _ in range(3)])
+    state = engine._ilu_dp_prefill_sync_state = core.DPPrefillSyncState(
+        True, 0.002, 12, None, rearm_after_admission=True, adaptive=True
+    )
+    # Four votes with stride five, plus one continuing rank on step 3.
+    votes = iter([(1, 15, 20), (1, 3, 20), (1, 6, 21)])
+
+    def reduce(tensor, op, group):
+        assert tensor is state.sync_tensor and tensor.tolist() == [0, 3, 5]
+        for idx, count in enumerate(next(votes)):
+            tensor[idx] = count
+
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    wrapped = core._make_process_engine_step(lambda _: True)
+    assert wrapped(engine) and state.force_throttle
+    assert state.replacement_wait_s == 0.002
+    assert wrapped(engine) and not state.force_throttle
+    assert state.replacement_wait_s == 0.0005
+    assert wrapped(engine) and not state.force_throttle
+
+
+@pytest.mark.parametrize("local_opt_in", [False, True])
+def test_mixed_adaptive_votes_restore_fixed_limits(monkeypatch, local_opt_in):
+    engine = _engine(running=[_request(is_prefill_chunk=False)])
+    state = engine._ilu_dp_prefill_sync_state = core.DPPrefillSyncState(
+        True, 0.002, 12, None, rearm_after_admission=True, adaptive=local_opt_in
+    )
+
+    # Simulate a previous low-load vote before the mixed configuration.
+    state.replacement_wait_s = 0.0005
+
+    def reduce(tensor, op, group):
+        assert tensor[2] == 5 * int(local_opt_in)
+        # Two of four ranks opted in. No continuing chunk.
+        tensor[0], tensor[1], tensor[2] = 1, 2, 10
+
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    assert core._make_process_engine_step(lambda _: True)(engine)
+    assert not state.adaptive and state.force_throttle
+    assert state.replacement_wait_s == 0.002
+
+
 def test_partial_prefill_is_deferred_while_peers_decode(monkeypatch):
     engine = _engine(waiting=[object()], engines_running=False)
     called = False

@@ -326,6 +326,92 @@ def test_online_nn_w2_selection(monkeypatch, enabled, available):
     assert kernel.call_args.args[3].shape == (2, 512)
 
 
+@pytest.mark.parametrize(
+    "tokens,w13_v2,w2_v2",
+    [
+        (1024, False, True),
+        (2047, False, True),
+        (2048, False, False),
+        (2049, False, True),
+        (2560, False, True),
+        (3072, False, True),
+        (4095, False, True),
+        (4096, False, False),
+        (4097, False, True),
+        (9215, False, True),
+        (9216, False, True),
+        (10495, False, True),
+        (10496, True, True),
+        (10752, True, True),
+        (10753, False, True),
+    ],
+)
+def test_adaptive_nn_selection(monkeypatch, tokens, w13_v2, w2_v2):
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.mxfp4_to_w4a8_nn import (
+        IluMxfp4ToW4A8NNMoEMethod,
+    )
+
+    quant = object.__new__(IluMxfp4ToW4A8NNMoEMethod)
+    quant.group_size = -1
+    quant.gemm1_info = NS(format_str="NN", get_pad_n=lambda: 4608)
+    quant.gemm2_info = NS(format_str="NN", get_pad_n=lambda: 5120)
+    original = quant._group_gemm = Mock(return_value="base")
+    kernel = Mock()
+    monkeypatch.setattr(moe, "_w2_kernel", lambda: kernel)
+    moe.bind_moe(NS(_quant_method=quant), None, w2_v2=True, adaptive=True)
+    rows = tokens * 6
+    for info, shape, expected in (
+        (quant.gemm1_info, (384, 5120, 2304), w13_v2),
+        (quant.gemm2_info, (384, 2304, 2560), w2_v2),
+    ):
+        x = Mock(is_cuda=True, ndim=2, shape=(rows, shape[1]), dtype=torch.int8)
+        weight = NS(shape=shape, ndim=3, dtype=torch.int8, data_ptr=lambda: 0)
+        scale = torch.ones(rows)
+        args = (info, x, scale, weight, Mock(), Mock(), rows, torch.bfloat16)
+        out = object()
+        with patch.object(torch, "empty", return_value=out):
+            result = quant._group_gemm(*args)
+        if expected:
+            assert result is out and kernel.call_args.args[1] is weight
+            original.assert_not_called()
+        else:
+            assert result == "base"
+            original.assert_called_once()
+            kernel.assert_not_called()
+        kernel.reset_mock()
+        original.reset_mock()
+
+
+def test_adaptive_backend_keeps_v4_fc1(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import ilu_ixmm_w4a8
+
+    kernel = Mock()
+    monkeypatch.setattr(moe, "_w2_kernel", lambda: kernel)
+    compute = object.__new__(ilu_ixmm_w4a8.IxMMW4A8Backend)
+    compute.selection = NS(layout="NN")
+    compute.gemm = Mock(return_value="base")
+    moe._bind_w2(compute, adaptive=True)
+    weight = NS(shape=(384, 5120, 2304))
+    weights = NS(w13_weight=weight, w13_weight_scale=Mock())
+    x = Mock(is_cuda=True, ndim=2, shape=(10752 * 6, 5120), dtype=torch.int8)
+    out = Mock(dtype=torch.bfloat16, device=x.device)
+    monkeypatch.setattr(ilu_ixmm_w4a8, "is_v4_weight", lambda w: w is weight)
+    assert compute.gemm(weights, x, Mock(), "w13", 11, out) == "base"
+    kernel.assert_not_called()
+    monkeypatch.setattr(ilu_ixmm_w4a8, "is_v4_weight", lambda w: False)
+    assert compute.gemm(weights, x, Mock(), "w13", 11, out) is out
+    assert kernel.call_args.args[1] is weight
+
+
+def test_adaptive_w13_excludes_packed_or_sharded_weights():
+    rows = 10752 * 6
+    for shape in [(384, 9, 5120, 256), (48, 5120, 2304)]:
+        assert not moe._use_v2("w13", rows, NS(shape=shape), True)
+    full = NS(shape=(384, 5120, 2304))
+    assert not moe._use_v2("w13", rows, full, False)
+    assert not moe._use_v2("w13", rows - 1, full, True)
+
+
 def test_wo_slim_wheel_and_mixed_decode_keep_original():
     original = Mock(return_value="base")
     attn = NS(

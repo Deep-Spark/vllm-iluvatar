@@ -324,6 +324,7 @@ def test_perf_registration_once_and_scoped(monkeypatch):
             "VLLM_ILU_DSV41_EP16_OWNER_MAX_TOK",
             "VLLM_ILU_DSV41_EP16_DRAFT_VOCAB",
             "VLLM_ILU_DSV41_EXTENDED_INDEXER",
+            "VLLM_ILU_DSV41_PREFILL_ADAPTIVE_GEMM",
             "VLLM_ILU_W4A8_PREFILL_W2_V2",
             "DSV41_SERIAL_ENGRAM",
             "DSV41_FORCE_COLLECTIVE_EP",

@@ -19,7 +19,27 @@ def _w2_kernel():
     return kernel if callable(kernel) else None
 
 
-def _bind_w2(compute):
+def _use_v2(prefix, rows, weight, adaptive):
+    """Select by expanded rows. No expert counts or device reads on this path."""
+    if adaptive and rows % 6 == 0:
+        # Only tune the measured full-expert NN shapes. Do not reinterpret
+        # panel-packed, sharded, or alternate model weights as NN/v1.
+        if prefix == "w13" and weight.shape == (384, 5120, 2304):
+            if not 10496 * 6 <= rows <= 10752 * 6:
+                return False
+            from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+                is_v4_weight,
+            )
+
+            # V4 can be packed in-place without changing the tensor shape.
+            return not is_v4_weight(weight)
+        if prefix == "w2" and weight.shape == (384, 2304, 2560):
+            # The crossover is non-monotonic for balanced expert loads.
+            return rows not in (2048 * 6, 4096 * 6)
+    return prefix == "w2"
+
+
+def _bind_w2(compute, *, adaptive=False):
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
         IxMMW4A8Backend,
     )
@@ -28,10 +48,10 @@ def _bind_w2(compute):
         return
     kernel = _w2_kernel()
     if kernel is not None:
-        compute.gemm = partial(_w2, kernel, compute.gemm)
+        compute.gemm = partial(_producer_gemm, kernel, compute.gemm, adaptive)
 
 
-def _supports_w2(x, dtype):
+def _supports_v2(x, dtype):
     return (
         x.ndim == 2
         and x.shape[0] >= 4096
@@ -42,7 +62,7 @@ def _supports_w2(x, dtype):
     )
 
 
-def _run_w2(kernel, x, weight, scale, weight_scale, layout, output):
+def _run_v2(kernel, x, weight, scale, weight_scale, layout, output):
     kernel(
         x,
         weight,
@@ -54,21 +74,40 @@ def _run_w2(kernel, x, weight, scale, weight_scale, layout, output):
     return output
 
 
-def _w2(kernel, original, weights, x, scale, prefix, layout, output=None, mode=None):
+def _producer_gemm(
+    kernel,
+    original,
+    adaptive,
+    weights,
+    x,
+    scale,
+    prefix,
+    layout,
+    output=None,
+    mode=None,
+):
     if (
-        prefix != "w2"
-        or output is None
-        or not _supports_w2(x, output.dtype)
-        or not output.is_contiguous()
-        or output.device != x.device
+        (prefix == "w2" or (adaptive and prefix == "w13"))
+        and output is not None
+        and _supports_v2(x, output.dtype)
+        and output.is_contiguous()
+        and output.device == x.device
     ):
-        return original(weights, x, scale, prefix, layout, output, mode=mode)
-    return _run_w2(
-        kernel, x, weights.w2_weight, scale, weights.w2_weight_scale, layout, output
-    )
+        weight = getattr(weights, prefix + "_weight")
+        if _use_v2(prefix, x.shape[0], weight, adaptive):
+            return _run_v2(
+                kernel,
+                x,
+                weight,
+                scale,
+                getattr(weights, prefix + "_weight_scale"),
+                layout,
+                output,
+            )
+    return original(weights, x, scale, prefix, layout, output, mode=mode)
 
 
-def _bind_nn_w2(quant):
+def _bind_nn_w2(quant, *, adaptive=False):
     # Online MXFP4 conversion calls the NN method directly, without _bind_compute.
     kernel = _w2_kernel()
     if kernel is None:
@@ -86,11 +125,14 @@ def _bind_nn_w2(quant):
         dtype,
         output=None,
     ):
+        is_w2 = gemm_info is quant.gemm2_info
         if (
-            gemm_info is not quant.gemm2_info
+            not (is_w2 or (adaptive and gemm_info is quant.gemm1_info))
             or output is not None
             or rows != act.shape[0]
-            or not _supports_w2(act, dtype)
+            or not _supports_v2(act, dtype)
+            or (adaptive and (gemm_info.format_str != "NN" or quant.group_size != -1))
+            or not _use_v2("w2" if is_w2 else "w13", rows, weight, adaptive)
         ):
             return original(
                 gemm_info,
@@ -104,12 +146,12 @@ def _bind_nn_w2(quant):
                 output,
             )
         out = torch.empty((rows, gemm_info.get_pad_n()), device=act.device, dtype=dtype)
-        return _run_w2(kernel, act, weight, a_scale, w_scales, group_layout, out)
+        return _run_v2(kernel, act, weight, a_scale, w_scales, group_layout, out)
 
     quant._group_gemm = group_gemm
 
 
-def bind_moe(experts, kernels, *, w2_v2=False):
+def bind_moe(experts, kernels, *, w2_v2=False, adaptive=False):
     quant = experts._quant_method
     quant = getattr(quant, "old_quant_method", quant)
     if w2_v2:
@@ -118,7 +160,7 @@ def bind_moe(experts, kernels, *, w2_v2=False):
         )
 
         if isinstance(quant, IluW4A8NNMoEMethod):
-            _bind_nn_w2(quant)
+            _bind_nn_w2(quant, adaptive=adaptive)
             return
     bind = getattr(quant, "_bind_compute", None)
     if bind is None:
@@ -130,7 +172,7 @@ def bind_moe(experts, kernels, *, w2_v2=False):
         if kernels is not None and type(compute) is IxMMFP4FP8Backend:
             compute.run_standard = partial(_run, compute, kernels, compute.run_standard)
         elif w2_v2:
-            _bind_w2(compute)
+            _bind_w2(compute, adaptive=adaptive)
         return result
 
     # Weight finalization binds compute before communication captures it.

@@ -73,6 +73,7 @@ GLM-5.3 与 GLM-5.2 共用 GLM DSA 实现。ivcore30 上的 MTP 将残差相加�
 | 开关 | 默认值 | 生效条件与回退 |
 | --- | --- | --- |
 | `VLLM_ILU_V41_PREFILL_FP8_O_PROJ` | `0` | 在 Push-PD 的 P 端与 `VLLM_ILU_PREFILL_MHC_FUSE_300=1` 配合使用。纯 Prefill 超过 128 个 token、8 组且 WO-B 为逐通道 FP8 时可用 Tensor 接口。混合批次、需跨卡归约或缺少接口时保留原投影。 |
+| `VLLM_ILU_DSV41_PREFILL_ADAPTIVE_GEMM` | `0` | 需开启 `VLLM_ILU_W4A8_PREFILL_W2_V2`。仅 P 端完整 384 专家、top-6 的 NN W4A8 形状。按展开行数除以 6 估算 token 数，10496 到 10752（含边界）的 W13 使用 V2，恰好 2048 或 4096 的 W2 使用原 GEMM。其余形状保持原选择，原位 V4 打包的 W13 保留原路径。关闭后重启恢复原选择。 |
 | `VLLM_ILU_W4A8_PREFILL_W2_V2` | `0` | 仅 P 端 IxMM W4A8 的 NN 布局，W2 展开后至少 4096 行、输入 INT8 且输出 BF16。在线量化使用 NN 方法分配输出，计算后端复用已有输出缓冲区。旧版 IxMM 缺少 V2 符号时使用原 GEMM。 |
 | `DSV41_SERIAL_ENGRAM` | `0` | 启用 DP 共享内存且所有 rank 都同意时，按 rank 串行加载 Engram 的权重和缩放表。需串行注册的部署请显式设为 `1`。任一 rank 加载失败时整组终止。 |
 | `DSV41_FORCE_COLLECTIVE_EP` | `0` | 单机 EP8 五步 DSpark 满图默认按行数自动启用 P2P，其他配置需各 rank 显式设置 `VLLM_ILU_DSV41_EP_P2P=1`。任一 rank 将 `DSV41_FORCE_COLLECTIVE_EP` 设为 `1` 时整组回退到集合通信。 |

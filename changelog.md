@@ -14,6 +14,9 @@
 
 ### Added
 
+- 新增默认关闭的 `VLLM_ILU_DP_ADAPTIVE_PREFILL`，按全局负载缩短同步准入的推迟步数和替补等待时间。
+- DeepSeek-V4.1-Flash Producer 新增默认关闭的 `VLLM_ILU_DSV41_PREFILL_ADAPTIVE_GEMM`，在已启用 W2 V2 的基础上，按展开行数选择 W13/W2 的 IxMM 实现。
+
 - DeepSeek-V4.1-Flash (`deepseek_v41/ivcore30`) 新增 TG300 EP16/EP8 与独立 Producer 可选开关（均默认保持原有行为，设回默认值即可回退）：
   - `VLLM_ILU_DSV41_EP8_RELAY_MAX_ROWS`（默认 `192`，最小值 `192`，可设为 `256`）：EP8 relay 行数上限；启动时在各 rank 间协商取最小值，并在缺失 `ep_comm.relay_max_rows` 的旧库上自动钳制回 `192`。
   - `VLLM_ILU_DSV41_EP16_DISP_MAX_TOK`（默认 `16`，最小值 `1`）：EP16 direct P2P dispatch 行数上限；各 rank 初始化时协商取最小值并同步给在线 EPLB。

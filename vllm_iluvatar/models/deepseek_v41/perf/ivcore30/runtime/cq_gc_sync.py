@@ -112,7 +112,7 @@ def is_eligible(vllm_config) -> bool:
         and is_ivcore30()
         and is_ilu_dsv41_config(vllm_config)
         and parallel.data_parallel_size == 8
-        and scheduler.max_num_batched_tokens == 16384
+        and scheduler.max_num_batched_tokens >= 2048
     )
 
 

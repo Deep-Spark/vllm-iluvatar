@@ -1232,6 +1232,7 @@ def ilu_sparse_attn_indexer(
     if has_prefill:
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata is not None
+        candidate_topk = getattr(cache_layer, "prefill_candidate_topk", None)
         for chunk in prefill_metadata.chunks:
             if chunk.token_start == chunk.token_end:
                 continue
@@ -1276,6 +1277,27 @@ def ilu_sparse_attn_indexer(
                     group=candidate_block_size,
                     topk=topk_tokens,
                     decode=False,
+                ):
+                    continue
+            # The consumer may return True only after filling the entire chunk.
+            # On False, the regular indexer overwrites the whole chunk, including partial writes.
+            if (
+                candidate_topk is not None
+                and candidate_blocks is not None
+                and not candidate_write
+                and dcp_world_size == 1
+                and kv_scales is None
+            ):
+                rows = slice(chunk.token_start, chunk.token_end)
+                if candidate_topk(
+                    chunk,
+                    q[rows],
+                    kv_cache,
+                    weights[rows],
+                    candidate_blocks[rows],
+                    topk_indices_buffer[rows],
+                    block_size=candidate_block_size,
+                    topk=topk_tokens,
                 ):
                     continue
             _indexer_logits_and_topk(

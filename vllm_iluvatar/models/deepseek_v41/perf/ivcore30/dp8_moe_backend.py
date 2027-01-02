@@ -16,6 +16,9 @@ from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend i
     MoEComputeBackend,
     MoEWeightSpec,
 )
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_compact_replay import (
+    replay_gemm_rows,
+)
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 logger = init_logger(__name__)
@@ -78,7 +81,9 @@ def _w2_strip_gemm(
             backend=backend,
             mode=mode,
         )
-    if mode != 0:
+    # Match _group_gemm_fp4_ixmm's auto mode resolution: None -> 1 if m<=128 else 0.
+    resolved_mode = (1 if a.shape[0] <= 128 else 0) if mode is None else mode
+    if resolved_mode != 0:
         # The strided implementation is verified for the matrix path only.
         return ops.group_gemm_fp4(
             a=a,
@@ -88,7 +93,7 @@ def _w2_strip_gemm(
             group_layout=group_layout,
             output=output,
             backend=backend,
-            mode=mode,
+            mode=resolved_mode,
         )
     if (
         backend != "ixmm"
@@ -144,7 +149,47 @@ def get_p1_comm_ctx(
     return ctx
 
 
-def get_t3_ce_comm(dist_group, ep_comm, device: torch.device, max_chunk: int = 0):
+def resolve_replay_rs_widths(
+    t_glob: int, out_elem_sz: int, hidden: int = 5120
+) -> tuple[int, ...]:
+    """Select mode 3 W2 strip widths for a single full-width reduce-scatter."""
+    spec = dp8_getenv("DP8_REPLAY_RS_STRIPS", "legacy").strip() or "legacy"
+    if spec == "auto":
+        if hidden == 5120 and t_glob * 2048 * out_elem_sz >= 8_000_000:
+            return (2048, 3072)
+        if hidden == 5120 and t_glob * 2560 * out_elem_sz >= 4_500_000:
+            return (2560, 2560)
+        return (hidden,)
+    if spec == "legacy":
+        if hidden == 5120 and t_glob * 2048 * out_elem_sz >= 4_500_000:
+            return (2048, 3072)
+        return (hidden,)
+    try:
+        widths = tuple(int(v) for v in spec.split(","))
+    except ValueError as exc:
+        raise ValueError(f"Invalid DP8_REPLAY_RS_STRIPS={spec!r}") from exc
+    if (
+        not 1 <= len(widths) <= 4
+        or sum(widths) != hidden
+        or any(w <= 0 or w % 32 for w in widths)
+    ):
+        raise ValueError(
+            f"Invalid DP8_REPLAY_RS_STRIPS={spec!r}, expected 1 to 4 positive "
+            f"32-aligned widths totaling {hidden}"
+        )
+    if len(widths) == 1 or t_glob * min(widths) * out_elem_sz >= 4_500_000:
+        return widths
+    if hidden == 5120 and t_glob * 2048 * out_elem_sz >= 4_500_000:
+        return (2048, 3072)
+    return (hidden,)
+
+
+def get_t3_ce_comm(
+    dist_group,
+    ep_comm,
+    device: torch.device,
+    max_chunk: int = 0,
+):
     """Singleton Zero-SM 3-port 3D-Hypercube CE Pull AllGather communicator.
 
     Strictly follows CoreX 5.1.0 redlines:
@@ -188,11 +233,10 @@ def get_t3_ce_comm(dist_group, ep_comm, device: torch.device, max_chunk: int = 0
         max_strip_w = int(dp8_getenv("DP8_T3_RS2_MAX_WIDTH", "2048"))
         use_h1_fp32 = dp8_getenv("PREFILL_H1_RS2_FP32") == "1"
         hybrid = dp8_getenv("DP8_RS2_MIXED", "0")
-        max_rs2 = (
-            max_half * max_strip_w * (4 if use_h1_fp32 else 2)
-            if use_rs2 or use_h1_fp32 or hybrid in ("last", "all")
-            else 0
-        )
+        if use_rs2 or use_h1_fp32 or hybrid in ("last", "all"):
+            max_rs2 = max_half * max_strip_w * (4 if use_h1_fp32 else 2)
+        else:
+            max_rs2 = 0
         comm = HypercubeCECommunicator(
             gloo_pg=cpu_pg,
             max_ag_shard_bytes=max_half * 5184,
@@ -1652,6 +1696,406 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
 
         return rs_s, shared_out_tail
 
+    def run_compact_replay(
+        self,
+        *,
+        gathered_fp8: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        weights,
+        expert_map: torch.Tensor,
+        comm_ctx: dict,
+        device_group,
+        tile: int,
+        buf_comb: torch.Tensor,
+        comb_offset: int,
+        exact_mode: int,
+        rs_widths: tuple[int, ...] | None,
+        output_dtype: torch.dtype = torch.bfloat16,
+        raw_sizes: list[int] | None = None,
+        rank: int = 0,
+        shared_out_pre: torch.Tensor | None = None,
+        trim_gemm: bool = False,
+        shared_ready: torch.cuda.Event | None = None,
+    ) -> list[torch.Tensor]:
+        """Single-pass zero-extra-HBM Compact EP MoE for L20-39 bounded replay.
+
+        Reuses L0-19's already-allocated ``p1_comb``, ``p1_rs``, ``s``, and
+        ``dp8_fast_ops`` scratch buffers with mathematically disjoint lifetimes:
+          - Phase A: gathered_fp8 [0..comb_offset] -> q [comb_offset..]
+          - Phase B: q [comb_offset..off_q] -> intermediate [off_q..]
+          - Phase C: intermediate [off_q..] -> q2 [0..off_q2] (off_q2 < comb_offset + q)
+          - Phase D: q2 [0..off_q2], comb_s [off_q2..off_c], g2_i [off_c..]
+        Zero dynamic allocations, zero ``.item()`` host sync, zero overflow risk
+        (``rows == numel``), and exact-arithmetic SwiGLU + collective overlap.
+        """
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
+            moe_ep_group_layout_fast,
+            moe_expand_input_fast,
+            swiglu_fp8_devrows,
+            swiglu_limit_dynamic_scaled_fp8_valid_persistent,
+        )
+
+        device = gathered_fp8.device
+        t_glob = gathered_fp8.shape[0]
+        topk = topk_ids.shape[-1]
+        numel = topk_ids.numel()
+        rows = numel
+        strips = get_w2_strips(weights)
+        assert strips is not None
+
+        compute_stream = torch.cuda.current_stream(device)
+        comm_stream = comm_ctx["stream"]
+        ev_c = comm_ctx["ev_c"]
+        ev_rs = comm_ctx["ev_rs"]
+
+        inverse = dp8_fast_ops.get_scratch(
+            device, "moe_s2d", (t_glob, topk), torch.int32
+        )
+        order = dp8_fast_ops.get_scratch(device, "moe_d2s", (numel,), torch.int32)
+        layout = dp8_fast_ops.get_scratch(
+            device, "moe_layout", (self.local_num_experts, 3), torch.int32
+        )
+        total_rows_dev = dp8_fast_ops.get_scratch(
+            device, "moe_total_rows", (1,), torch.int32
+        )
+        layout_ws = dp8_fast_ops.get_scratch(
+            device, "moe_layout_ws", (128 * self.local_num_experts,), torch.int32
+        )
+        # Non-exact mode uses the device row count. Exact modes use the
+        # validity mask so their activation and reduction order stay stable.
+        use_devrows = exact_mode == 0
+        _ids_c = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
+        _emap_c = expert_map if expert_map.is_contiguous() else expert_map.contiguous()
+        moe_ep_group_layout_fast(
+            _ids_c,
+            _emap_c,
+            inverse,
+            order,
+            layout,
+            total_rows_dev,
+            layout_ws,
+            int(expert_map.numel()),
+            int(self.local_num_experts),
+            not use_devrows,
+            rows,
+        )
+
+        padded_k = DP8MoEExtension._w2_padded_k(weights)
+        w13_k = self.config.w13_k
+        w13_n = 2 * self.intermediate
+        fp8_w = max(padded_k, self.intermediate)
+        out_elem_sz = 2 if output_dtype in (torch.bfloat16, torch.float16) else 4
+        gemm_mode = self._decode_mode(rows, self.hidden, topk)
+
+        buf_s = _CompactArena.get_storage(
+            device, "s", rows * 4 + 4096, align=1024 * 1024
+        )
+        buf_rs = _CompactArena.get_storage(
+            device,
+            "p1_rs",
+            tile * self.hidden * out_elem_sz + 8192,
+            align=1024 * 1024,
+        )
+
+        # Phase A: Expand packed FP8 input (skips ~87.5% non-local routes!)
+        q, off_q = _CompactArena.view_at(
+            buf_comb, comb_offset, (rows, w13_k), self.activation_dtype
+        )
+        scale, _ = _CompactArena.view_at(buf_s, 0, (rows,), torch.float32)
+        moe_expand_input_fast(
+            gathered_fp8.view(torch.int8),
+            inverse.view(t_glob, topk),
+            q.view(torch.int8),
+            scale,
+            int(self.hidden),
+            int(self.hidden),
+        )
+
+        # Phase B: Compact W13 GEMM
+        intermediate, _ = _CompactArena.view_at(
+            buf_comb, off_q, (rows, w13_n), output_dtype
+        )
+        # Keep the arena offsets, activation and gather at padded capacity.
+        gemm_rows = rows
+        if trim_gemm:
+            gemm_rows = replay_gemm_rows(
+                rows,
+                raw_sizes,
+                topk,
+                decode_limit=_V41_DECODE["max_rows"],
+                exact_mode=exact_mode,
+                gemm_mode=gemm_mode,
+            )
+        if gemm_rows < rows:
+            q, scale = q[:gemm_rows], scale[:gemm_rows]
+        self.gemm(
+            weights,
+            q,
+            scale,
+            "w13",
+            layout,
+            intermediate[:gemm_rows] if gemm_rows < rows else intermediate,
+            mode=gemm_mode,
+        )
+        del q, scale
+
+        # Phase C: Compact SwiGLU + dynamic FP8 quant
+        # Guarantee zero overlap with `intermediate` (which starts at off_q >= comb_offset + rows * w13_k).
+        assert rows * fp8_w <= off_q
+        q2, off_q2 = _CompactArena.view_at(
+            buf_comb, 0, (rows, fp8_w), self.activation_dtype
+        )
+        s2, _ = _CompactArena.view_at(buf_s, 0, (rows,), torch.float32)
+        if not use_devrows:
+            swiglu_limit_dynamic_scaled_fp8_valid_persistent(
+                intermediate,
+                order[:rows],
+                float(self.limit),
+                fp8_output=q2,
+                output_scales=s2,
+            )
+        else:
+            swiglu_fp8_devrows(
+                intermediate,
+                order[:rows],
+                total_rows_dev,
+                q2,
+                s2,
+                float(self.limit),
+            )
+        del intermediate
+        if q2.shape[-1] < padded_k:
+            q2 = torch.nn.functional.pad(q2, (0, padded_k - q2.shape[-1]))
+        # The first consumer of the shared output is in the W2/gather stage.
+        if shared_ready is not None:
+            compute_stream.wait_event(shared_ready)
+        # Phase D: W2 + Gather overlapped with async collective
+        topk_w_f32 = (
+            topk_weights
+            if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
+            else topk_weights.float().contiguous()
+        )
+        active_n_strips = None
+        if exact_mode == 2:
+            active_n_strips = strips
+        elif exact_mode == 3:
+            assert rs_widths is not None
+            if (
+                len(rs_widths) == len(strips)
+                and tuple(s[3] for s in strips) == rs_widths
+            ):
+                active_n_strips = strips
+                logger.info_once(
+                    "DP8_REPLAY_3STRIP_CONTIG_ACTIVE widths=%s t_glob=%d",
+                    rs_widths,
+                    t_glob,
+                )
+            elif (
+                len(rs_widths) >= 2
+                and weights.w2_weight is not None
+                and weights.w2_weight_scale is not None
+            ):
+                w2_full = weights.w2_weight
+                s2_full = weights.w2_weight_scale
+                dyn_strips = []
+                col_off = 0
+                for width in rs_widths:
+                    dyn_strips.append(
+                        (
+                            w2_full[:, :, col_off : col_off + width],
+                            s2_full[:, :, col_off : col_off + width],
+                            col_off,
+                            width,
+                        )
+                    )
+                    col_off += width
+                active_n_strips = dyn_strips
+        if exact_mode == 2 and active_n_strips is not None:
+            c_off = off_q2
+            comb_s = []
+            rs_s = []
+            r_off = 0
+            for _, _, _, width in active_n_strips:
+                c_i, c_off = _CompactArena.view_at(
+                    buf_comb, c_off, (t_glob, width), output_dtype
+                )
+                rs_i, r_off = _CompactArena.view_at(
+                    buf_rs, r_off, (tile, width), output_dtype
+                )
+                comb_s.append(c_i)
+                rs_s.append(rs_i)
+            if gemm_rows < rows:
+                q2, s2 = q2[:gemm_rows], s2[:gemm_rows]
+            for i, (w_s, s_s, off, width) in enumerate(active_n_strips):
+                g2_i, _ = _CompactArena.view_at(
+                    buf_comb, c_off, (rows, width), output_dtype
+                )
+                _w2_strip_gemm(
+                    a=q2,
+                    scale_a=s2,
+                    weight=w_s,
+                    scale_weight=s_s,
+                    group_layout=layout,
+                    output=g2_i[:gemm_rows] if gemm_rows < rows else g2_i,
+                    backend="ixmm",
+                    mode=gemm_mode,
+                )
+                ops.moe_gather_output_reduce_sum(
+                    g2_i,
+                    topk_w_f32,
+                    inverse,
+                    output=comb_s[i],
+                    extra_residual=None,
+                    scaling_factor=self.output_scale,
+                )
+                if shared_out_pre is not None:
+                    n_pre = shared_out_pre.shape[0]
+                    comb_s[i][rank * tile : rank * tile + n_pre].add_(
+                        shared_out_pre[:, off : off + width]
+                    )
+                ev_c[i].record(compute_stream)
+                comm_stream.wait_event(ev_c[i])
+                with torch.cuda.stream(comm_stream):
+                    torch.distributed.reduce_scatter_tensor(
+                        rs_s[i], comb_s[i], group=device_group, async_op=True
+                    ).wait()
+                ev_rs[i].record(comm_stream)
+            del q2, s2
+            for i in range(len(active_n_strips)):
+                compute_stream.wait_event(ev_rs[i])
+            return rs_s
+        if exact_mode in (1, 3):
+            comb_full, c_off = _CompactArena.view_at(
+                buf_comb, off_q2, (t_glob, self.hidden), output_dtype
+            )
+            use_full_w2_exact = (
+                exact_mode == 3
+                and active_n_strips is None
+                and weights.w2_weight is not None
+                and weights.w2_weight_scale is not None
+            )
+            trim_w2 = exact_mode == 3 and gemm_rows < rows
+            if trim_w2:
+                q2, s2 = q2[:gemm_rows], s2[:gemm_rows]
+            if use_full_w2_exact:
+                g2_full, _ = _CompactArena.view_at(
+                    buf_comb, c_off, (rows, self.hidden), output_dtype
+                )
+                self.gemm(
+                    weights,
+                    q2,
+                    s2,
+                    "w2",
+                    layout,
+                    g2_full[:gemm_rows] if trim_w2 else g2_full,
+                    mode=gemm_mode,
+                )
+                ops.moe_gather_output_reduce_sum(
+                    g2_full,
+                    topk_w_f32,
+                    inverse,
+                    output=comb_full,
+                    extra_residual=None,
+                    scaling_factor=self.output_scale,
+                )
+                del g2_full
+            else:
+                w2_strips = active_n_strips if active_n_strips is not None else strips
+                for w_s, s_s, off, width in w2_strips:
+                    g2_i, _ = _CompactArena.view_at(
+                        buf_comb, c_off, (rows, width), output_dtype
+                    )
+                    _w2_strip_gemm(
+                        a=q2,
+                        scale_a=s2,
+                        weight=w_s,
+                        scale_weight=s_s,
+                        group_layout=layout,
+                        output=g2_i[:gemm_rows] if trim_w2 else g2_i,
+                        backend="ixmm",
+                        mode=gemm_mode,
+                    )
+                    ops.moe_gather_output_reduce_sum(
+                        g2_i,
+                        topk_w_f32,
+                        inverse,
+                        output=comb_full[:, off : off + width],
+                        extra_residual=None,
+                        scaling_factor=self.output_scale,
+                    )
+            del q2, s2
+            if shared_out_pre is not None:
+                n_pre = shared_out_pre.shape[0]
+                comb_full[rank * tile : rank * tile + n_pre].add_(shared_out_pre)
+            rs_full, _ = _CompactArena.view_at(
+                buf_rs, 0, (tile, self.hidden), output_dtype
+            )
+            ev_c[0].record(compute_stream)
+            comm_stream.wait_event(ev_c[0])
+            with torch.cuda.stream(comm_stream):
+                torch.distributed.reduce_scatter_tensor(
+                    rs_full, comb_full, group=device_group, async_op=True
+                ).wait()
+            ev_rs[0].record(comm_stream)
+
+            compute_stream.wait_event(ev_rs[0])
+            return [rs_full]
+        # Mode 0 reduces in increasing strip-width order.
+        comb_s = []
+        rs_s = []
+        c_off = off_q2
+        r_off = 0
+        for _, _, _, width in strips:
+            cs, c_off = _CompactArena.view_at(
+                buf_comb, c_off, (t_glob, width), output_dtype
+            )
+            rs, r_off = _CompactArena.view_at(
+                buf_rs, r_off, (tile, width), output_dtype
+            )
+            comb_s.append(cs)
+            rs_s.append(rs)
+
+        order_h1 = sorted(range(len(strips)), key=lambda i: strips[i][3])
+        for i in order_h1:
+            w_s, s_s, _, width = strips[i]
+            g2_i, _ = _CompactArena.view_at(
+                buf_comb, c_off, (rows, width), output_dtype
+            )
+            _w2_strip_gemm(
+                a=q2,
+                scale_a=s2,
+                weight=w_s,
+                scale_weight=s_s,
+                group_layout=layout,
+                output=g2_i,
+                backend="ixmm",
+                mode=gemm_mode,
+            )
+            ops.moe_gather_output_reduce_sum(
+                g2_i,
+                topk_w_f32,
+                inverse,
+                output=comb_s[i],
+                extra_residual=None,
+                scaling_factor=self.output_scale,
+            )
+            ev_c[i].record(compute_stream)
+            comm_stream.wait_event(ev_c[i])
+            with torch.cuda.stream(comm_stream):
+                torch.distributed.reduce_scatter_tensor(
+                    rs_s[i], comb_s[i], group=device_group, async_op=True
+                ).wait()
+            ev_rs[i].record(comm_stream)
+
+        del q2, s2
+
+        for i in range(len(strips)):
+            compute_stream.wait_event(ev_rs[i])
+
+        return rs_s
+
     def run_standard(
         self,
         x,
@@ -1983,6 +2427,7 @@ class DP8MoEExtension:
     run_standard = IxMMFP4FP8Backend.run_standard
     run_batched = IxMMFP4FP8Backend.run_batched
     run_compact_nsplit_rs = IxMMFP4FP8Backend.run_compact_nsplit_rs
+    run_compact_replay = IxMMFP4FP8Backend.run_compact_replay
     run_t3_ce_2half_rs = IxMMFP4FP8Backend.run_t3_ce_2half_rs
 
 

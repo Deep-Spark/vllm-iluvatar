@@ -589,6 +589,8 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_INDEXER_FAST_META: bool = False
     VLLM_ILU_V41_SWA_FAST_META: bool = False
     VLLM_ILU_V41_STAGED_WRITE_OPT: bool = False
+    VLLM_ILU_V41_DECODER_REPLAY: bool = False
+    VLLM_ILU_V41_DECODER_REPLAY_KEEP: int | None = None
     VLLM_ILU_ASYNC_DETOKENIZER: bool = False
     VLLM_ILU_API_REUSEPORT: bool = False
     VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION: bool = True
@@ -997,6 +999,14 @@ def _dsv41_perf_subswitch(reader: Callable[[], bool | None]) -> Callable[[], boo
         return arch.is_ivcore30() and bool(_dsv41_perf_enabled()) and bool(reader())
 
     return read
+
+
+_v41_decoder_replay = _dsv41_perf_subswitch(
+    _bool_reader("VLLM_ILU_V41_DECODER_REPLAY", "0")
+)
+_v41_replay_keep = _int_reader(
+    "VLLM_ILU_V41_DECODER_REPLAY_KEEP", None, raise_error=True
+)
 
 
 _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
@@ -1485,6 +1495,10 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_V41_SWA_FAST_META": _dsv41_perf_subswitch(
         _bool_reader("VLLM_ILU_V41_SWA_FAST_META", "0")
+    ),
+    "VLLM_ILU_V41_DECODER_REPLAY": _v41_decoder_replay,
+    "VLLM_ILU_V41_DECODER_REPLAY_KEEP": lambda: (
+        _v41_replay_keep() if _v41_decoder_replay() else None
     ),
     "VLLM_ILU_V41_STAGED_WRITE_OPT": _dsv41_perf_subswitch(
         _bool_reader("VLLM_ILU_V41_STAGED_WRITE_OPT", "0")

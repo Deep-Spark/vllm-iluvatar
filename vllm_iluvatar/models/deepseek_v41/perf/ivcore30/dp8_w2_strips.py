@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+import re
+
 import torch
 
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
+
+from ...replay_policy import compact_replay_moe_enabled
+from .dp8_compact_replay import replay_collective_mode
 
 
 def prepare_w2_strips(method, layer) -> None:
@@ -45,13 +50,31 @@ def prepare_w2_strips(method, layer) -> None:
         large_budget and dp8_getenv("DP8_LARGE_TWO_STRIPS") == "1"
     ) or small_mode == "two":
         nsplit, widths_text = 2, "2048,3072"
+
+    # Keep a full W2 backing store for mode 3. Pre-create the common
+    # views and let replay select other widths from the same storage.
+    layer_name = getattr(layer, "layer_name", "") or ""
+    m_layer = re.search(r"\.layers\.(\d+)\.", layer_name)
+    layer_idx = int(m_layer.group(1)) if m_layer is not None else -1
+    if (
+        layer_idx >= 20
+        and compact_replay_moe_enabled(vllm_config)
+        and replay_collective_mode() == 3
+    ):
+        split_requested = True
+        if budget <= 4096:
+            nsplit, widths_text, shared_weight = 1, "5120", True
+        else:
+            nsplit, widths_text, shared_weight = 2, "2048,3072", True
+
     widths = tuple(int(value) for value in widths_text.split(","))
     if nsplit and (nsplit, widths) not in (
+        (1, (5120,)),
         (3, (2048, 1792, 1280)),
         (2, (2048, 3072)),
     ):
         raise ValueError("Unsupported DP8 prefill W2 strip widths")
-    if split_requested and nsplit in (2, 3):
+    if split_requested and nsplit in (1, 2, 3):
         from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
 
         compact_enabled = dp8_fast_ops.compact_moe_enabled()
@@ -59,7 +82,7 @@ def prepare_w2_strips(method, layer) -> None:
         compact_enabled = False
     if (
         compact_enabled
-        and nsplit in (2, 3)
+        and nsplit in (1, 2, 3)
         and method.moe.moe_parallel_config.all2all_backend == "allgather_reducescatter"
         and method.selection.name == "ixmm_fp4fp8"
         and method._runtime_weights is not None

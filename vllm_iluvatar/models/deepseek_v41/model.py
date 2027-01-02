@@ -87,6 +87,8 @@ from vllm_iluvatar.models.deepseek_v41.engram import (
 )
 from vllm_iluvatar.models.deepseek_v41.pp_plan import build_rank_plan, local_kv_source
 
+from .replay_policy import compact_replay_moe_enabled
+
 
 def _dp8_perf_active() -> bool:
     return is_ivcore30() and bool(ilu_envs.VLLM_ILU_DSV41_PERF)
@@ -249,6 +251,14 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         self._pair_8k = False
         self._plan_4k = ""
         self._small_bound = 0
+        self._compact_replay_moe = compact_replay_moe_enabled(vllm_config)
+        self._replay_exact_mode = 1
+        if self._compact_replay_moe:
+            from .perf.ivcore30.dp8_compact_replay import replay_collective_mode
+
+            self._replay_exact_mode = replay_collective_mode()
+        self._trim_replay_2k = False
+        self._replay_shared_aux = False
         self._small_full = False
         self._prefetch_small_layout = False
         self._prefetch_mid_layout = False
@@ -278,10 +288,12 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             )
             if budget == 2048:
                 self._small_bound = int(dp8_getenv("DP8_2K_BOUND_PERCENT", "0"))
+                self._trim_replay_2k = dp8_getenv("DP8_2K_REPLAY_TRIM_GEMM") == "1"
             self._small_full = (
                 budget <= 2560 and dp8_getenv("DP8_SMALL_W2_MODE") == "full"
             )
             if budget == 16384:
+                self._replay_shared_aux = dp8_getenv("DP8_16K_REPLAY_SHARED_AUX") == "1"
                 self._fixed_pct = int(dp8_getenv("DP8_16K_FIXED_ROW_CAP_PCT", "0"))
                 self._row_census_layer = extract_layer_index(prefix)
                 self._preserve_row_arena = bool(self._fixed_pct)
@@ -351,12 +363,22 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
-            self.shared_experts.fuse_prefill_activation = (
+            fuse_prefill_activation = (
                 tp_size == 1
                 and vllm_config.lora_config is None
                 and vllm_config.kv_transfer_config is not None
                 and vllm_config.kv_transfer_config.kv_role == "kv_producer"
             )
+            if fuse_prefill_activation and _dp8_perf_active():
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.policy import (
+                    is_tg300_dp8_offload_producer,
+                )
+
+                # The certified DP8/EP8 offload prefill keeps the shared-expert
+                # SwiGLU that produced its reference logits. Mainline fusion stays
+                # enabled for the other KV-producer prefill shapes.
+                fuse_prefill_activation = not is_tg300_dp8_offload_producer(vllm_config)
+            self.shared_experts.fuse_prefill_activation = fuse_prefill_activation
 
         from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
             IluW4A8NNMoEMethod,
@@ -549,7 +571,15 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             nsplit = len([x for x in widths_env.split(",") if x.strip()])
         else:
             nsplit = int(nsplit_raw) if nsplit_raw else 3
-        if nsplit not in (2, 3) or shared_gate_up_input is not None:
+        regular_split = nsplit in (2, 3)
+        if shared_gate_up_input is not None or (
+            not regular_split
+            and not (
+                self._compact_replay_moe
+                and self._replay_exact_mode == 3
+                and getattr(ctx, "_dp8_replay_tail", False)
+            )
+        ):
             _flush_h1_mhc()
             return super().forward_dp_ep_naive(
                 hidden_states, input_ids, shared_gate_up_input
@@ -606,7 +636,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         # Pre-initialize T3 CE IPC ring during profile_run (before determine_available_memory
         # sizes KV cache), so vLLM accounts for the 324 MiB CE IPC + peer mappings up front
         # and Chunk 1 has zero lazy-init stall. All 8 DP ranks enter forward_dp_ep_naive in lockstep.
-        if dp8_getenv("DP8_T3_CE_AG", "0") == "1":
+        if regular_split and dp8_getenv("DP8_T3_CE_AG", "0") == "1":
             _dg = get_dp_group()
             _ec = getattr(_dg, "device_communicator", None)
             if (
@@ -657,15 +687,47 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 sizes = None
             else:
                 sizes = raw_sizes
+        if not regular_split and sizes is not None:
+            _flush_h1_mhc()
+            return super().forward_dp_ep_naive(
+                hidden_states, input_ids, shared_gate_up_input
+            )
         if sizes is None:
             _flush_h1_mhc()
+            if (
+                self._compact_replay_moe
+                and getattr(ctx, "_dp8_replay_tail", False)
+                and raw_sizes is not None
+                and len(raw_sizes) == 8
+                and min(raw_sizes) >= 1
+                and max(raw_sizes) <= 1024
+                and dp8_fast_ops.compact_moe_enabled()
+            ):
+                dist_group = get_dp_group()
+                if getattr(dist_group, "device_group", None) is not None:
+                    return self._dp8_forward_replay_compact(
+                        hidden_states=hidden_states,
+                        input_ids=input_ids,
+                        raw_sizes=raw_sizes,
+                        strips=strips,
+                        compute=compute,
+                        runtime_weights=runtime_weights,
+                        dist_group=dist_group,
+                        gate_pad=getattr(ctx, "_dp8_replay_gate_pad", None),
+                    )
             if (
                 raw_sizes is not None
                 and sum(raw_sizes) >= 4096
                 and not getattr(self, "_preserve_row_arena", False)
-                and _CompactArena._cache
+                and any(k[0] == hidden_states.device for k in _CompactArena._cache)
             ):
+                synced = getattr(ctx, "_dp8_fallback_synced", False)
+                if not synced:
+                    torch.cuda.current_stream(hidden_states.device).synchronize()
                 _CompactArena.clear_device(hidden_states.device)
+                if not synced:
+                    torch.cuda.empty_cache()
+                    ctx._dp8_fallback_synced = True
             return super().forward_dp_ep_naive(
                 hidden_states, input_ids, shared_gate_up_input
             )
@@ -1723,6 +1785,266 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             )
         return final_out
 
+    def _dp8_forward_replay_compact(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        raw_sizes: list[int],
+        strips,
+        compute,
+        runtime_weights,
+        dist_group,
+        gate_pad: torch.Tensor | None = None,
+    ):
+        import ixformer.inference.functions as ops
+
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
+            DP8MoEExtension,
+            _CompactArena,
+            get_p1_comm_ctx,
+            resolve_replay_rs_widths,
+        )
+
+        runner = self.experts
+        org_shape = hidden_states.shape
+        hs = hidden_states.reshape(-1, 5120).contiguous()
+        flat_input_ids = self._flatten_input_ids_for_moe(input_ids, org_shape)
+        t_local = hs.shape[0]
+        assert t_local == raw_sizes[dist_group.rank_in_group]
+        tile = max(raw_sizes)
+        t_glob = tile * 8
+        padded = t_local < tile
+        device = hs.device
+
+        runner.routed_experts._ensure_moe_quant_config_init()
+        gate = runner.gate if runner.gate is not None else self.gate
+        gate_input = hs
+        if gate_pad is not None and t_local <= 512 < sum(raw_sizes):
+            gate_input = gate_pad
+            gate_input[:t_local].copy_(hs)
+        logits, _ = gate(gate_input)
+        if gate_input is not hs:
+            logits = logits[:t_local]
+        self._dp8_route_sizes = tuple(raw_sizes)
+        self._dp8_route_source_rank = dist_group.rank_in_group
+        try:
+            weights, ids = runner.router.select_experts(
+                hidden_states=hs,
+                router_logits=logits,
+                topk_indices_dtype=torch.int32,
+                input_ids=self._router_input_ids(runner, flat_input_ids),
+            )
+        finally:
+            self._dp8_route_sizes = None
+            self._dp8_route_source_rank = -1
+        shared_experts = runner.shared_experts
+        shared_fn = shared_experts._layer if shared_experts is not None else None
+        emit_sh_pq = (
+            dp8_fast_ops.FAST_SHARED_PREQUANT
+            and t_local > 16
+            and shared_fn is not None
+            and getattr(getattr(shared_fn, "gate_up_proj", None), "weight", None)
+            is not None
+            and shared_fn.gate_up_proj.weight.dtype == torch.float8_e4m3fn
+        )
+
+        # Mode 3 uses strip widths for W2 GEMM and arena sizing. The backend
+        # fills the full output by column, then performs one full-width
+        # reduction to avoid changing the BF16 accumulation order across strips.
+        exact_mode = self._replay_exact_mode
+        out_elem_sz = hs.element_size()
+        rs_widths = (
+            resolve_replay_rs_widths(t_glob, out_elem_sz, 5120)
+            if exact_mode == 3
+            else None
+        )
+        has_full_w2 = (
+            runtime_weights.w2_weight is not None
+            and runtime_weights.w2_weight_scale is not None
+        )
+        max_sw = (
+            max(rs_widths)
+            if rs_widths and has_full_w2
+            else max(w for _, _, _, w in strips)
+        )
+        rows = t_glob * 6
+        w13_k = compute.config.w13_k
+        w13_n = 2 * compute.intermediate
+        fp8_w = max(DP8MoEExtension._w2_padded_k(runtime_weights), compute.intermediate)
+        comb_offset = ((t_glob * 5184 + 255) // 256) * 256
+        peak_b = comb_offset + rows * (w13_k + w13_n * out_elem_sz) + 16384
+        peak_d = (
+            rows * fp8_w
+            + t_glob * 5120 * out_elem_sz
+            + rows * max_sw * out_elem_sz
+            + 16384
+        )
+        buf_comb = _CompactArena.get_storage(device, "p1_comb", max(peak_b, peak_d))
+
+        comm_ctx = get_p1_comm_ctx(device, priority=-1)
+        compute_stream = torch.cuda.current_stream(device)
+        comm_stream = comm_ctx["stream"]
+        gathered, _ = _CompactArena.view_at(buf_comb, 0, (t_glob, 5184), torch.int8)
+        packet, _ = _CompactArena.view_at(
+            buf_comb, comb_offset, (tile, 5184), torch.int8
+        )
+
+        if emit_sh_pq:
+            q_sh = dp8_fast_ops.get_scratch(
+                device, "t3_q_sh", (t_local, 5120), torch.float8_e4m3fn
+            )
+            s_sh = dp8_fast_ops.get_scratch(
+                device, "t3_s_sh", (t_local,), torch.float32
+            )
+        else:
+            q_sh = None
+            s_sh = None
+
+        _w_f32 = (
+            weights
+            if (weights.dtype == torch.float32 and weights.is_contiguous())
+            else weights.float().contiguous()
+        )
+        _ids_i32 = (
+            ids
+            if (ids.dtype == torch.int32 and ids.is_contiguous())
+            else ids.int().contiguous()
+        )
+        ops.moe_ep_pack_fp8_routed(
+            hs,
+            _w_f32,
+            _ids_i32,
+            pack_out=packet[:t_local],
+            emit_shared_prequant=emit_sh_pq,
+            q_shared_out=q_sh,
+            s_shared_out=s_sh,
+        )
+        if padded:
+            tail = packet[t_local:]
+            tail.zero_()
+            tail[:, 5120 + 16 + 4 * 6 : 5120 + 16 + 8 * 6].fill_(-1)
+
+        comm_ctx["ev_pack"].record(compute_stream)
+        comm_stream.wait_event(comm_ctx["ev_pack"])
+        with torch.cuda.stream(comm_stream):
+            torch.distributed.all_gather_into_tensor(
+                gathered, packet, group=dist_group.device_group, async_op=True
+            ).wait()
+        comm_ctx["ev_ag"].record(comm_stream)
+
+        # Always run the complete shared expert before the first reduction.
+        shared_out = None
+        shared_ready = None
+        if shared_fn is not None:
+
+            def _run_shared_with_pq(x_in, q_in, s_in):
+                if q_in is not None and s_in is not None:
+                    register_activation_prequant(x_in, q_in, s_in)
+                    try:
+                        return shared_fn(x_in)
+                    finally:
+                        unregister_activation_prequant(x_in)
+                return shared_fn(x_in)
+
+            if (
+                self._replay_shared_aux
+                and exact_mode == 3
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from .perf.ivcore30.dp8_compact_replay import run_shared_aux
+
+                shared_out, shared_ready = run_shared_aux(
+                    comm_ctx, compute_stream, _run_shared_with_pq, hs, q_sh, s_sh
+                )
+            else:
+                shared_out = _run_shared_with_pq(hs, q_sh, s_sh)
+
+        deferred_cb = getattr(self, "_pending_deferred_mhc_cb", None)
+        self._pending_deferred_mhc_cb = None
+        if deferred_cb is not None:
+            deferred_cb()
+
+        compute_stream.wait_event(comm_ctx["ev_ag"])
+        g_weights, g_ids = ops.moe_ep_unpack_fp8_routed_meta(gathered, 5120, 6)
+
+        # Mode 0 adds shared output locally after RS. Exact modes add it
+        # only to this rank's rows before RS, preserving the reduction order.
+        self._defer_h1_wait = False
+        rs_s = DP8MoEExtension.run_compact_replay(
+            compute,
+            gathered_fp8=gathered.view(torch.float8_e4m3fn),
+            topk_weights=g_weights,
+            topk_ids=g_ids,
+            weights=runtime_weights,
+            expert_map=runner.routed_experts.expert_map,
+            comm_ctx=comm_ctx,
+            device_group=dist_group.device_group,
+            tile=tile,
+            buf_comb=buf_comb,
+            comb_offset=comb_offset,
+            output_dtype=hs.dtype,
+            exact_mode=exact_mode,
+            rs_widths=rs_widths,
+            raw_sizes=raw_sizes,
+            rank=dist_group.rank_in_group,
+            shared_out_pre=shared_out if exact_mode >= 1 else None,
+            trim_gemm=self._trim_replay_2k,
+            shared_ready=shared_ready,
+        )
+        if exact_mode >= 1:
+            shared_out = None
+        if padded:
+            rs_s = [s[:t_local] for s in rs_s]
+
+        if not getattr(self, "_dp8_replay_compact_logged", False):
+            self._dp8_replay_compact_logged = True
+            logger.info(
+                "DP8_REPLAY_COMPACT_MOE_ACTIVE layer=%s sizes=%s tile=%d padded=%s exact_mode=%d",
+                runner.layer_name,
+                tuple(raw_sizes),
+                tile,
+                padded,
+                exact_mode,
+            )
+
+        if len(rs_s) == 1 and not (
+            dp8_fast_ops.FAST_MHC_STRIPS
+            and t_local > 16
+            and getattr(runner, "zero_expert_num", 0) == 0
+            and len(org_shape) == 2
+        ):
+            rs_full = rs_s[0]
+            final_out = torch.empty((t_local, 5120), device=device, dtype=hs.dtype)
+            if shared_out is not None:
+                torch.add(rs_full, shared_out, out=final_out)
+            else:
+                final_out.copy_(rs_full)
+            return runner._maybe_add_zero_expert_output(final_out).view(org_shape)
+
+        result = dp8_fast_ops.FfnStripOutput(
+            rs_strips=rs_s,
+            shared0=shared_out,
+            shared1=None,
+            t_split=t_local,
+            t_local=t_local,
+            hidden=5120,
+            org_shape=org_shape,
+            dtype=hs.dtype,
+            device=device,
+        )
+        if (
+            dp8_fast_ops.FAST_MHC_STRIPS
+            and 1 <= len(rs_s) <= 4
+            and t_local > 16
+            and getattr(runner, "zero_expert_num", 0) == 0
+            and len(org_shape) == 2
+        ):
+            return result
+        return runner._maybe_add_zero_expert_output(result.materialize()).view(
+            org_shape
+        )
+
     def _dp8_agrs_routed_experts(
         self, hidden_states, input_ids, ctx, dist_group, sizes
     ):
@@ -2100,6 +2422,36 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         )
         return post_out, comb_out, pre_out
 
+    def _refresh_empty_replay_source(
+        self, scoped, rows, x, positions, pre, post, mix, residual
+    ):
+        # The compact BF16 path rounds its norm and K projections at the
+        # compact batch shape. Its writes are observable by later requests.
+        with override_forward_context(scoped):
+            x, positions, pre, post, mix, residual = [
+                t.index_select(0, rows)
+                for t in (x, positions, pre, post, mix, residual)
+            ]
+            residual, sumsq = mhc.hc_post_sqrsum(x, residual, post, mix)
+            _, _, h, _, quant, scales = self._hc_pre_mixes(
+                residual,
+                "attn",
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                pre,
+                sumsq,
+                self.attn_norm,
+                want_fp8=self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn,
+            )
+            if quant is not None:
+                register_activation_prequant(h, quant, scales)
+            try:
+                self.attn.refresh_empty_replay_keys(h, positions)
+            finally:
+                if quant is not None:
+                    unregister_activation_prequant(h)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -2121,26 +2473,49 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         except AssertionError:
             valid_prefix = None
 
-        is_strips = isinstance(x, dp8_fast_ops.FfnStripOutput)
-        t_cur = x.t_local if is_strips else x.shape[0]
-        x_dtype = x.dtype
-        x_device = x.device
+        _pending_pre = getattr(self, "_pending_compact_pre_attn", None)
+        if _pending_pre is not None:
+            self._pending_compact_pre_attn = None
 
-        use_fast_mhc = (
-            dp8_fast_ops.FAST_MHC
-            and t_cur > 16
-            and x_dtype == torch.bfloat16
-            and self.hc_mult == 4
-            and self.hidden_size % 2 == 0
-            and valid_prefix is None
-            and not self._fuse_attn_allreduce_post
-            and self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn
-            and not torch.cuda.is_current_stream_capturing()
-        )
+        if _pending_pre is not None and not cache_only:
+            residual, sqrsum, h, h_fp8, h_scale = _pending_pre
+            t_cur = h.shape[0]
+            x_dtype = h.dtype
+            x_device = h.device
+            use_fast_mhc = True
+            split_attn_done = False
+            _t0_pre_ag0 = 0
+            attn_post, attn_comb, attn_pre = self._run_mhc_mix_sinkhorn(
+                residual,
+                "attn",
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                sqrsum,
+            )
+            _fast_mhc_precomputed = True
+        else:
+            is_strips = isinstance(x, dp8_fast_ops.FfnStripOutput)
+            t_cur = x.t_local if is_strips else x.shape[0]
+            x_dtype = x.dtype
+            x_device = x.device
 
-        split_attn_done = False
-        _t0_pre_ag0 = 0
-        if use_fast_mhc:
+            use_fast_mhc = (
+                dp8_fast_ops.FAST_MHC
+                and t_cur > 16
+                and x_dtype == torch.bfloat16
+                and self.hc_mult == 4
+                and self.hidden_size % 2 == 0
+                and valid_prefix is None
+                and not self._fuse_attn_allreduce_post
+                and self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn
+                and not torch.cuda.is_current_stream_capturing()
+            )
+
+            split_attn_done = False
+            _t0_pre_ag0 = 0
+            _fast_mhc_precomputed = False
+        if use_fast_mhc and not _fast_mhc_precomputed:
             if (
                 dp8_getenv("DP8_16K_SPLIT_PRE_AG0") == "1"
                 and dp8_fast_ops.FAST_MHC_DEFER
@@ -2513,6 +2888,15 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                         h = self.attn(positions, h, None, cache_only=True)
                     finally:
                         clear_activation_prequant()
+                _cap_batch = getattr(self, "_capture_compact_pre_attn", None)
+                if _cap_batch is not None and not skip_bf16 and residual is not None:
+                    self._captured_compact_pre_attn = (
+                        _cap_batch.select(residual),
+                        _cap_batch.select(sqrsum),
+                        _cap_batch.select(h),
+                        _cap_batch.select(h_fp8),
+                        _cap_batch.select(h_scale),
+                    )
                 return h, residual, attn_post, attn_comb, attn_pre
 
             if not split_attn_done:
@@ -2972,6 +3356,12 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         self.topk_indices_buffer = torch.full(
             (max_tokens, config.index_topk), -1, dtype=torch.int32, device=self.device
         )
+        self._compact_replay_moe = compact_replay_moe_enabled(vllm_config)
+        if self._compact_replay_moe and config.hidden_size == 5120:
+            # Shared by sequential compact suffix layers. Touch before KV sizing.
+            self._replay_gate_pad = torch.zeros(
+                (513, 5120), dtype=torch.bfloat16, device=self.device
+            )
         self._initial_pre_mix = torch.zeros(
             max_tokens,
             self.hc_mult,
@@ -3605,63 +3995,149 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             ffn_rows = self.producer_prefix_state.tail_ffn_rows(positions.shape[0])
         replay = self.prefill_replay
         full_size = hidden_states.shape[0]
-        batch, tail_context = (
-            (None, None)
-            if replay is None
-            else replay.context(get_forward_context(), self.parallel_config, full_size)
-        )
+        batch, tail_context = None, None
         _xlayer_rs = dp8_getenv("DP8_16K_CROSS_LAYER_RS") == "1"
         with ExitStack() as stack:
             for idx, layer in enumerate(
                 islice(self.layers, self.start_layer, self.end_layer), self.start_layer
             ):
+                if replay is not None and idx == replay.cut:
+                    batch, tail_context = replay.context(
+                        get_forward_context(),
+                        self.parallel_config,
+                        full_size,
+                        can_skip_empty_tail=(
+                            replay.skip_empty_tail
+                            and get_pp_group().is_last_rank
+                            and not self.aux_hidden_state_layers
+                            and self.producer_prefix_state is None
+                        ),
+                    )
                 if tail_context is not None and idx == replay.cut:
-                    if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput):
+                    skip_tail = getattr(tail_context, "_replay_skip_tail", False)
+                    if skip_tail and isinstance(
+                        hidden_states, dp8_fast_ops.FfnStripOutput
+                    ):
                         hidden_states = hidden_states.materialize()
                     if batch is not None:
                         # Write this source's KV for the whole chunk before narrowing
                         # the attention queries, delayed mHC state, and routing IDs.
-                        layer(
-                            hidden_states,
-                            positions,
-                            input_ids,
-                            pre_mix,
-                            post_mix,
-                            res_mix,
-                            residual,
-                            cache_only=True,
+                        # Keeping FfnStripOutput unmaterialized here preserves L19->L20
+                        # cross-layer H1 RS overlap during L20 cache_only Phase A.
+                        source_scope = nullcontext()
+                        if skip_tail:
+                            source = copy(get_forward_context())
+                            source.additional_kwargs = dict(source.additional_kwargs)
+                            source.additional_kwargs["refresh_empty_replay_source"] = (
+                                partial(
+                                    layer._refresh_empty_replay_source,
+                                    tail_context,
+                                    batch.rows,
+                                    hidden_states,
+                                    positions,
+                                    pre_mix,
+                                    post_mix,
+                                    res_mix,
+                                    residual,
+                                )
+                            )
+                            source_scope = override_forward_context(source)
+                        _want_l20_pre = (
+                            not skip_tail
+                            and len(batch.rows) > 16
+                            and replay.producer_replay
                         )
-                        (
-                            hidden_states,
-                            positions,
-                            input_ids,
-                            pre_mix,
-                            post_mix,
-                            res_mix,
-                            residual,
-                        ) = (
-                            t.index_select(0, batch.rows) if t is not None else None
-                            for t in (
-                                hidden_states,
+                        layer._capture_compact_pre_attn = (
+                            batch if _want_l20_pre else None
+                        )
+                        layer._captured_compact_pre_attn = None
+                        try:
+                            with source_scope:
+                                layer(
+                                    hidden_states,
+                                    positions,
+                                    input_ids,
+                                    pre_mix,
+                                    post_mix,
+                                    res_mix,
+                                    residual,
+                                    cache_only=True,
+                                )
+                        finally:
+                            layer._capture_compact_pre_attn = None
+                    if skip_tail:
+                        replay.skipped_steps += 1
+                        if replay.skipped_steps == 1 or replay.skipped_steps % 32 == 0:
+                            logger.info(
+                                "DP8_REPLAY_SKIP_EMPTY_TAIL_ACTIVE rank=%d skipped_steps=%d",
+                                self.parallel_config.data_parallel_rank,
+                                replay.skipped_steps,
+                            )
+                        # The runner gathers logits_indices into a new tensor and
+                        # discards partial-prefill samples. A single read-only row
+                        # preserves the full output shape without a full-size buffer.
+                        return torch.zeros(
+                            (1, self.config.hidden_size),
+                            dtype=hidden_states.dtype,
+                            device=hidden_states.device,
+                        ).expand(full_size, -1)
+                    if batch is not None:
+                        _l20_pre_attn = getattr(
+                            layer, "_captured_compact_pre_attn", None
+                        )
+                        layer._captured_compact_pre_attn = None
+                        if _l20_pre_attn is not None:
+                            positions = batch.select(positions)
+                            input_ids = batch.select(input_ids)
+                            layer._pending_compact_pre_attn = _l20_pre_attn
+                        else:
+                            hidden_states = (
+                                hidden_states.select_rows(batch.rows, batch.row_slice)
+                                if isinstance(
+                                    hidden_states, dp8_fast_ops.FfnStripOutput
+                                )
+                                else batch.select(hidden_states)
+                            )
+                            (
                                 positions,
                                 input_ids,
                                 pre_mix,
                                 post_mix,
                                 res_mix,
                                 residual,
+                            ) = (
+                                batch.select(t)
+                                for t in (
+                                    positions,
+                                    input_ids,
+                                    pre_mix,
+                                    post_mix,
+                                    res_mix,
+                                    residual,
+                                )
                             )
-                        )
                         workspace = self._compressed_kv_workspace()
                         if workspace is not None:
                             workspace.restore.invalidate()
                         early_aux = len(aux_hidden_states)
+                    elif isinstance(hidden_states, dp8_fast_ops.FfnStripOutput):
+                        hidden_states = hidden_states.materialize()
+                    if replay.cut == 20:
+                        tail_context._dp8_replay_tail = True
+                        outer_ctx = get_forward_context()
+                        if getattr(outer_ctx, "ilu_v41_image_token_pred", None) is None:
+                            tail_context.ilu_v41_image_token_pred = None
+                            tail_context.ilu_v41_has_image_tokens = getattr(
+                                outer_ctx, "ilu_v41_has_image_tokens", False
+                            )
+                    if replay.cut == 20 and hasattr(self, "_replay_gate_pad"):
+                        tail_context._dp8_replay_gate_pad = self._replay_gate_pad
                     stack.enter_context(override_forward_context(tail_context))
                 if _xlayer_rs and hasattr(layer, "ffn"):
                     _next = self.layers[idx + 1] if (idx + 1) < self.end_layer else None
                     layer.ffn._defer_h1_wait = (
                         _next is not None
                         and (idx + 1) not in self.aux_hidden_state_layers
-                        and not (tail_context is not None and (idx + 1) == replay.cut)
                     )
                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(
                     hidden_states,
@@ -3734,7 +4210,11 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         hidden_states = mhc.hc_pre(hidden_states, pre_mix)
         hidden_states = self.norm(hidden_states)
         if batch is not None:
-            hidden_states = batch.restore(hidden_states, full_size)
+            hidden_states = batch.restore(
+                hidden_states,
+                full_size,
+                reuse_arena=self._compact_replay_moe and not aux_hidden_states,
+            )
         aux_hidden_states = (
             self.collect_remote_aux_hidden_states(intermediate_tensors)
             + aux_hidden_states

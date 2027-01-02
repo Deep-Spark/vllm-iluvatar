@@ -95,6 +95,7 @@ class DP8SWAMetadataMixin:
 
         is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
         is_valid_token.copy_(slot_mapping >= 0)
+        orig_replay_start_ptr = 0 if replay_start is None else replay_start.data_ptr()
         if replay_start is None:
             replay_start = self.no_replay_start
         elif replay_start.shape[0] < seq_lens.shape[0]:
@@ -181,6 +182,8 @@ class DP8SWAMetadataMixin:
             pfx_el = num_decodes + num_prefills
             rs_is_zero = replay_start is self.no_replay_start
             rs_cpu = None if rs_is_zero else get_replay_start_cpu()
+            if isinstance(rs_cpu, dict):
+                rs_cpu = rs_cpu.get(orig_replay_start_ptr)
             if rs_cpu is not None and rs_cpu.shape[0] < pfx_el:
                 rs_cpu = None
             if rs_is_zero or rs_cpu is not None:
@@ -192,7 +195,7 @@ class DP8SWAMetadataMixin:
                     num_decodes,
                     num_prefills,
                     rs_is_zero,
-                    0 if rs_is_zero else replay_start.data_ptr(),
+                    0 if rs_is_zero else orig_replay_start_ptr,
                     query_start_loc_cpu.data_ptr(),
                     seq_lens_cpu.data_ptr(),
                     seq_lens.data_ptr(),

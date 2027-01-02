@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Eager decoder-side bounded replay for the native V4.1 target."""
 
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, replace
 
@@ -10,10 +11,34 @@ import torch.distributed as dist
 from vllm.config import CUDAGraphMode, set_current_vllm_config
 from vllm.distributed import get_dp_group
 from vllm.forward_context import BatchDescriptor, DPMetadata
+from vllm.logger import init_logger
 from vllm.models.deepseek_v41.nvidia.model_state import ReplayAttnMetadata
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.utils import prepare_kernel_block_sizes
+
+from vllm_iluvatar import envs as ilu_envs
+
+from .replay_policy import offload_replay_enabled
+
+logger = init_logger(__name__)
+
+
+def _skip_empty_for_budget(scheduler):
+    from .perf.ivcore30.dp8_options import dp8_getenv
+
+    if dp8_getenv("DP8_REPLAY_SKIP_EMPTY_TAIL") != "1":
+        return False
+    # Larger budgets do not benefit from the extra cross-rank skip vote.
+    limit = 2048
+    if scheduler.max_num_batched_tokens > limit:
+        logger.info(
+            "DP8_REPLAY_SKIP_EMPTY_TAIL_BUDGET_BYPASS budget=%d limit=%d",
+            scheduler.max_num_batched_tokens,
+            limit,
+        )
+        return False
+    return True
 
 
 def tail_layout(
@@ -39,16 +64,38 @@ def tail_layout(
     return compact, rows, floors
 
 
+def has_real_tail(seq_ends, tail_start, keep_all):
+    """Classify before the one-row floor is applied to nonterminal chunks."""
+    return tail_start is None or bool(np.any(keep_all) or np.any(seq_ends > tail_start))
+
+
 @dataclass
 class ReplayBatch:
     rows: torch.Tensor
     metadata: dict
     slots: dict
+    has_real_tail: bool = True
+    row_slice: slice | None = None
+    small_is_padding: torch.Tensor | None = None
 
-    def restore(self, tensor: torch.Tensor, size: int) -> torch.Tensor:
-        return tensor.new_zeros((size, *tensor.shape[1:])).index_copy_(
-            0, self.rows, tensor
-        )
+    def select(self, tensor: torch.Tensor | None, dim: int = 0) -> torch.Tensor | None:
+        if tensor is None:
+            return None
+        if self.row_slice is not None:
+            if dim == 0:
+                return tensor[self.row_slice]
+            if dim == 1:
+                return tensor[:, self.row_slice]
+        return tensor.index_select(dim, self.rows)
+
+    def restore(
+        self, tensor: torch.Tensor, size: int, *, reuse_arena: bool = False
+    ) -> torch.Tensor:
+        out = tensor.new_zeros((size, *tensor.shape[1:]))
+        if self.row_slice is not None:
+            out[self.row_slice].copy_(tensor)
+            return out
+        return out.index_copy_(0, self.rows, tensor)
 
 
 class _TailReplayMetadata(ReplayAttnMetadata):
@@ -111,8 +158,12 @@ class PrefillReplay:
             return None
         spec = cfg.speculative_config
         draft = spec.draft_model_config.hf_config if spec else None
+        transfer = cfg.kv_transfer_config
+        # Full-depth PD producers still run layers after the last KV source.
+        # The local Offload benchmark can opt those layers into decoder replay.
+        producer_replay = transfer is not None and offload_replay_enabled(cfg)
         if (
-            cfg.kv_transfer_config is not None
+            (transfer is not None and not producer_replay)
             or cfg.lora_config is not None
             or cfg.aux_output_config.enable_return_routed_experts
             or parallel.prefill_context_parallel_size != 1
@@ -153,22 +204,108 @@ class PrefillReplay:
                 prefixes.add(attn.compressed_cache_prefix)
             if attn.indexer is not None:
                 prefixes.add(attn.indexer.k_cache.prefix)
+        source = model.layers[cut]
+        keep = config.sliding_window
+        horizon = _tail_horizon(cfg, config.sliding_window)
+        requested = (
+            ilu_envs.VLLM_ILU_V41_DECODER_REPLAY_KEEP if producer_replay else None
+        )
+        if requested is not None:
+            keep = requested
+            if keep < config.sliding_window:
+                return None
+            # Keep only the prompt tail that decoder replay rebuilds.
+            horizon = keep
         return cls(
             cut,
             config.sliding_window,
             model.layers[cut].attn.swa_cache_layer.prefix,
             prefixes,
-            tail_horizon=_tail_horizon(cfg, config.sliding_window),
+            tail_horizon=horizon,
+            producer_replay=producer_replay,
+            keep=keep,
+            skip_empty_tail=(
+                producer_replay
+                and spec is None
+                and keep == horizon
+                and parallel.data_parallel_size == 8
+                and parallel.pipeline_parallel_size
+                == parallel.tensor_parallel_size
+                == 1
+                and _skip_empty_for_budget(cfg.scheduler_config)
+                and source.engram is None
+                and not source.attn.is_kv_sender
+                and source.attn.compress_ratio == 1
+                and source.attn.is_kv_source
+                and source.attn.compressor is not None
+                and source.attn.compressor.state_cache is None
+                and source.attn.indexer is not None
+                and source.attn.indexer.owns_k
+                and source.attn.kv_cache_dtype == "fp8_e4m3"
+                and source.attn.compressed_kv_format is None
+            ),
         )
 
-    def __init__(self, cut, window, first, prefixes, *, tail_horizon=None):
+    def __init__(
+        self,
+        cut,
+        window,
+        first,
+        prefixes,
+        *,
+        tail_horizon=None,
+        keep=None,
+        skip_empty_tail=False,
+        producer_replay=False,
+    ):
+        self.producer_replay = producer_replay
+        self._replay_cpu_scope = None
+        if producer_replay:
+            from .perf.ivcore30.runtime.attn_step_cache import replay_start_cpu_scope
+
+            self._replay_cpu_scope = replay_start_cpu_scope
         self.cut = cut
         self.tail_horizon = tail_horizon
         self.window = window
+        self.keep = window if keep is None else keep
         self.first = first
         self.prefixes = prefixes
         self.groups = None
         self.full_requests = set()
+        self.skip_empty_tail = skip_empty_tail
+        self.skipped_steps = 0
+        self._h2d_ring = None
+        self._h2d_ring_idx = 0
+
+    def _get_h2d_slot(self, device, n_idx: int, n_meta: int):
+        use_pin = device.type == "cuda"
+        if self._h2d_ring is None:
+            idx_cap = max(4096, 1 << max(0, n_idx - 1).bit_length())
+            meta_cap = max(256, 1 << max(0, n_meta - 1).bit_length())
+            self._h2d_ring = [
+                [
+                    torch.empty(idx_cap, dtype=torch.int64, pin_memory=use_pin),
+                    torch.empty(idx_cap, dtype=torch.int64, device=device),
+                    torch.empty(meta_cap, dtype=torch.int32, pin_memory=use_pin),
+                    torch.empty(meta_cap, dtype=torch.int32, device=device),
+                    torch.cuda.Event() if use_pin else None,
+                ]
+                for _ in range(4)
+            ]
+        slot = self._h2d_ring[self._h2d_ring_idx]
+        self._h2d_ring_idx = (self._h2d_ring_idx + 1) % len(self._h2d_ring)
+        ev = slot[4]
+        if ev is not None and not ev.query():
+            ev.synchronize()
+        if n_idx > slot[0].numel():
+            cap = 1 << (n_idx - 1).bit_length()
+            slot[0] = torch.empty(cap, dtype=torch.int64, pin_memory=use_pin)
+            slot[1] = torch.empty(cap, dtype=torch.int64, device=device)
+        if n_meta > slot[2].numel():
+            cap = 1 << (n_meta - 1).bit_length()
+            slot[2] = torch.empty(cap, dtype=torch.int32, pin_memory=use_pin)
+            slot[3] = torch.empty(cap, dtype=torch.int32, device=device)
+        return slot
 
     def _copy_groups(self, state, groups, kv_config):
         sizes = prepare_kernel_block_sizes(kv_config, groups)
@@ -191,7 +328,7 @@ class PrefillReplay:
             result.append(copies)
         return result
 
-    def prepare(self, state, batch, tables, slots, groups, kv_config):
+    def plan(self, batch):
         n = batch.num_reqs
         if (
             not n
@@ -214,23 +351,90 @@ class PrefillReplay:
             else batch.prefill_len_np[:n] - self.tail_horizon
         )
         compact, indices, floors = tail_layout(
-            starts, ends, self.window, keep_all=keep_all, tail_start=tail_start
+            starts, ends, self.keep, keep_all=keep_all, tail_start=tail_start
         )
         computed = batch.num_computed_prefill_tokens_np[:n]
         if len(indices) == starts[-1] and not np.any(
             floors > np.maximum(computed - self.window + 1, 0)
         ):
             return None
-        rows = torch.from_numpy(indices).to(state.device)
+        return (n, starts, ends, keep_all, tail_start, compact, indices, floors)
+
+    def prepare(self, state, batch, tables, slots, groups, kv_config, *, _plan=None):
+        plan = self.plan(batch) if _plan is None else _plan
+        if plan is None:
+            return None
+        n, starts, ends, keep_all, tail_start, compact, indices, floors = plan
+        n_idx = len(indices)
+        row_slice = (
+            slice(int(indices[0]), int(indices[-1]) + 1)
+            if (
+                n_idx > 0
+                and int(indices[-1]) - int(indices[0]) == n_idx - 1
+                and (n_idx == 1 or bool(np.all(np.diff(indices) == 1)))
+            )
+            else None
+        )
+        original_np = None
+        late_np = None
+        has_draft = bool(batch.num_draft_tokens)
         counts = np.diff(compact)
-        if batch.num_draft_tokens:
+        if self.producer_replay:
+            replay_info = getattr(state, "_replay", None)
+            replay_start_np_table = getattr(state, "_replay_start_np", None)
+            if (
+                replay_start_np_table is not None
+                and replay_info is not None
+                and replay_info[0] > 0
+            ):
+                original_np = np.where(
+                    batch.is_prefilling_np[:n],
+                    replay_start_np_table[batch.idx_mapping_np[:n]],
+                    0,
+                ).astype(np.int32)
+                late_np = np.maximum(original_np, floors).astype(np.int32)
+
+            n_meta = (n + 1) + n + ((n + 1) if has_draft else 0)
+            pin_idx, gpu_idx, pin_meta, gpu_meta, h2d_ev = self._get_h2d_slot(
+                state.device, n_idx, n_meta
+            )
+            pin_idx[:n_idx].numpy()[:] = indices
+            meta_np = pin_meta[:n_meta].numpy()
+            meta_np[: n + 1] = compact
+            meta_np[n + 1 : 2 * n + 1] = late_np if late_np is not None else floors
+            if has_draft:
+                meta_np[2 * n + 1 : n_meta] = starts - compact
+            rows = gpu_idx[:n_idx]
+            rows.copy_(pin_idx[:n_idx], non_blocking=True)
+            meta_gpu = gpu_meta[:n_meta]
+            meta_gpu.copy_(pin_meta[:n_meta], non_blocking=True)
+            if h2d_ev is not None:
+                h2d_ev.record()
+            if has_draft:
+                dropped_before = meta_gpu[2 * n + 1 : n_meta]
+            else:
+                query_start_loc = meta_gpu[: n + 1]
+        else:
+            rows = torch.from_numpy(indices).to(state.device)
+            if has_draft:
+                dropped_before = torch.from_numpy(starts - compact).to(state.device)
+            else:
+                query_start_loc = torch.from_numpy(compact).to(state.device)
+        if has_draft:
             # Verification requests lead the batch and keep every row. Adaptive
             # verification can move their internal boundaries on device while
             # preserving the total size of that prefix.
-            dropped_before = torch.from_numpy(starts - compact).to(state.device)
             query_start_loc = batch.query_start_loc[: n + 1] - dropped_before
-        else:
-            query_start_loc = torch.from_numpy(compact).to(state.device)
+        small_positions = (
+            batch.positions[row_slice]
+            if row_slice is not None
+            else batch.positions.index_select(0, rows)
+        )
+        small_is_padding = (
+            batch.is_padding[row_slice]
+            if row_slice is not None
+            else batch.is_padding.index_select(0, rows)
+        )
         small = replace(
             batch,
             num_tokens=len(indices),
@@ -238,34 +442,64 @@ class PrefillReplay:
             num_reqs_after_padding=n,
             num_scheduled_tokens=counts,
             max_query_len=max(int(counts.max()), batch.max_query_len or 0),
-            positions=batch.positions.index_select(0, rows),
-            is_padding=batch.is_padding.index_select(0, rows),
+            positions=small_positions,
+            is_padding=small_is_padding,
             query_start_loc_np=compact,
             query_start_loc=query_start_loc,
         )
-        small_slots = slots.index_select(1, rows)
+        small_slots = (
+            slots[:, row_slice]
+            if row_slice is not None
+            else slots.index_select(1, rows)
+        )
         if self.groups is None:
             with set_current_vllm_config(state.vllm_config):
                 self.groups = self._copy_groups(state, groups, kv_config)
         original = state._replay_start[:n]
-        late = torch.maximum(original, torch.from_numpy(floors).to(original))
+        if self.producer_replay:
+            late = meta_gpu[n + 1 : 2 * n + 1]
+            if late.dtype != original.dtype:
+                late = late.to(dtype=original.dtype)
+            if original_np is None:
+                late = torch.maximum(original, late)
+        else:
+            late = torch.maximum(original, torch.from_numpy(floors).to(original))
         replay_metadata = _TailReplayMetadata(late, original, self.first)
 
-        md = DefaultModelState.prepare_attn(
-            state,
-            small,
-            CUDAGraphMode.NONE,
-            tables,
-            small_slots,
-            self.groups,
-            kv_config,
-            model_specific_attn_metadata=replay_metadata,
-        )
+        scope = nullcontext()
+        if (
+            self._replay_cpu_scope is not None
+            and original_np is not None
+            and late_np is not None
+        ):
+            scope = self._replay_cpu_scope(
+                {
+                    original.data_ptr(): torch.from_numpy(original_np),
+                    late.data_ptr(): torch.from_numpy(late_np),
+                }
+            )
+        with scope:
+            md = DefaultModelState.prepare_attn(
+                state,
+                small,
+                CUDAGraphMode.NONE,
+                tables,
+                small_slots,
+                self.groups,
+                kv_config,
+                model_specific_attn_metadata=replay_metadata,
+            )
         return ReplayBatch(
-            rows, md, build_slot_mappings_by_layer(small_slots, kv_config)
+            rows,
+            md,
+            build_slot_mappings_by_layer(small_slots, kv_config),
+            has_real_tail=not self.skip_empty_tail
+            or has_real_tail(ends, tail_start, keep_all),
+            row_slice=row_slice,
+            small_is_padding=small_is_padding,
         )
 
-    def context(self, outer, parallel, full_size):
+    def context(self, outer, parallel, full_size, *, can_skip_empty_tail=False):
         """Agree at the forward boundary, including DP ranks executing dummy steps."""
         if outer.cudagraph_runtime_mode != CUDAGraphMode.NONE:
             return None, None
@@ -289,21 +523,38 @@ class PrefillReplay:
             if should_skip_dp_coordination():
                 return None, None
             # A shorter query can need a different KV floor without losing any rows.
+            dp_size = dp.num_tokens_across_dp_cpu.numel()
             counts = torch.zeros(
-                dp.num_tokens_across_dp_cpu.numel() + 1,
+                dp_size + 1 + int(self.skip_empty_tail),
                 dtype=dp.num_tokens_across_dp_cpu.dtype,
             )
-            counts[-1] = int(batch is not None)
+            counts[dp_size] = int(batch is not None)
+            if self.skip_empty_tail:
+                from vllm_iluvatar.v1.worker.idle_dummy_state import is_idle_dummy_batch
+
+                # Missing metadata also occurs for untrimmed live requests.
+                # Only the worker's explicit idle scope may cast an empty vote.
+                needs_suffix = (
+                    batch.has_real_tail
+                    if batch is not None
+                    else not is_idle_dummy_batch()
+                )
+                # Wider compact batches use the fast mHC path. Preserve their
+                # original dispatch until that producer is covered too.
+                wide = batch is not None and len(batch.rows) > 16
+                counts[-1] = int(not can_skip_empty_tail or needs_suffix or wide)
             counts[parallel.data_parallel_rank] = (
                 len(batch.rows) if batch else full_size
             )
             dist.all_reduce(counts, group=get_dp_group().cpu_group)
-            if not counts[-1].item():
+            if not counts[dp_size].item():
                 return None, None
             scoped = copy(outer)
             scoped.dp_metadata = DPMetadata.make(
-                parallel, len(batch.rows) if batch else full_size, counts[:-1]
+                parallel, len(batch.rows) if batch else full_size, counts[:dp_size]
             )
+            if self.skip_empty_tail and counts[-1].item() == 0:
+                scoped._replay_skip_tail = True
             scoped.dp_metadata.all_ranks_decode_only = False
         elif batch is None:
             return None, None
@@ -316,5 +567,9 @@ class PrefillReplay:
             scoped.slot_mapping = batch.slots
             scoped.batch_descriptor = BatchDescriptor(num_tokens=len(batch.rows))
             if outer.is_padding is not None:
-                scoped.is_padding = outer.is_padding.index_select(0, batch.rows)
+                scoped.is_padding = (
+                    batch.small_is_padding
+                    if batch.small_is_padding is not None
+                    else batch.select(outer.is_padding)
+                )
         return batch, scoped

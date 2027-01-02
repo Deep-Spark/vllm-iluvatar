@@ -72,6 +72,15 @@ GLM-5.3 与 GLM-5.2 共用 GLM DSA 实现。ivcore30 上的 MTP 将残差相加�
 
 | 开关 | 默认值 | 生效条件与回退 |
 | --- | --- | --- |
+| `VLLM_ILU_V41_DECODER_REPLAY` | `0` | 允许 TG300 上 TP1/PP1、DP8/EP8 的 OffloadingConnector 单向 producer 在 L20 到 L39 做有界 replay。需要 V2 Runner、`--swa-bounded-replay` 和 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=1`。不改变独立推理、Push-PD 或 consumer 的执行方式。 |
+| `VLLM_ILU_V41_DECODER_REPLAY_KEEP` | 未设置 | 开启 producer replay 后可指定每个请求保留的尾部 token 数。未设置时使用模型滑窗，归档配置为 `140`。小于滑窗会退出该 replay 路径，非整数会报错。 |
+| `DP8_REPLAY_SKIP_EMPTY_TAIL` | `0` | 预算不超过 2048 时，允许所有 rank 一致确认没有有效尾窗后跳过后 20 层。 |
+| `DP8_REPLAY_CAND_TOPK` | `0` | 满足索引缓存、布局和算子条件时启用紧凑候选 Top-K。 |
+| `DP8_REPLAY_COMPACT_MOE` | `0` | 对后 20 层的尾窗使用紧凑 MoE 和复用的临时缓冲区。 |
+| `DP8_REPLAY_EXACT_COLLECTIVE` | `1` | compact MoE 的归约模式。0 在本地归约后加入共享专家，1 在单次归约前加入，2 按预置分条归约，3 根据消息大小选分条。2 和 3 也在归约前加入共享专家。 |
+| `DP8_REPLAY_RS_STRIPS` | `legacy` | 模式 3 的 W2 和 ReduceScatter 分条策略。可选 `legacy`、`auto` 或逗号分隔的 1 到 4 个正整数，每项为 32 的倍数且合计 5120。多条消息过小时回退到安全分条或单次归约。 |
+| `DP8_2K_REPLAY_TRIM_GEMM` | `0` | 2K 多尺寸 CE、compact MoE、模式 3 下，使用补齐前的全局路由数限制 W13 和分条 W2 的 GEMM 视图，保留通信和归约形状。等长、有效路由数不超过 768 或命中非零 GEMM 模式时不裁剪。 |
+| `DP8_16K_REPLAY_SHARED_AUX` | `0` | 16K 多尺寸 CE、compact MoE、模式 3 下，在辅助流上执行完整共享专家，与路由专家计算重叠。图捕获和其他预算沿用原路径。 |
 | `VLLM_ILU_V41_PREFILL_FP8_O_PROJ` | `0` | 在 Push-PD 的 P 端与 `VLLM_ILU_PREFILL_MHC_FUSE_300=1` 配合使用。纯 Prefill 超过 128 个 token、8 组且 WO-B 为逐通道 FP8 时可用 Tensor 接口。混合批次、需跨卡归约或缺少接口时保留原投影。 |
 | `VLLM_ILU_W4A8_PREFILL_W2_V2` | `0` | 仅 P 端 IxMM W4A8 的 NN 布局，W2 展开后至少 4096 行、输入 INT8 且输出 BF16。在线量化使用 NN 方法分配输出，计算后端复用已有输出缓冲区。旧版 IxMM 缺少 V2 符号时使用原 GEMM。 |
 | `DSV41_SERIAL_ENGRAM` | `0` | 启用 DP 共享内存且所有 rank 都同意时，按 rank 串行加载 Engram 的权重和缩放表。需串行注册的部署请显式设为 `1`。任一 rank 加载失败时整组终止。 |
@@ -116,15 +125,45 @@ done
 
 ### DP8/EP8 Offload Prefill 复现
 
-TG300 DP8/EP8 Offload Prefill 的启动脚本、冻结负载和双窗口客户端在
-llm-modelzoo PR #409
-的 `ivcore30/DeepSeek-V4.1-Flash-1017/dp8-offload-prefill/`。
+TG300 DP8/EP8 Offload Prefill 的启动脚本、冻结负载和双窗口客户端位于 llm-modelzoo 的
+`ivcore30/DeepSeek-V4.1-Flash/dp8-offload-prefill/` 目录中。
+本轮 replay 使用的脚本版本为 `74f94ff9`。
 该目录与同模型的 C160、Push-PD 脚本分开维护。复现需要同时设置
 `VLLM_ILU_DSV41_PERF=1`、`VLLM_ILU_ASYNC_DETOKENIZER=1`、`VLLM_ILU_API_REUSEPORT=1` 和 `DP8_FAST_OPS=1`，
 其余 `DP8_*`、`P1_*`、`VLLM_ILU_V41_*` 选项以该目录 `run_serve.sh` 为准。
 `DP8_*` 和 `P1_*` 只在总开关为 `1` 时生效。
 
-ModelZoo 该提交记录的配套版本是插件 `510a513bbba08c669be0f8d101bad8a4fa69a9c8` 和
+该目录的独立脚本沿用 1017 配置，上级目录的 suite 默认使用 1214 权重。
+`run_serve.sh` 支持两种启动方式。
+`MAX_NUM_BATCHED_TOKENS` 可选 `2048`、`4096`、`8192`、`16384`，每个预算均可单独切换。
+
+- `PREFILL_MODE=kv_only` 为默认值。执行前 20 层，在 L20 只发布 KV，不执行后 20 层 replay。
+- `PREFILL_MODE=replay` 执行全部 40 层，后 20 层使用 140 行尾窗。
+  脚本设置 `DP8_REPLAY_COMPACT_MOE=1` 和 `DP8_REPLAY_EXACT_COLLECTIVE=3`，
+  仅 2K 开启 `DP8_2K_REPLAY_TRIM_GEMM`，仅 16K 开启 `DP8_16K_REPLAY_SHARED_AUX`。
+  4K 和 8K 只启用通用 replay 配置。切换模式后重启全部 rank。
+
+验证时使用相同的真实权重、并行配置、请求顺序和分块方式，分别运行 KV-only、完整 40 层主线和 140 行尾窗 replay。
+主线需手动设置 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=1` 和 `VLLM_ILU_PD_PREFILL_KV_ONLY=0`，不启用 producer replay。
+
+- 以主线为基准，逐请求对比三者的 L20 KV。仅对主线和 replay 对比 L39 最后一行有效数据对应的 logits 和相同采样设置下的首 token。
+- 覆盖连续多个分块为空尾后转为有效尾的情况，以及各 rank 有效行数不等的情况。
+- 对每个 token 预算，在相同负载、预热次数和测量区间下，记录并对比三者的吞吐量和各 rank 的显存峰值。
+
+`PREFILL_MODE` 只供脚本使用。手动配置时，关闭 `VLLM_ILU_V41_DECODER_REPLAY` 不会改变 producer 深度。
+要回到 KV-only，需同时设置 `VLLM_ILU_PD_PREFILL_FULL_DEPTH=0` 和 `VLLM_ILU_PD_PREFILL_KV_ONLY=1`。
+
+后 20 层 compact replay 的专项调优参数精简为上表中的 7 个内部 `DP8_*` 参数。ModelZoo 的 replay 模式启用空尾判断、
+候选 Top-K 和 compact MoE，归约使用模式 3 和 `legacy` 分条。所有 rank 必须使用相同配置。
+元数据裁剪、L20 复用和 KV 投影、输出投影合并及混合 MLA 由 producer replay 和各自的算子条件控制。
+L20–39 的输出投影合并还要求模块导入时 `DP8_WO_A_IXMM=1`，默认值为 `0`。
+通信流优先级固定为 `-1`，共享专家始终完整计算，W13 和 W2 自动选择 GEMM 模式。
+跨层归约仍读取 `DP8_16K_CROSS_LAYER_RS`。仅当 `DP8_T3_MULTISIZE=1` 且 `DP8_T3_CE_AG=1` 时，
+才会在 2K 预算下读取 `DP8_2K_REPLAY_TRIM_GEMM`，在 16K 预算下读取 `DP8_16K_REPLAY_SHARED_AUX`。
+升级时请同步更新启动脚本。
+
+历史 KV-only 实测使用 ModelZoo `11275f505fff`。复现时可使用 rebase 后的对应版本 `ec711f62b681`，
+两版的脚本和配置一致。配套版本为插件 `510a513bbba08c669be0f8d101bad8a4fa69a9c8` 和
 `ds4.1f-iluvatar` `e367a9c92ff24684e9614e943e052211116bc605`。
 2026-12-24 作业 j-8181 用这组脚本在 CQ23、GPU 0–7、1500 MHz 复验时，
 2K/4K/8K/16K 的请求合同均通过，4K 双窗 E2E 为 21566.9 tok/s/物理卡。

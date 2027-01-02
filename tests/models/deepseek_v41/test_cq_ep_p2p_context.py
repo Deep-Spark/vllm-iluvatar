@@ -385,6 +385,24 @@ def test_sharded_vocab_skips_allocation_when_relay_unavailable(
 
     monkeypatch.setattr(sharded_vocab.torch, "empty", tracked_empty)
     monkeypatch.setattr(sharded_vocab, "preflight", lambda *a, **kw: True)
+    # CPU FakeCUDA tensors must not dispatch into real GPU draft_vocab ops.
+    monkeypatch.setattr(sharded_vocab, "_steady_draft_enabled", lambda: False)
+    monkeypatch.setattr(
+        torch.ops.dsv41_ivcore30,
+        "draft_vocab",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("unexpected real draft_vocab op on CPU FakeCUDA")
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.dsv41_ivcore30,
+        "draft_vocab_pair",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("unexpected real draft_vocab_pair op on CPU FakeCUDA")
+        ),
+        raising=False,
+    )
     monkeypatch.setattr(
         sharded_vocab.F,
         "linear",
@@ -572,3 +590,40 @@ def test_draft_direct_p2p_adapts_legacy_and_10arg_grouped_ops(
         if grouped_arity == 10:
             assert w2_mock.call_args.args[-1] == 128
         ctx.combine.assert_called_once()
+
+
+def test_relay_max_rows_config_and_r4_fallback(
+    monkeypatch, stub_dsv41_kernels_ivcore30
+):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p, settings
+
+    monkeypatch.setattr(ep_p2p, "ep_comm", SimpleNamespace(relay_max_rows=lambda: 256))
+    monkeypatch.delenv("VLLM_ILU_DSV41_EP8_RELAY_MAX_ROWS", raising=False)
+    assert ep_p2p._relay_max_rows() == 192
+    assert ep_p2p._ep8_path(6, 192, "vote6") == "relay"
+    assert ep_p2p._ep8_path(6, 240, "vote6") == ""
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_EP8_RELAY_MAX_ROWS", "256")
+    assert settings.VLLM_ILU_DSV41_EP8_RELAY_MAX_ROWS == 256
+    assert ep_p2p._relay_max_rows() == 256
+    assert ep_p2p._ep8_path(6, 240, "vote6") == "relay"
+    assert ep_p2p._ep8_path(6, 252, "vote6") == "relay"
+    assert ep_p2p._ep8_path(3, 240, "vote6") == "relay"
+    assert ep_p2p._ep8_path(6, 257, "vote6") == ""
+
+    # R4 cross-repo fallback: older ds4.1f-iluvatar without ep_comm.relay_max_rows clamps to 192
+    monkeypatch.setattr(ep_p2p, "ep_comm", SimpleNamespace())
+    assert ep_p2p._relay_max_rows() == 192
+    assert ep_p2p._ep8_path(6, 240, "vote6") == ""
+
+
+def test_cross_rank_comm_caps_negotiation(stub_dsv41_kernels_ivcore30):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p
+
+    ctx = ep_p2p.EpP2PContext.__new__(ep_p2p.EpP2PContext)
+    ctx.disp_max_tok, ctx.owner_max_tok, ctx.relay_max_rows = 192, 192, 256
+    # One rank probed a lower DISP (16) and lower relay cap (192).
+    ctx._apply_negotiated_caps([(192, 192, 256), (16, 192, 192), (192, 192, 256)])
+    assert (ctx.disp_max_tok, ctx.owner_max_tok, ctx.relay_max_rows) == (16, 192, 192)
+    assert ep_p2p._ep8_path(6, 240, "vote6", max_rows=ctx.relay_max_rows) == ""
+    assert ep_p2p._ep8_path(6, 192, "vote6", max_rows=ctx.relay_max_rows) == "relay"

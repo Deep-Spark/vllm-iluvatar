@@ -304,6 +304,8 @@ def test_perf_registration_once_and_scoped(monkeypatch):
         assert Config._resolve_mm_embedding_inputs is wrapped
         assert set(settings._READERS) == {
             "VLLM_ILU_DSV41_EP8_RELAY_PROFILE",
+            "VLLM_ILU_DSV41_EP8_RELAY_MAX_ROWS",
+            "VLLM_ILU_DSV41_STANDALONE_PRODUCER",
             "VLLM_ILU_DSV41_EP_SWAP",
             "VLLM_ILU_DSV41_ALLOW_MTP3",
             "VLLM_ILU_DSV41_EP_P2P",
@@ -318,6 +320,9 @@ def test_perf_registration_once_and_scoped(monkeypatch):
             "VLLM_ILU_DSV41_SWA_REUSE",
             "VLLM_ILU_DSV41_DECODE_DIRECT_TOPK",
             "VLLM_ILU_DSV41_STEADY_DRAFT",
+            "VLLM_ILU_DSV41_EP16_DISP_MAX_TOK",
+            "VLLM_ILU_DSV41_EP16_OWNER_MAX_TOK",
+            "VLLM_ILU_DSV41_EP16_DRAFT_VOCAB",
             "VLLM_ILU_DSV41_EXTENDED_INDEXER",
             "VLLM_ILU_W4A8_PREFILL_W2_V2",
             "DSV41_SERIAL_ENGRAM",

@@ -695,6 +695,7 @@ def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     monkeypatch.delenv("VLLM_ILU_DSV41_STEADY_DRAFT", raising=False)
     monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_PAIR_REQS_5", set())
     monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_ROWS", set())
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_SHAPES", set())
 
     steps = 5
     rows = total_reqs * steps
@@ -729,6 +730,40 @@ def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     assert torch.equal(unpaired, out_ref)
 
 
+def test_ep16_draft_vocab_legacy_fallback_no_ep8_poison(monkeypatch):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import sharded_vocab
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_EP16_DRAFT_VOCAB", "1")
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_ROWS", set())
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_SHAPES", set())
+    monkeypatch.setattr(sharded_vocab, "_eligible", lambda q, w: True)
+    seen = []
+
+    def fake_vocab(q, w):
+        seen.append((q.shape[0], w.shape[0]))
+        if w.shape[0] == 8080:
+            raise RuntimeError("draft_vocab: expected aligned BF16 EP8 shard and query")
+        return torch.full((q.shape[0], w.shape[0]), 2.0, dtype=torch.bfloat16)
+
+    def fake_linear(q, w):
+        return torch.full((q.shape[0], w.shape[0]), 3.0, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(
+        torch.ops.dsv41_ivcore30, "draft_vocab", fake_vocab, raising=False
+    )
+    monkeypatch.setattr(sharded_vocab.F, "linear", fake_linear)
+
+    q = SimpleNamespace(shape=(160, 5120))
+    w16 = SimpleNamespace(shape=(8080, 5120))
+    w8 = SimpleNamespace(shape=(16160, 5120))
+    assert float(sharded_vocab.draft_shard_linear(q, w16)[0, 0]) == 3.0
+    # Second EP16 call hits cache and does not re-invoke draft_vocab
+    assert float(sharded_vocab.draft_shard_linear(q, w16)[0, 0]) == 3.0
+    # EP8 (16160) at the same row count (160) is NOT poisoned
+    assert float(sharded_vocab.draft_shard_linear(q, w8)[0, 0]) == 2.0
+    assert seen == [(160, 8080), (160, 16160)]
+
+
 @pytest.mark.parametrize("total_reqs", [80, 192])
 def test_steady_draft_c80_c192_legacy_kernel_fallback(monkeypatch, total_reqs):
     """Verify C80/C192 fall back cleanly when paired with legacy dsv41_kernels (e.g. 194e89d7)."""
@@ -737,6 +772,7 @@ def test_steady_draft_c80_c192_legacy_kernel_fallback(monkeypatch, total_reqs):
     monkeypatch.delenv("VLLM_ILU_DSV41_STEADY_DRAFT", raising=False)
     monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_PAIR_REQS_5", set())
     monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_ROWS", set())
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_SHAPES", set())
 
     steps = 5
     rows = total_reqs * steps

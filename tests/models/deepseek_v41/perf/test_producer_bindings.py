@@ -441,3 +441,161 @@ def test_native_offload_lookup_is_scoped(changes):
         else:
             load.assert_called_once_with(None, engram_only=True)
             assert embedding._lookup is not original
+
+
+def test_producer_fast_qkv_delegation_and_quantize_query_passthrough():
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer import (
+        attention as prod_attn,
+    )
+
+    q = torch.empty((64, 64, 512), dtype=torch.bfloat16)
+    kv = torch.empty((64, 512), dtype=torch.bfloat16)
+    pos = torch.arange(64, dtype=torch.int64)
+    swa = NS(num_decode_tokens=0, num_prefills=1, slot_mapping=torch.arange(64))
+    attn = NS(
+        swa_cache_layer=NS(prefix="swa", kv_cache=torch.empty((1,))),
+        kv_cache_dtype="fp8_e4m3",
+        kv_scale=torch.ones(1),
+        cos_sin=torch.empty((128, 64)),
+        _q_fp8_pt=torch.empty((64, 64, 512)),
+        _q_scale_pt=torch.empty((64, 64)),
+        _padded_insert_slots=lambda sm, n: sm,
+    )
+    ops = NS(maybe_prefill_qwrite=Mock(return_value=True))
+    orig = Mock(return_value="orig_out")
+
+    # 1) FAST_QKV enabled -> delegates to original (skips slower prefill_qwrite.so)
+    with (
+        patch.object(
+            prod_attn, "_dp8_fast_ops_if_enabled", return_value=NS(FAST_QKV=True)
+        ),
+        patch.object(prod_attn.envs, "VLLM_ILU_V41_FUSED_Q_QUANT", True),
+    ):
+        res = prod_attn._insert(attn, ops, orig, q, kv, pos, {"swa": swa})
+        assert res == "orig_out"
+        ops.maybe_prefill_qwrite.assert_not_called()
+        orig.assert_called_once_with(q, kv, pos, {"swa": swa})
+
+    # 2) quantize_query=False -> passes kwarg through to original
+    orig.reset_mock()
+    res2 = prod_attn._insert(
+        attn, ops, orig, q, kv, pos, {"swa": swa}, quantize_query=False
+    )
+    assert res2 == "orig_out"
+    orig.assert_called_once_with(q, kv, pos, {"swa": swa}, quantize_query=False)
+
+    # 3) FAST_QKV disabled -> uses ops.maybe_prefill_qwrite
+    orig.reset_mock()
+    with (
+        patch.object(
+            prod_attn, "_dp8_fast_ops_if_enabled", return_value=NS(FAST_QKV=False)
+        ),
+        patch.object(prod_attn.envs, "VLLM_ILU_V41_FUSED_Q_QUANT", True),
+    ):
+        res3 = prod_attn._insert(attn, ops, orig, q, kv, pos, {"swa": swa})
+        assert res3 is q
+        ops.maybe_prefill_qwrite.assert_called_once()
+        orig.assert_not_called()
+
+
+def test_producer_wo_fp8_cache_reuse():
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer import wo as prod_wo
+
+    tokens = 256
+    dev = torch.device("cpu")
+    attn_out = NS(
+        shape=(tokens, 64, 512),
+        is_cuda=True,
+        device=dev,
+        new_empty=lambda shape: torch.zeros(shape, dtype=torch.bfloat16),
+    )
+    pos = torch.arange(tokens, dtype=torch.int64)
+    cached_g = torch.zeros((8, tokens, 4096), dtype=torch.float8_e4m3fn)
+    cached_s = torch.ones((8, tokens), dtype=torch.float32)
+    attn = NS(
+        hidden_size=5120,
+        n_local_groups=8,
+        cos_sin=torch.empty((512, 64)),
+        _uses_fused_inverse_rope=lambda: False,
+        _uses_prefill_fp8_o_proj=lambda t: True,
+        _num_decode_tokens=lambda t: 0,
+        wo_a=NS(
+            prefill_bmm_b_fp8=torch.empty((8, 1024, 4096), dtype=torch.float8_e4m3fn),
+            prefill_bmm_bs=torch.ones((8, 1024), dtype=torch.float32),
+        ),
+        wo_b=NS(
+            weight=torch.empty((5120, 8192), dtype=torch.float8_e4m3fn),
+            weight_scale_inv=torch.ones((5120,), dtype=torch.float32),
+            bias=None,
+            reduce_results=False,
+        ),
+        _prefill_fp8_o_proj_cache=(cached_g, cached_s),
+    )
+    inverse = Mock(side_effect=AssertionError("should reuse cached fp8"))
+    packed = (
+        torch.empty((tokens, 8192), dtype=torch.float8_e4m3fn),
+        torch.ones((tokens,), dtype=torch.float32),
+    )
+    transpose = Mock(return_value=packed)
+    original = Mock()
+    final_out = torch.zeros((tokens, 5120), dtype=torch.bfloat16)
+    with patch.object(
+        prod_wo.ixfshared, "fp8_per_channel_mm", side_effect=[None, final_out]
+    ) as mm:
+        out = prod_wo._project(attn, inverse, transpose, original, attn_out, pos)
+        assert out is final_out
+        assert attn._prefill_fp8_o_proj_cache is None
+        inverse.assert_not_called()
+        transpose.assert_called_once()
+        assert mm.call_count == 2
+        first_args = mm.call_args_list[0].args
+        assert first_args[0] is cached_g
+        assert first_args[2] is cached_s
+
+
+def test_standalone_producer_rejects_non_dsv41_model(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_DSV41_STANDALONE_PRODUCER", "1")
+    kv = NS(is_kv_producer=True, is_kv_consumer=False)
+    other_cfg = NS(
+        model_config=NS(
+            hf_config=NS(model_type="qwen2"), architectures=["Qwen2ForCausalLM"]
+        ),
+        parallel_config=NS(pipeline_parallel_size=4),
+        kv_transfer_config=kv,
+    )
+    with (
+        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
+        patch(
+            "vllm_iluvatar.ilu_patch.dsv41_utils.is_ilu_dsv41_model_config",
+            return_value=False,
+        ),
+    ):
+        assert prefill.producer_enabled(other_cfg) is False
+    with (
+        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
+        patch(
+            "vllm_iluvatar.ilu_patch.dsv41_utils.is_ilu_dsv41_model_config",
+            return_value=True,
+        ),
+    ):
+        assert prefill.producer_enabled(other_cfg) is True
+
+
+def test_producer_indexer_old_lib_avoids_overmerging(monkeypatch):
+    monkeypatch.setattr(indexer, "_indexer_max_context", lambda: 131072)
+    seq = torch.tensor([262144], dtype=torch.int32)
+    qlen = torch.tensor([8192], dtype=torch.int32)
+    # Old ds4.1f (131072 cap) delegates directly to baseline split_indexer_prefill_chunks
+    chunks_old = indexer.ProducerIndexerBuilder.split_prefill_chunks(
+        seq, qlen, 16384, 512 << 20
+    )
+    baseline = indexer.split_indexer_prefill_chunks(seq, qlen, 16384, 512 << 20)
+    assert chunks_old == baseline
+    assert len(chunks_old) > 1
+
+    # New ds4.1f (274432 cap) merges single-request Q=8192 into 1 chunk
+    monkeypatch.setattr(indexer, "_indexer_max_context", lambda: 274432)
+    chunks_new = indexer.ProducerIndexerBuilder.split_prefill_chunks(
+        seq, qlen, 16384, 512 << 20
+    )
+    assert chunks_new == [(slice(0, 1), slice(0, 8192))]

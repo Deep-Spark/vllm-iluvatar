@@ -16,8 +16,10 @@ _DRAFT_PAIR_REQS_5 = frozenset({64, 80, 96, 112, 128, 160, 192, 256})
 _STEADY_STEP_REQS = frozenset({16, 32, 64, 96, 128, 160})
 # Shapes added in ds4.1f PR #20; gracefully fall back on older dsv41_kernels builds.
 _OPTIONAL_DRAFT_VOCAB_ROWS = frozenset({960})
+_EP16_DRAFT_VOCAB_ROWS = frozenset({48, 80, 160, 320, 480, 640, 800, 960, 1280})
 _OPTIONAL_DRAFT_PAIR_REQS_5 = frozenset({80, 192})
 _UNSUPPORTED_DRAFT_VOCAB_ROWS: set[int] = set()
+_UNSUPPORTED_DRAFT_VOCAB_SHAPES: set[tuple[int, int]] = set()
 _UNSUPPORTED_PAIR_REQS_5: set[int] = set()
 
 
@@ -31,7 +33,14 @@ def _eligible(query: torch.Tensor, shard: torch.Tensor) -> bool:
         _steady_draft_enabled()
         and rows in _DRAFT_VOCAB_ROWS
         and query.shape == (rows, 5120)
-        and shard.shape == (16160, 5120)
+        and (
+            shard.shape == (16160, 5120)
+            or (
+                bool(settings.VLLM_ILU_DSV41_EP16_DRAFT_VOCAB)
+                and shard.shape == (8080, 5120)
+                and rows in _EP16_DRAFT_VOCAB_ROWS
+            )
+        )
         and query.dtype == shard.dtype == torch.bfloat16
         and query.is_cuda
         and shard.device == query.device
@@ -75,20 +84,34 @@ def _project(query, shard, total_reqs, steps, world_size, spec, dense):
 
 
 def draft_shard_linear(query: torch.Tensor, shard: torch.Tensor) -> torch.Tensor:
-    # CQ 5.1 EP8. Preserve both FP32 split accumulators at 48 rows.
+    # CQ 5.1 EP8/EP16. Preserve both FP32 split accumulators at 48 rows.
     rows = query.shape[0]
+    cols = shard.shape[0]
+    shape_key = (rows, cols)
     if (
         _eligible(query, shard)
-        and rows not in _UNSUPPORTED_DRAFT_VOCAB_ROWS
+        and shape_key not in _UNSUPPORTED_DRAFT_VOCAB_SHAPES
+        and not (cols == 16160 and rows in _UNSUPPORTED_DRAFT_VOCAB_ROWS)
         and hasattr(torch.ops.dsv41_ivcore30, "draft_vocab")
     ):
         try:
             return torch.ops.dsv41_ivcore30.draft_vocab(query, shard)
         except RuntimeError as exc:
-            if rows in _OPTIONAL_DRAFT_VOCAB_ROWS and "unsupported query rows" in str(
-                exc
+            msg = str(exc)
+            if (
+                cols == 8080
+                and (
+                    "unsupported query rows" in msg
+                    or "expected aligned BF16 EP8 shard" in msg
+                )
+            ) or (
+                cols == 16160
+                and rows in _OPTIONAL_DRAFT_VOCAB_ROWS
+                and "unsupported query rows" in msg
             ):
-                _UNSUPPORTED_DRAFT_VOCAB_ROWS.add(rows)
+                _UNSUPPORTED_DRAFT_VOCAB_SHAPES.add(shape_key)
+                if cols == 16160:
+                    _UNSUPPORTED_DRAFT_VOCAB_ROWS.add(rows)
             else:
                 raise
     if (

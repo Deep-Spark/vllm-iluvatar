@@ -80,6 +80,11 @@ GLM-5.3 与 GLM-5.2 共用 GLM DSA 实现。ivcore30 上的 MTP 将残差相加�
 | `VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS` | EP8 为 4，EP16 为 8 | 每卡每层的额外副本槽数。EP8 限定为 1–15，EP16 限定为 1–39。实际槽数不一致或显存不足时保留静态放置。 |
 | `VLLM_ILU_DSV41_SWA_REUSE` | `1` | 纯 Decode 图回放复用 SWA 元数据。设为 `0` 时使用原始构建流程。 |
 | `VLLM_ILU_DSV41_EXTENDED_INDEXER` | `0` | 默认保留 64K–128K 候选路径。使用支持扩展宽度的算子库后可设为 `1`，接受 8 到 1048576 且为 8 的倍数的宽度。超过 128K 时按 Top-512 集合验证，索引顺序可能变化。 |
+| `VLLM_ILU_DSV41_EP8_RELAY_MAX_ROWS` | `192` | 仅在 `VLLM_ILU_DSV41_PERF=1` 的 EP8 中继 P2P 路径生效。默认保留 192 行上限；配合新版 `ds4.1f-iluvatar`（`ep_comm.relay_max_rows() == 256`）可设为 `256` 以支持 240/252 行满图。旧版算子库自动夹紧回 `192`；恢复 `192` 或取消设置并重启即回退。 |
+| `VLLM_ILU_DSV41_STANDALONE_PRODUCER` | `0` | 仅在 `VLLM_ILU_DSV41_PERF=1` 且配置为纯 `kv_producer` 时生效，允许离线 micro-P 基准使用 21 层 `ProducerModel` 路径而无需完整 Push-PD 连接器；设为 `0` 并重启即回退。 |
+| `VLLM_ILU_DSV41_EP16_DISP_MAX_TOK` | `16` | 仅在 `VLLM_ILU_DSV41_PERF=1` 且 `VLLM_ILU_DSV41_EP_P2P=1` 的 EP16 Decode 路径生效，指定 **Target** 直连 P2P dispatch 覆盖的每卡最大 token 数（上限夹紧至 `256`）；**Draft** 的 P2P 覆盖上限为 `max(DISP, OWNER)`。例如 `DISP=16, OWNER=192` 时，96 行 Target 走集合通信 + OwnerW2，96 行 Draft 仍走 `dispatch_expand_owner` 直连（EPLB 预留按同一阈值判定）。取消设置或设为 `16` 并重启即回退。 |
+| `VLLM_ILU_DSV41_EP16_OWNER_MAX_TOK` | `48` | 仅在 `VLLM_ILU_DSV41_PERF=1` 且 `VLLM_ILU_DSV41_EP_P2P=1` 的 EP16 Decode 路径生效，指定 OwnerW2（融合 W2 + combine）覆盖的每卡最大 token 数（上限夹紧至 `256`）；同时与 `DISP` 共同决定 Draft 的 P2P 覆盖上限 `max(DISP, OWNER)`。取消设置或设为 `48` 并重启即回退。 |
+| `VLLM_ILU_DSV41_EP16_DRAFT_VOCAB` | `0` | 仅在 `VLLM_ILU_DSV41_PERF=1` 的 EP16 DSpark 路径生效，设为 `1` 且 `ds4.1f-iluvatar` 支持 `8080` 列时对 `rows in {48, 80, 160, 320, 480, 640, 800, 960, 1280}` 启用原生 `draft_vocab`（`1.03–1.41×` vs `F.linear` @ `1500 MHz`）；设为 `0` 并重启即回退。 |
 
 原性能对照使用 ds4.1f-iluvatar 31eef25。
 镜像默认使用 ds4.1f-iluvatar e367a9c。
@@ -90,7 +95,7 @@ CQ 的 CUDA Graph 在纯 Decode 时按补齐后的请求数和 token 数复用 S
 
 EP8 在线负载均衡要求 TP1、PP1、DP8、V2、FP8 KV 和 `FULL_DECODE_ONLY`。主模型和草稿模型分别检查
 可回放的图。主模型每卡至少需要 48 行（全组 384），草稿模型至少需要 40 行（全组 320）。
-只有存在满足门槛且走集合通信（单跳 P2P 上限为 Target 24 / Draft 20 行，中继 P2P 上限为 192 行）的图，
+只有存在满足门槛且走集合通信（单跳 P2P 上限为 Target 24 / Draft 20 行，中继 P2P 默认上限为 192 行、可经 `VLLM_ILU_DSV41_EP8_RELAY_MAX_ROWS` 扩展至 256 行）的图，
 才为对应模型预留副本。若 EP8 草稿图全部走 P2P，则不预留草稿副本。
 
 ### 复现与对照

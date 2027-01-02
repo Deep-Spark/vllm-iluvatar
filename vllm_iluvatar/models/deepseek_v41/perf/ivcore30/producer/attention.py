@@ -6,25 +6,43 @@ from functools import partial
 from ixformer.inference.functions.models import deepseek_v41 as ixfops
 from vllm import envs
 
-from ....attention import _tiled_index_rows, indexer_kv_dtype
+from ....attention import (
+    _dp8_fast_ops_if_enabled,
+    _tiled_index_rows,
+    indexer_kv_dtype,
+)
 from .indexer import bind_indexer
 from .wo import bind_wo
 
 
-def _insert(attn, ops, original, q, kv, positions, attn_metadata):
+def _insert(
+    attn, ops, original, q, kv, positions, attn_metadata, *, quantize_query=True
+):
+    _dp8_fast = _dp8_fast_ops_if_enabled() if quantize_query else None
     swa = (
         attn_metadata.get(attn.swa_cache_layer.prefix)
         if isinstance(attn_metadata, dict)
         else None
     )
     if (
-        swa is not None
+        quantize_query
+        and swa is not None
         and attn.kv_cache_dtype == "fp8_e4m3"
         and envs.VLLM_ILU_V41_FUSED_Q_QUANT
         and hasattr(attn, "_q_fp8_pt")
         and hasattr(attn, "_q_scale_pt")
         and swa.num_decode_tokens == 0
         and swa.num_prefills > 0
+        and not (
+            _dp8_fast is not None
+            and _dp8_fast.FAST_QKV
+            and q.shape[0] > 16
+            and q.dtype == kv.dtype
+            and q.shape[1:] == (64, 512)
+            and q.is_contiguous()
+            and kv.is_contiguous()
+            and attn.cos_sin.shape[1] == 64
+        )
     ):
         n = q.shape[0]
         attn._prefill_q_source = None
@@ -41,6 +59,8 @@ def _insert(attn, ops, original, q, kv, positions, attn_metadata):
         ):
             attn._prefill_q_source = (q.data_ptr(), n, q.stride(0) * q.element_size())
             return q
+    if not quantize_query:
+        return original(q, kv, positions, attn_metadata, quantize_query=False)
     return original(q, kv, positions, attn_metadata)
 
 
@@ -58,8 +78,17 @@ def _fmha(
     use_fmhadsa=False,
     positions=None,
     cos_sin_cache=None,
+    fuse_prefill_fp8_o_proj=False,
 ):
-    if not use_fmhadsa or q.shape[1] != 64 or q.shape[0] < 512:
+    _dp8_fast = _dp8_fast_ops_if_enabled() if fuse_prefill_fp8_o_proj else None
+    use_fused_dp8_fmha = (
+        fuse_prefill_fp8_o_proj
+        and _dp8_fast is not None
+        and _dp8_fast.FAST_FMHADSA_FUSED_INV_ROPE
+        and positions is not None
+        and attn.n_local_groups == 8
+    )
+    if not use_fmhadsa or q.shape[1] != 64 or q.shape[0] < 512 or use_fused_dp8_fmha:
         return original(
             q,
             swa_indices,
@@ -71,6 +100,7 @@ def _fmha(
             use_fmhadsa,
             positions,
             cos_sin_cache,
+            fuse_prefill_fp8_o_proj=fuse_prefill_fp8_o_proj,
         )
     # Both FP8 pools reserve a zeroed first page at bind time. Masked
     # rows may read slot zero (PrefillKernels FiniteRowZero contract).

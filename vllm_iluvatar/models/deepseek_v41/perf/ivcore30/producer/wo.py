@@ -55,10 +55,15 @@ def _project(attn, inverse, transpose, original, attn_out, positions):
     ):
         return original(attn_out, positions)
 
-    quantized = inverse(attn_out, positions, attn.cos_sin, 8)
-    if quantized is None:
-        return original(attn_out, positions)
-    grouped, scales = quantized
+    cached_fp8 = getattr(attn, "_prefill_fp8_o_proj_cache", None)
+    attn._prefill_fp8_o_proj_cache = None
+    if cached_fp8 is not None and cached_fp8[0].shape[1] == tokens:
+        grouped, scales = cached_fp8
+    else:
+        quantized = inverse(attn_out, positions, attn.cos_sin, 8)
+        if quantized is None:
+            return original(attn_out, positions)
+        grouped, scales = quantized
     projected = attn_out.new_empty((8, tokens, 1024))
     ixfshared.fp8_per_channel_mm(
         grouped,
